@@ -14,6 +14,7 @@ import type {
   MachineryId,
   ParcelId,
   PlayerAction,
+  QualityTier,
   StructureInstance,
   StructureType,
   WelcomeBackSummary,
@@ -40,12 +41,62 @@ import {
   MACHINERY_CATALOG,
   MACHINERY_IDS,
   PARCEL_CATALOG,
+  SEASON_META,
+  SEASON_ORDER,
   SPRAY_COST,
 } from "../lib/catalog";
 import { computeTerrainElevation } from "../lib/neighbors";
 import { isAnimalBarrier, recomputeEnclosures } from "./enclosure";
-import { advanceClockAndWeather, clamp, createRng, hash01, hash32, pickWeather, pushFarmEvent, weatherDurationFor } from "./weather";
-import { GUARDIAN_BOOST_RADIUS, SPRINKLER_BOOSTED_RADIUS, tickCropsAndFlora, WATERED_THRESHOLD } from "./crops";
+import {
+  advanceClockAndWeather,
+  clamp,
+  createRng,
+  ensureSeasonClock,
+  hash01,
+  hash32,
+  pickWeather,
+  pushFarmEvent,
+  weatherDurationFor,
+} from "./weather";
+import {
+  applyHarvestToSoil,
+  DEFAULT_FERTILITY,
+  GUARDIAN_BOOST_RADIUS,
+  INITIAL_FERTILITY,
+  SPRINKLER_BOOSTED_RADIUS,
+  tickCropsAndFlora,
+  WATERED_THRESHOLD,
+} from "./crops";
+import {
+  addToWarehouse,
+  advanceWish,
+  awardXp,
+  buildAwayLetter,
+  claimWish,
+  collectWorkshopOutput,
+  completeVillageOrder,
+  deliverMerchantTrade,
+  deliverWorkshopInput,
+  earnCoins,
+  ensureFarmerProgress,
+  ensureProgressionState,
+  isWorkshopType,
+  pickupMerchantTrade,
+  pickupWorkshopInput,
+  pinWish,
+  queueMerchantTrade,
+  restAtBench,
+  sellFromWarehouse,
+  setChatter,
+  setFarmerLeaning,
+  spawnMerchantCart,
+  stashCarry,
+  takeFromWarehouse,
+  tendWorkshop,
+  tickProgression,
+  unlockedScrapbookIds,
+  unlockScrapbook,
+} from "./progression";
 import { tickPondFish } from "./fish";
 import { createStarterCompanions, findCompanionSpawn, makeCompanion, tickCompanions, uniqueCompanionName } from "./companions";
 import { EVENT_MIN_GAP_MS, eventSellMultiplier, tickWorldEvents, triggerWorldEvent } from "./events";
@@ -68,6 +119,19 @@ export type { CropEnvironmentInfo } from "./crops";
 export { fishingBoothMultiplier } from "./fish";
 export { canCompanionOccupy, createStarterCompanions, tickCompanions } from "./companions";
 export { eventSellMultiplier, isWorldEventActive, tickWorldEvents, triggerWorldEvent } from "./events";
+export { currentSeason, DAYS_PER_SEASON } from "./weather";
+export { fertilityOf } from "./crops";
+export {
+  demandMultiplier,
+  farmerWorkSpeedMultiplier,
+  hasScrapbook,
+  isMerchantActive,
+  MERCHANT_SPOT,
+  recipeFor,
+  unitPrice,
+  VILLAGE_ENTRANCE,
+  workshopForInput,
+} from "./progression";
 
 export const FARM_STATE_VERSION = 1;
 /** Offline catch-up simulates at most this much time. */
@@ -190,6 +254,9 @@ function makeFarmer(index: number, x: number, z: number): FarmerAgent {
     path: [],
     status: "Tending the farm",
     restTimer: 0.4,
+    leaning: "balanced",
+    xp: { crops: 0, herd: 0, pond: 0, artisan: 0 },
+    mood: 70,
   };
 }
 
@@ -230,7 +297,11 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
   for (const t of Array.isArray(state.tiles) ? state.tiles : []) {
     const st = t?.structure;
     if (st?.type === "coop" && !Array.isArray(st.assignedSpecies)) st.assignedSpecies = [...DEFAULT_COOP_SPECIES];
+    // Living soil: older saves start every non-water tile at the default fertility.
+    if (t && t.ground !== "water" && (typeof t.fertility !== "number" || !Number.isFinite(t.fertility))) t.fertility = DEFAULT_FERTILITY;
   }
+  if (state.clock) ensureSeasonClock(state.clock);
+  for (const f of state.farmers) ensureFarmerProgress(f);
 
   const inv = state.inventory;
   if (inv) {
@@ -250,6 +321,9 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     for (const id of HARVEST_ITEM_IDS) if (typeof market.multipliers[id] !== "number") market.multipliers[id] = 1;
   }
   ensureWarehouse(state);
+  if (state.inventory && state.market && state.stats) {
+    ensureProgressionState(state, state.lastSimulatedAt ?? state.createdAt ?? 0);
+  }
 }
 
 /** Starter Warehouse spot (just south-west of the barn, by the garden). */
@@ -337,6 +411,7 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
         ground,
         elevation: water ? 0.04 : computeTerrainElevation(x, z, seed),
         moisture: water ? 1 : 0.42,
+        fertility: water ? undefined : INITIAL_FERTILITY,
         grazed: 0,
         wildflower: ground === "meadow_flower" ? 0.55 + rand() * 0.45 : rand() * 0.2,
         crop: null,
@@ -461,6 +536,8 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     clock: {
       dayCount: 1,
       timeOfDay: 0.68,
+      season: "spring",
+      dayInSeason: 1,
       weather: "sunny",
       nextWeather: pickWeather(seed, nowMs + firstDuration, "sunny"),
       weatherChangedAt: nowMs,
@@ -479,9 +556,24 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     market: { ...market, refreshesAt: nowMs + MARKET_REFRESH_MS },
     enclosure: { closedPenCount: 0, totalPenTiles: 0, openGaps: [], escapedAnimalIds: [], damagedFences: [] },
     guestbook: [],
-    stats: { totalHarvested: 0, totalCoinsEarned: 0, animalsCollected: 0, pestsCleared: 0, visitorsHelped: 0 },
+    stats: {
+      totalHarvested: 0,
+      totalCoinsEarned: 0,
+      animalsCollected: 0,
+      pestsCleared: 0,
+      visitorsHelped: 0,
+      artisanCrafted: 0,
+      giantCropsHarvested: 0,
+      ordersCompleted: 0,
+    },
+    reputation: 0,
+    visitors: [],
+    merchantCart: null,
     recentEvents: [],
   };
+  state.inventory.quality = {};
+  state.market.recentSales = {};
+  ensureProgressionState(state, nowMs);
 
   recomputeEnclosures(state);
   pushFarmEvent(state, "Welcome home to Hearth Meadow! Your turnips and carrots are ready to pick.", "success", nowMs, "welcome");
@@ -502,6 +594,7 @@ interface StepStats {
   animalsEscaped: number;
   babiesBorn: number;
   fishGrown: number;
+  standCoins: number;
 }
 
 function emptyStats(): StepStats {
@@ -515,6 +608,7 @@ function emptyStats(): StepStats {
     animalsEscaped: 0,
     babiesBorn: 0,
     fishGrown: 0,
+    standCoins: 0,
   };
 }
 
@@ -539,6 +633,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   acc.pestsArrived += c.pestsArrived;
   acc.wildflowersGrown += c.wildflowersGrown;
   acc.coinsFromWindmill += c.coinsFromWindmill;
+  if (c.coinsFromWindmill > 0) advanceWish(state, "earn_coins", c.coinsFromWindmill, nowMs);
   const a = tickAnimals(state, dt, nowMs);
   acc.productsReady += a.productsReady;
   acc.animalsEscaped += a.animalsEscaped;
@@ -546,6 +641,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   acc.fishGrown += tickPondFish(state, dt, nowMs).fishGrown;
   tickCompanions(state, dt, nowMs);
   tickWorldEvents(state, prevWeather, dt, nowMs);
+  acc.standCoins += tickProgression(state, dt, nowMs, a.babiesBorn).standCoins;
   refreshMarketIfDue(state, nowMs);
   state.lastSimulatedAt = nowMs;
 }
@@ -577,6 +673,7 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   ensureFarmStateUpgraded(state);
   const elapsedMs = Math.max(0, nowMs - (state.lastSimulatedAt || nowMs));
   const acc = emptyStats();
+  const keepsakesBefore = unlockedScrapbookIds(state);
   const simulateMs = Math.min(elapsedMs, MAX_OFFLINE_MS);
   if (simulateMs > 0) {
     // Anything beyond the cap simply passes: start the replay at (now - cap).
@@ -584,7 +681,27 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   }
   state.lastSimulatedAt = nowMs;
   recomputeEnclosures(state);
+  const scrapbookUnlocked = (state.scrapbook ?? [])
+    .filter((e) => typeof e.unlockedAt === "number" && !keepsakesBefore.has(e.id))
+    .map((e) => e.title);
+  const letter = buildAwayLetter(
+    state,
+    {
+      elapsedMs,
+      cropsRipened: acc.cropsRipened,
+      productsReady: acc.productsReady,
+      babiesBorn: acc.babiesBorn,
+      fishGrown: acc.fishGrown,
+      rainEvents: acc.rainEvents,
+      standCoins: acc.standCoins,
+      scrapbookUnlocked,
+    },
+    nowMs
+  );
   return {
+    ...letter,
+    scrapbookUnlocked,
+    standCoinsEarned: acc.standCoins,
     elapsedMs,
     cropsRipened: acc.cropsRipened,
     productsReady: acc.productsReady,
@@ -633,9 +750,8 @@ function spend(state: FarmState, cost: number): boolean {
   return true;
 }
 
-function earn(state: FarmState, amount: number): void {
-  state.coins += amount;
-  state.stats.totalCoinsEarned += amount;
+function earn(state: FarmState, amount: number, nowMs: number): void {
+  earnCoins(state, amount, nowMs);
 }
 
 /** Adjacent tiles affected by the tractor's wider swath (3-tile line). */
@@ -672,25 +788,43 @@ function tillOne(tile: FarmTile): string | null {
   return null;
 }
 
-function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): { qty: number; id: CropId } | string {
+/** Giant Prize Crops yield triple. */
+export const GIANT_YIELD_MULTIPLIER = 3;
+
+interface HarvestedCrop {
+  qty: number;
+  id: CropId;
+  quality: QualityTier;
+  isGiant: boolean;
+}
+
+function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): HarvestedCrop | string {
   const crop = tile.crop;
   if (!crop) return "Nothing to harvest here.";
   if (crop.growth < 1) return `${cropName(crop.id)} isn't ripe yet (${Math.floor(crop.growth * 100)}%).`;
   const def = CROP_CATALOG[crop.id];
   let qty = def.yieldMin + Math.floor(rng() * (def.yieldMax - def.yieldMin + 1));
   if (crop.nibbled) qty = Math.max(1, qty - 1);
+  const isGiant = !!crop.isGiant;
+  if (isGiant) qty *= GIANT_YIELD_MULTIPLIER;
+  const quality: QualityTier = isGiant ? "heirloom" : crop.quality ?? "common";
   // The caller decides whether the goods go into a farmer's arms or the Warehouse.
   state.stats.totalHarvested += qty;
   const id = crop.id;
+  // Living soil: hungry crops drain fertility, restful ones restore it; remember for rotation.
+  applyHarvestToSoil(tile, id);
   if (def.regrows) {
     crop.growth = 0.52;
     crop.regrowHarvests += 1;
     crop.nibbled = false;
+    delete crop.quality;
+    delete crop.isGiant;
+    delete crop.pollinated;
   } else {
     tile.crop = null;
     tile.pest = null;
   }
-  return { qty, id };
+  return { qty, id, quality, isGiant };
 }
 
 function structureChanged(state: FarmState, before: EnclosureSummary, base: string): string {
@@ -895,25 +1029,23 @@ function itemName(id: HarvestItemId): string {
   return HARVEST_ITEMS[id]?.name ?? id;
 }
 
-function addHarvest(state: FarmState, id: HarvestItemId, qty: number): void {
-  state.inventory.harvest[id] = (state.inventory.harvest[id] ?? 0) + qty;
+function qualityNote(heirloom: number, fine: number): string {
+  const parts: string[] = [];
+  if (heirloom > 0) parts.push(`${heirloom} Heirloom`);
+  if (fine > 0) parts.push(`${fine} Fine`);
+  return `${parts.join(" & ")} at premium prices`;
 }
 
-/** Put whatever the farmer is carrying back into Warehouse stock. */
-function stashCarry(state: FarmState, farmer: FarmerAgent): { label: string; qty: number } | null {
-  const c = farmer.carrying;
-  farmer.carrying = null;
-  if (!c || !(c.quantity > 0)) return null;
-  if (c.kind === "harvest") {
-    addHarvest(state, c.itemId, c.quantity);
-    return { label: itemName(c.itemId), qty: c.quantity };
-  }
-  if (c.kind === "feed") {
-    state.inventory.feed = (state.inventory.feed ?? 0) + c.quantity;
-    return { label: c.quantity === 1 ? "feed sack" : "feed sacks", qty: c.quantity };
-  }
-  addHarvest(state, "wheat", c.quantity);
-  return { label: itemName("wheat"), qty: c.quantity };
+/** Artisan goods crafted outside the workshops (windmill flour). */
+function noteArtisanCraft(state: FarmState, qty: number, nowMs: number): void {
+  state.stats.artisanCrafted = (state.stats.artisanCrafted ?? 0) + qty;
+  advanceWish(state, "craft_artisan", qty, nowMs);
+  unlockScrapbook(state, "artisan_kettle", nowMs);
+}
+
+/** Store goods in the Warehouse (Fine/Heirloom units are tallied in `inventory.quality`). */
+function addHarvest(state: FarmState, id: HarvestItemId, qty: number, quality?: QualityTier): void {
+  addToWarehouse(state, id, qty, quality);
 }
 
 /**
@@ -922,23 +1054,37 @@ function stashCarry(state: FarmState, farmer: FarmerAgent): { label: string; qty
  * already holding a different harvest drops it in stock first, and one holding
  * feed or wheat for the mill sends the new goods straight to stock.
  */
-function giveHarvest(state: FarmState, farmer: FarmerAgent | undefined, itemId: HarvestItemId, qty: number): "carried" | "stored" {
+function giveHarvest(
+  state: FarmState,
+  farmer: FarmerAgent | undefined,
+  itemId: HarvestItemId,
+  qty: number,
+  quality: QualityTier = "common",
+  isGiant = false
+): "carried" | "stored" {
   if (qty <= 0) return "stored";
   if (!farmer) {
-    addHarvest(state, itemId, qty);
+    addHarvest(state, itemId, qty, quality);
     return "stored";
   }
   const c = farmer.carrying;
-  if (c?.kind === "harvest" && c.itemId === itemId) {
+  // Same goods of the same quality simply pile up in the farmer's arms.
+  if (c?.kind === "harvest" && c.itemId === itemId && (c.quality ?? "common") === quality && !isGiant && !c.isGiant) {
     c.quantity += qty;
     return "carried";
   }
   if (c && c.kind !== "harvest" && c.quantity > 0) {
-    addHarvest(state, itemId, qty);
+    addHarvest(state, itemId, qty, quality);
     return "stored";
   }
   if (c) stashCarry(state, farmer);
-  farmer.carrying = { kind: "harvest", itemId, quantity: qty };
+  farmer.carrying = {
+    kind: "harvest",
+    itemId,
+    quantity: qty,
+    ...(quality !== "common" ? { quality } : {}),
+    ...(isGiant ? { isGiant: true } : {}),
+  };
   return "carried";
 }
 
@@ -1024,18 +1170,32 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (typeof res === "string") return fail(res);
       let total = res.qty;
       let primary = res.qty;
+      let heirloomHarvested = res.quality === "heirloom";
       for (const [x, z] of tractorSwath(riding, tile.x, tile.z)) {
         const t = getTile(state, x, z);
         if (!t || !isUnlocked(state, t) || !t.crop || t.crop.growth < 1) continue;
         const r = harvestOne(state, t, rng);
         if (typeof r === "string") continue;
         total += r.qty;
-        // The tractor hopper sends other crops straight to the Warehouse.
-        if (r.id === res.id) primary += r.qty;
-        else addHarvest(state, r.id, r.qty);
+        if (r.quality === "heirloom") heirloomHarvested = true;
+        if (r.isGiant) state.stats.giantCropsHarvested = (state.stats.giantCropsHarvested ?? 0) + 1;
+        // Matching common crops ride along; everything else goes from the tractor hopper straight to the Warehouse.
+        if (r.id === res.id && r.quality === res.quality && !r.isGiant && !res.isGiant) primary += r.qty;
+        else addHarvest(state, r.id, r.qty, r.quality);
       }
-      const where = giveHarvest(state, farmer, res.id, primary);
-      const base = `Harvested ${total} ${cropName(res.id)}${total > res.qty ? " and more" : ""}!`;
+      const where = giveHarvest(state, farmer, res.id, primary, res.quality, res.isGiant);
+      awardXp(farmer, "crops", 3);
+      advanceWish(state, "harvest_crops", total, nowMs);
+      if (heirloomHarvested) unlockScrapbook(state, "first_heirloom", nowMs);
+      const tierLabel = res.quality === "heirloom" ? "Heirloom " : res.quality === "fine" ? "Fine " : "";
+      let base = `Harvested ${total} ${tierLabel}${cropName(res.id)}${total > res.qty ? " and more" : ""}!`;
+      if (res.isGiant) {
+        state.stats.giantCropsHarvested = (state.stats.giantCropsHarvested ?? 0) + 1;
+        unlockScrapbook(state, "giant_prize", nowMs);
+        if (farmer) setChatter(farmer, "What a giant!", nowMs);
+        base = `Harvested a GIANT ${cropName(res.id)} — ${total} Heirloom ${cropName(res.id)}!`;
+        pushFarmEvent(state, `${farmer?.name ?? "You"} hauled in a Giant ${cropName(res.id)}!`, "success", nowMs, "giant-harvest");
+      }
       return {
         ok: true,
         message: where === "carried" && farmer ? `${base} ${farmer.name} is carrying it to the Warehouse.` : base,
@@ -1068,6 +1228,9 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       state.stats.totalHarvested += qty;
       const farmer = findFarmer(state, action.farmerId);
       const where = giveHarvest(state, farmer, fish.species, qty);
+      awardXp(farmer, "pond", 2);
+      advanceWish(state, "grow_fish", qty, nowMs);
+      unlockScrapbook(state, "golden_koi_scale", nowMs);
       const base = `Netted ${qty} ${def.name}!`;
       return {
         ok: true,
@@ -1108,8 +1271,10 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     case "feed_animal": {
       const a = state.animals.find((x) => x.id === action.animalId);
       if (!a) return fail("That animal isn't here.");
-      const used = consumeFeed(state, findFarmer(state, action.farmerId));
+      const feeder = findFarmer(state, action.farmerId);
+      const used = consumeFeed(state, feeder);
       if (!used) return fail(NO_FEED);
+      awardXp(feeder, "herd", 1);
       a.hunger = 100;
       a.happiness = clamp(a.happiness + 10, 0, 100);
       return { ok: true, message: `${a.name} munches happily on fresh feed.`, sound: SPECIES_SOUND[a.species] };
@@ -1143,8 +1308,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
         return { ok: true, message: `${farmer.name} is already carrying wheat to the windmill.`, sound: "plant" };
       }
       stashCarry(state, farmer); // drop off any cargo first (may include wheat)
-      if ((state.inventory.harvest.wheat ?? 0) < 1) return fail("No wheat in the Warehouse to mill.");
-      state.inventory.harvest.wheat -= 1;
+      if (!takeFromWarehouse(state, "wheat", 1, "common")) return fail("No wheat in the Warehouse to mill.");
       farmer.carrying = { kind: "wheat_to_mill", quantity: 1 };
       return { ok: true, message: `${farmer.name} picked up wheat for the windmill.`, sound: "plant" };
     }
@@ -1185,12 +1349,14 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           if (farmer && carried > 0) {
             const flour = carried * FLOUR_PER_WHEAT;
             farmer.carrying = { kind: "harvest", itemId: "flour", quantity: flour };
+            noteArtisanCraft(state, flour, nowMs);
+            awardXp(farmer, "artisan", 2);
             pushFarmEvent(state, `${farmer.name} milled ${flour} Artisan Flour at the windmill!`, "success", nowMs, "mill");
             return { ok: true, message: `${farmer.name} milled ${flour} Artisan Flour — off to the Warehouse!`, sound: "harvest" };
           }
-          if (!farmer && (state.inventory.harvest.wheat ?? 0) >= 1) {
-            state.inventory.harvest.wheat -= 1;
+          if (!farmer && takeFromWarehouse(state, "wheat", 1, "common")) {
             addHarvest(state, "flour", FLOUR_PER_WHEAT);
+            noteArtisanCraft(state, FLOUR_PER_WHEAT, nowMs);
             return { ok: true, message: `Milled ${FLOUR_PER_WHEAT} Artisan Flour from fresh wheat!`, sound: "harvest" };
           }
           return { ok: true, message: "Tuned the windmill sails: +35% growth for nearby crops.", sound: "harvest" };
@@ -1266,6 +1432,8 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           const fishName = FISH_CATALOG[caught].name;
           const where = giveHarvest(state, farmer, caught, 1);
           state.stats.totalHarvested += 1;
+          awardXp(farmer, "pond", 1);
+          advanceWish(state, "grow_fish", 1, nowMs);
           const who = farmer?.name ?? "You";
           pushFarmEvent(state, `${who} caught a fresh ${fishName} at the Fishing Booth!`, "success", nowMs, "fishing_booth");
           const fedNote = fed > 0 ? ` Fed ${fed} pond fish nearby.` : "";
@@ -1277,6 +1445,26 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           s.activeUntil = nowMs + LANTERN_ACTIVE_MS;
           s.lastOperatedAt = nowMs;
           return { ok: true, message: "Trimmed the wick — the lantern glows warm and golden.", sound: "coin" };
+        }
+        case "preserves_kitchen":
+        case "creamery":
+        case "smokehouse":
+          return tendWorkshop(state, tile, farmer, nowMs);
+        case "farm_stand": {
+          s.lastOperatedAt = nowMs;
+          const stock = HARVEST_ITEM_IDS.reduce((n, id) => n + (state.inventory.harvest[id] ?? 0), 0);
+          return {
+            ok: true,
+            message:
+              stock > 0
+                ? `Tidied the ${def.name} — ${stock} Warehouse goods on display for strolling villagers (+15%).`
+                : `Swept the ${def.name} — stock the Warehouse so villagers have something to buy!`,
+            sound: "coin",
+          };
+        }
+        case "bench": {
+          if (farmer) return restAtBench(state, farmer, tile.x, tile.z, nowMs);
+          return { ok: true, message: `The ${def.name} waits for a weary farmhand.`, sound: "coin" };
         }
         default:
           return fail("That machine can't be operated.");
@@ -1492,7 +1680,9 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       tile.structure = { type: action.machineryId, placedAt: nowMs, variantSeed: rng() };
       if (action.machineryId === "coop") tile.structure.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (tile.ground === "meadow_flower") tile.wildflower = Math.min(tile.wildflower, 0.4);
+      if (isWorkshopType(action.machineryId)) tile.structure.batchState = "idle";
       recomputeEnclosures(state);
+      advanceWish(state, "build_structure", 1, nowMs);
       if (coinsDelta !== 0) {
         return { ok: true, message: `Built a ${def.name} for ${def.cost} coins.`, sound: "fence", coinsDelta };
       }
@@ -1535,7 +1725,9 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const def = ANIMAL_CATALOG[a.species];
       const parts: string[] = [];
       if (a.productReady) {
-        giveHarvest(state, findFarmer(state, action.farmerId), def.productId, 1);
+        const collector = findFarmer(state, action.farmerId);
+        giveHarvest(state, collector, def.productId, 1);
+        awardXp(collector, "herd", 2);
         a.productReady = false;
         a.productProgress = 0;
         state.stats.animalsCollected++;
@@ -1629,8 +1821,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
 
     case "craft_feed": {
       if (!FEED_CRAFT_CROPS.has(action.cropId)) return fail("Only turnips, carrots, wheat or cabbage make good feed.");
-      if ((state.inventory.harvest[action.cropId] ?? 0) < 1) return fail(`No ${cropName(action.cropId)} in the Warehouse.`);
-      state.inventory.harvest[action.cropId] -= 1;
+      if (!takeFromWarehouse(state, action.cropId, 1, "common")) return fail(`No ${cropName(action.cropId)} in the Warehouse.`);
       state.inventory.feed = (state.inventory.feed ?? 0) + FEED_PER_CRAFTED_CROP;
       return { ok: true, message: `Ground ${cropName(action.cropId)} into ${FEED_PER_CRAFTED_CROP} feed sacks.`, sound: "plant" };
     }
@@ -1665,7 +1856,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const def = ANIMAL_CATALOG[a.species];
       const price = Math.round(def.sellPrice * (0.85 + 0.3 * (a.happiness / 100)));
       state.animals.splice(idx, 1);
-      earn(state, price);
+      earn(state, price, nowMs);
       recomputeEnclosures(state);
       return { ok: true, message: `${a.name} went to a loving neighbor farm for ${price} coins.`, sound: "coin", coinsDelta: price };
     }
@@ -1694,33 +1885,39 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const item = HARVEST_ITEMS[action.itemId];
       if (!item) return fail("Unknown item.");
       const have = state.inventory.harvest[action.itemId] ?? 0;
-      const qty = Math.min(have, Math.floor(Math.max(0, action.quantity)));
+      const qty = Math.min(have, Math.floor(Math.max(0, Number(action.quantity) || 0)));
       if (qty <= 0) return fail(`You have no ${item.name} to sell.`);
       const festival = eventSellMultiplier(state, nowMs);
-      const unit = Math.max(1, Math.round(item.basePrice * (state.market.multipliers[action.itemId] ?? 1) * festival));
-      const total = unit * qty;
-      state.inventory.harvest[action.itemId] = have - qty;
-      earn(state, total);
+      // Heirloom & Fine units sell first (2.35× / 1.5×); then village demand softly shifts.
+      const sale = sellFromWarehouse(state, action.itemId, qty, festival);
+      if (!sale) return fail(`You have no ${item.name} to sell.`);
+      earn(state, sale.total, nowMs);
       const bonus = festival > 1 ? " (Market Festival bonus!)" : "";
-      return { ok: true, message: `Sold ${qty} ${item.name} for ${total} coins${bonus}.`, sound: "coin", coinsDelta: total };
+      const prized = sale.heirloom + sale.fine > 0 ? ` (${qualityNote(sale.heirloom, sale.fine)})` : "";
+      return { ok: true, message: `Sold ${qty} ${item.name} for ${sale.total} coins${prized}${bonus}.`, sound: "coin", coinsDelta: sale.total };
     }
 
     case "sell_all_harvest": {
       let total = 0;
       let count = 0;
       const festival = eventSellMultiplier(state, nowMs);
+      let heirloom = 0;
+      let fine = 0;
       for (const id of HARVEST_ITEM_IDS) {
-        const qty = state.inventory.harvest[id] ?? 0;
+        const qty = Math.floor(state.inventory.harvest[id] ?? 0);
         if (qty <= 0) continue;
-        const unit = Math.max(1, Math.round(HARVEST_ITEMS[id].basePrice * (state.market.multipliers[id] ?? 1) * festival));
-        total += unit * qty;
-        count += qty;
-        state.inventory.harvest[id] = 0;
+        const sale = sellFromWarehouse(state, id, qty, festival);
+        if (!sale) continue;
+        total += sale.total;
+        count += sale.qty;
+        heirloom += sale.heirloom;
+        fine += sale.fine;
       }
       if (count === 0) return fail("Your basket is empty.");
-      earn(state, total);
+      earn(state, total, nowMs);
       const bonus = festival > 1 ? " Festival prices!" : "";
-      return { ok: true, message: `Sold ${count} goods at the market for ${total} coins!${bonus}`, sound: "coin", coinsDelta: total };
+      const prized = heirloom + fine > 0 ? ` (${qualityNote(heirloom, fine)})` : "";
+      return { ok: true, message: `Sold ${count} goods at the market for ${total} coins!${prized}${bonus}`, sound: "coin", coinsDelta: total };
     }
 
     case "adopt_companion": {
@@ -1892,6 +2089,63 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
             ? "Animal House welcomes every species."
             : `Animal House is now home to: ${names.join(", ")}.`;
       return { ok: true, sound: "fence", message };
+    }
+
+    case "pickup_workshop_input":
+      return pickupWorkshopInput(state, findFarmer(state, action.farmerId), action.targetType, action.itemId);
+
+    case "deliver_workshop_input": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      return deliverWorkshopInput(state, tile, findFarmer(state, action.farmerId), nowMs);
+    }
+
+    case "collect_workshop_output": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      return collectWorkshopOutput(state, tile, findFarmer(state, action.farmerId), nowMs);
+    }
+
+    case "queue_merchant_trade":
+      return queueMerchantTrade(state, nowMs);
+
+    case "pickup_merchant_trade":
+      return pickupMerchantTrade(state, findFarmer(state, action.farmerId), nowMs);
+
+    case "deliver_merchant_trade":
+      return deliverMerchantTrade(state, findFarmer(state, action.farmerId), nowMs);
+
+    case "spawn_merchant_debug": {
+      const cart = spawnMerchantCart(state, nowMs, Math.floor(nowMs / 1000));
+      return {
+        ok: true,
+        sound: "event",
+        message: `${cart.traderName} arrived at the south gate asking for ${cart.requestQty} ${itemName(cart.requestItem)}!`,
+      };
+    }
+
+    case "complete_village_order":
+      return completeVillageOrder(state, action.orderId, nowMs);
+
+    case "pin_wish":
+      return pinWish(state, action.wishId);
+
+    case "claim_wish":
+      return claimWish(state, action.wishId, nowMs);
+
+    case "set_farmer_leaning":
+      return setFarmerLeaning(state, findFarmer(state, action.farmerId), action.leaning);
+
+    case "rest_at_bench":
+      return restAtBench(state, findFarmer(state, action.farmerId), action.x, action.z, nowMs);
+
+    case "set_season_debug": {
+      if (!SEASON_ORDER.includes(action.season)) return fail("Unknown season.");
+      state.clock.season = action.season;
+      state.clock.dayInSeason = 1;
+      const label = SEASON_META[action.season].label;
+      pushFarmEvent(state, `${label} has arrived across Hearth Meadow!`, "success", nowMs, "season");
+      return { ok: true, sound: "event", message: `Season set to ${label}.` };
     }
 
     default: {

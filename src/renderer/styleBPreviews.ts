@@ -29,7 +29,10 @@ function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
     case "duck_egg":
       return atlas.status(id);
     case "flour":
-      return atlas.carry("harvest_flour");
+    case "jam":
+    case "cheese":
+    case "smoked_fish":
+      return atlas.artisan(id);
     default:
       return atlas.crop(id, 3, 0);
   }

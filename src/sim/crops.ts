@@ -1,8 +1,19 @@
-import type { CropId, FarmState, FarmTile, MachineryId, PestType, StructureInstance, StructureType } from "../lib/types";
-import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG } from "../lib/catalog";
+import type {
+  CropId,
+  CropInstance,
+  FarmState,
+  FarmTile,
+  MachineryId,
+  PestType,
+  QualityTier,
+  StructureInstance,
+  StructureType,
+} from "../lib/types";
+import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
 import { getTile } from "../lib/types";
-import { clamp, createRng, hash32, isNightTime, isRainy } from "./weather";
+import { clamp, createRng, currentSeason, hash01, hash32, isNightTime, isRainy, pushFarmEvent } from "./weather";
 import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
+import { crewSkill, hasScrapbook } from "./progression";
 
 /** Moisture threshold above which soil counts as "watered". */
 export const WATERED_THRESHOLD = 0.35;
@@ -157,6 +168,89 @@ export const POLLINATOR_WILDFLOWER = 0.55;
 
 const POLLINATOR_CROPS: ReadonlySet<CropId> = new Set<CropId>(["sunflower", "apple_tree", "peach_tree"]);
 
+/* Living soil, rotation & seasons ---------------------------------- */
+
+/** Fertility assumed for tiles from saves that predate living soil. */
+export const DEFAULT_FERTILITY = 0.72;
+/** Fertility of fresh meadow / soil on a brand-new farm. */
+export const INITIAL_FERTILITY = 0.75;
+export const RICH_SOIL_THRESHOLD = 0.8;
+export const TIRED_SOIL_THRESHOLD = 0.35;
+export const RICH_SOIL_GROWTH = 1.18;
+export const TIRED_SOIL_GROWTH = 0.78;
+export const CROP_ROTATION_GROWTH = 1.15;
+export const SEASON_AFFINITY_GROWTH = 1.2;
+export const WINTER_FROST_GROWTH = 0.65;
+/** Chebyshev radius of a lantern's frost-protecting warmth. */
+export const LANTERN_WARMTH_RADIUS = 3;
+export const MIN_FERTILITY = 0.15;
+
+/** Fertility restored per second (before scaling) by each organic source. */
+export const FERTILITY_RAIN_RATE = 0.00012;
+export const FERTILITY_DEW_RATE = 0.00008;
+export const FERTILITY_COMPOST_RATE = 0.0001;
+export const FERTILITY_POND_RATE = 0.00004;
+
+/** Living soil fertility of a tile (0..1, defaults to 0.72 for old saves). */
+export function fertilityOf(tile: FarmTile): number {
+  const f = tile.fertility;
+  return typeof f === "number" && Number.isFinite(f) ? clamp(f, 0, 1) : DEFAULT_FERTILITY;
+}
+
+/** Applies a harvested crop's soil impact and remembers it for rotation. */
+export function applyHarvestToSoil(tile: FarmTile, cropId: CropId): void {
+  const def = CROP_CATALOG[cropId];
+  tile.fertility = clamp(fertilityOf(tile) + (def?.soilDelta ?? 0), MIN_FERTILITY, 1);
+  tile.lastCropId = cropId;
+}
+
+/* Quality tiers & giant prize crops -------------------------------- */
+
+/** Environment multiplier from which Heirloom quality becomes likely. */
+export const HEIRLOOM_ENV_THRESHOLD = 2.1;
+/** Environment multiplier from which Fine quality becomes likely. */
+export const FINE_ENV_THRESHOLD = 1.45;
+/** Environment multiplier a giant-capable crop needs to have a chance at growing Giant. */
+export const GIANT_ENV_THRESHOLD = 1.6;
+export const GIANT_BASE_CHANCE = 0.28;
+export const GIANT_SCRAPBOOK_BONUS = 0.1;
+
+/** Roll the quality tier for a crop ripening with environment multiplier `env`. */
+export function rollCropQuality(state: FarmState, env: number, roll: number, pollinated: boolean): QualityTier {
+  let heirloom = env >= HEIRLOOM_ENV_THRESHOLD ? 0.55 : env >= FINE_ENV_THRESHOLD ? 0.12 : 0.02;
+  let fine = env >= HEIRLOOM_ENV_THRESHOLD ? 0.4 : env >= FINE_ENV_THRESHOLD ? 0.6 : env >= 1.1 ? 0.2 : 0.05;
+  if (hasScrapbook(state, "first_heirloom")) {
+    heirloom += 0.05;
+    fine += 0.05;
+  }
+  // Farmer affinity: a crew seasoned in crop work coaxes out finer harvests.
+  const skill = crewSkill(state, "crops");
+  heirloom += skill * 0.08;
+  fine += skill * 0.05;
+  if (pollinated) fine += 0.05;
+  if (roll < heirloom) return "heirloom";
+  if (roll < heirloom + fine) return "fine";
+  return "common";
+}
+
+/** Ripening bookkeeping: pollination, quality tier and (rarely) a Giant Prize Crop. */
+export function finalizeRipeCrop(state: FarmState, tile: FarmTile, crop: CropInstance, env: number, nowMs: number): void {
+  const def = CROP_CATALOG[crop.id];
+  crop.pollinated = scanEcoNeighbors(state, tile).pollinators;
+  const seedKey = Math.floor((crop.plantedAt ?? 0) / 1000);
+  const roll = hash01(state.seed, tile.x, tile.z, seedKey, crop.regrowHarvests, 0x9a11);
+  crop.quality = rollCropQuality(state, env, roll, crop.pollinated);
+  crop.isGiant = false;
+  if (def?.canGrowGiant && env >= GIANT_ENV_THRESHOLD) {
+    const chance = GIANT_BASE_CHANCE + (hasScrapbook(state, "giant_prize") ? GIANT_SCRAPBOOK_BONUS : 0);
+    if (hash01(state.seed, tile.x, tile.z, seedKey, 0x61a7) < chance) {
+      crop.isGiant = true;
+      crop.quality = "heirloom";
+      pushFarmEvent(state, `A Giant ${def.name} grew in your field!`, "success", nowMs, "giant");
+    }
+  }
+}
+
 export interface CropEnvironmentInfo {
   /** Combined growth-speed multiplier applied to the crop's base grow time. */
   multiplier: number;
@@ -271,6 +365,22 @@ export function computeCropEnvironment(
   // 6. Eco soil health
   if (withinRadius(env.structures.get("ladybug_box"), tile.x, tile.z, radiusOf("ladybug_box"))) apply(LADYBUG_SOIL_GROWTH, "Ladybug Soil");
 
+  // 6b. Living soil fertility & organic crop rotation
+  const fertility = fertilityOf(tile);
+  if (fertility >= RICH_SOIL_THRESHOLD) apply(RICH_SOIL_GROWTH, "Rich Soil");
+  else if (fertility < TIRED_SOIL_THRESHOLD) apply(TIRED_SOIL_GROWTH, "Tired Soil");
+  if (tile.crop && tile.lastCropId && tile.lastCropId !== tile.crop.id) apply(CROP_ROTATION_GROWTH, "Crop Rotation");
+
+  // 6c. Seasons: crops love their season; winter frost nips unprotected beds
+  const season = currentSeason(state);
+  if (tile.crop && CROP_CATALOG[tile.crop.id]?.bestSeasons?.includes(season)) {
+    apply(SEASON_AFFINITY_GROWTH, `${SEASON_META[season].label} Affinity`);
+  }
+  if (season === "winter") {
+    if (withinRadius(env.structures.get("lantern"), tile.x, tile.z, LANTERN_WARMTH_RADIUS)) apply(1, "Lantern Warmth");
+    else apply(WINTER_FROST_GROWTH, "Winter Frost");
+  }
+
   // 7. Fertile parcel biome
   const parcel = PARCEL_CATALOG[tile.parcelId];
   const bonus = parcel?.growthBonus ?? 0;
@@ -329,6 +439,8 @@ export function tickCropsAndFlora(
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0xc0ffee));
   const night = isNightTime(clock.timeOfDay);
   const rainy = isRainy(clock.weather) || clock.rainIntensity > 0.15;
+  // Morning dew: the cozy world event, or the quiet dawn hours on any non-stormy day.
+  const dew = isWorldEventActive(state, "morning_dew", nowMs) || (clock.timeOfDay >= 0.2 && clock.timeOfDay <= 0.3 && clock.weather !== "storm");
 
   let dryRate = 0;
   if (clock.weather === "sunny") dryRate = 0.0011;
@@ -378,6 +490,19 @@ export function tickCropsAndFlora(
       if (tile.grazed > 0.6) tile.wildflower = Math.max(0, tile.wildflower - dt * 0.002);
     }
 
+    // ---- Living soil slowly restores itself ----
+    if (tile.ground === "soil") {
+      let restore = 0;
+      if (clock.rainIntensity > 0.05) restore += FERTILITY_RAIN_RATE * clock.rainIntensity;
+      if (dew) restore += FERTILITY_DEW_RATE;
+      if (withinRadius(envCtx.pastureAnimals, tile.x, tile.z, PASTURE_COMPOST_RADIUS)) restore += FERTILITY_COMPOST_RATE;
+      if (restore > 0 || tile.fertility === undefined) {
+        const nearPond = scanEcoNeighbors(state, tile).pond;
+        if (nearPond) restore += FERTILITY_POND_RATE;
+        tile.fertility = clamp(fertilityOf(tile) + restore * dt, 0, 1);
+      }
+    }
+
     // ---- Crops ----
     const crop = tile.crop;
     if (crop) {
@@ -415,7 +540,10 @@ export function tickCropsAndFlora(
         const mult = computeCropEnvironment(state, tile, nowMs, envCtx).multiplier;
         const prev = crop.growth;
         crop.growth = Math.min(1, prev + (dt / Math.max(1, duration)) * mult);
-        if (prev < 1 && crop.growth >= 1) result.cropsRipened++;
+        if (prev < 1 && crop.growth >= 1) {
+          result.cropsRipened++;
+          finalizeRipeCrop(state, tile, crop, mult, nowMs);
+        }
         // Thirsty growing plants drink a little from the soil.
         m -= dt * 0.0004;
       }

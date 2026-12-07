@@ -1,4 +1,4 @@
-import type { AnimalInstance, EnclosureSummary, FarmState, FarmTile } from "../lib/types";
+import type { AnimalInstance, EnclosureSummary, FarmState, FarmTile, StructureType } from "../lib/types";
 import { getTile, tileIndex, WORLD_SIZE } from "../lib/types";
 
 export const DIRS4: ReadonlyArray<readonly [number, number]> = [
@@ -8,10 +8,23 @@ export const DIRS4: ReadonlyArray<readonly [number, number]> = [
   [0, -1],
 ];
 
+/** Solid farm buildings whose walls animals can't walk through (and that can close a pen). */
+export const SOLID_BUILDING_TYPES: ReadonlySet<StructureType> = new Set<StructureType>([
+  "barn",
+  "coop",
+  "warehouse",
+  "fishing_booth",
+  "preserves_kitchen",
+  "creamery",
+  "smokehouse",
+  "farm_stand",
+]);
+
 /**
  * A tile is an animal barrier if it is an intact fence, a closed gate,
- * a barn/coop/warehouse/fishing-booth wall, or natural pond water (so players can build cozy
- * pond-edge pens; ducks may still splash along the shore).
+ * a solid building wall (barn, Animal House, Warehouse, Fishing Booth, artisan
+ * workshops, Roadside Farm Stand), or natural pond water (so players can build
+ * cozy pond-edge pens; ducks may still splash along the shore).
  */
 export function isAnimalBarrier(tile: FarmTile | null | undefined): boolean {
   if (!tile) return true;
@@ -20,15 +33,13 @@ export function isAnimalBarrier(tile: FarmTile | null | undefined): boolean {
   if (!s) return false;
   if (s.type === "fence") return !s.damaged;
   if (s.type === "gate") return !s.isOpen;
-  return s.type === "barn" || s.type === "coop" || s.type === "warehouse" || s.type === "fishing_booth";
+  return SOLID_BUILDING_TYPES.has(s.type);
 }
 
 /** Fence/gate/building tiles that visually form a "wall" line (any state). */
 export function isWallLike(tile: FarmTile | null | undefined): boolean {
   const t = tile?.structure?.type;
-  return (
-    t === "fence" || t === "gate" || t === "barn" || t === "coop" || t === "warehouse" || t === "fishing_booth"
-  );
+  return !!t && (t === "fence" || t === "gate" || SOLID_BUILDING_TYPES.has(t));
 }
 
 export function isUnlockedTile(state: FarmState, tile: FarmTile | null | undefined): boolean {

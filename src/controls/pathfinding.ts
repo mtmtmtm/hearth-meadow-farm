@@ -20,10 +20,15 @@ const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "ladybug_box",
   "owl_perch",
   "lantern",
+  "preserves_kitchen",
+  "creamery",
+  "smokehouse",
+  "farm_stand",
+  "bench",
 ]);
 
 /** Diagonal neighbors sit ~1.41 tiles away, inside the farmer's 1.45 work reach. */
-const ADJACENT_REACH = 1.42;
+const ADJACENT_REACH = 1.45;
 
 const SQRT2 = Math.SQRT2;
 

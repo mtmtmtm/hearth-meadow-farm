@@ -11,6 +11,10 @@ export type ParcelId =
 
 export type GroundType = "grass" | "soil" | "path" | "water" | "meadow_flower";
 
+export type Season = "spring" | "summer" | "autumn" | "winter";
+
+export type QualityTier = "common" | "fine" | "heirloom";
+
 export type CropId =
   | "turnip"
   | "carrot"
@@ -73,11 +77,19 @@ export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
 
 export type FishSpecies = "carp" | "trout" | "koi";
 
-export type ArtisanProductId = "flour";
+export type ArtisanProductId = "flour" | "jam" | "cheese" | "smoked_fish";
 
 export type HarvestItemId = CropId | AnimalProductId | FishSpecies | ArtisanProductId;
 
-export type BuildingId = "warehouse" | "coop" | "fishing_booth" | "windmill";
+export type BuildingId =
+  | "warehouse"
+  | "coop"
+  | "fishing_booth"
+  | "windmill"
+  | "preserves_kitchen"
+  | "creamery"
+  | "smokehouse"
+  | "farm_stand";
 
 export type MachineryId =
   | BuildingId
@@ -87,7 +99,8 @@ export type MachineryId =
   | "tractor"
   | "ladybug_box"
   | "owl_perch"
-  | "lantern";
+  | "lantern"
+  | "bench";
 
 export type StructureType =
   | "fence"
@@ -150,6 +163,12 @@ export interface CropInstance {
   regrowHarvests: number;
   variantSeed: number;
   nibbled: boolean;
+  /** Quality earned from organic environment & tending */
+  quality?: QualityTier;
+  /** Oversized prize crop (pumpkin/cabbage) worth 3x Heirloom yield */
+  isGiant?: boolean;
+  /** True when boosted by nearby bees/pollinators */
+  pollinated?: boolean;
 }
 
 export interface PondFishInstance {
@@ -161,6 +180,8 @@ export interface PondFishInstance {
   fedBoost: number;
   variantSeed: number;
 }
+
+export type WorkshopBatchState = "idle" | "inputs_waiting" | "processing" | "ready";
 
 export interface StructureInstance {
   type: StructureType;
@@ -180,6 +201,16 @@ export interface StructureInstance {
   lastOperatedAt?: number;
   /** Assigned animal types for Animal House (coop) — supports multiple species */
   assignedSpecies?: AnimalSpecies[];
+  /** Diegetic artisan workshop batch state (Preserves Kitchen / Creamery / Smokehouse) */
+  batchState?: WorkshopBatchState;
+  /** 0..1 progress while workshop batch is cooking/aging/smoking */
+  batchProgress?: number;
+  /** Output item waiting on the workshop sill */
+  batchOutput?: HarvestItemId;
+  /** Output quantity ready for farmer pickup */
+  batchQty?: number;
+  /** Quality of the artisan batch */
+  batchQuality?: QualityTier;
 }
 
 export interface PestInstance {
@@ -197,6 +228,10 @@ export interface FarmTile {
   moisture: number; // 0..1
   grazed: number; // 0..1
   wildflower: number; // 0..1
+  /** Living soil fertility (0..1, default 0.72); hungry crops drain it, rotation/compost restores it */
+  fertility?: number;
+  /** Most recent crop harvested on this bed (for organic crop rotation bonus) */
+  lastCropId?: CropId | null;
   crop: CropInstance | null;
   /** Persistent crop plan assigned to a field tile ("anything" = plant any owned seed) */
   plannedCrop?: CropId | "anything" | null;
@@ -252,6 +287,10 @@ export interface WorldClock {
   dayCount: number;
   /** 0..1 where 0=midnight, 0.25=sunrise, 0.5=noon, 0.72=golden hour, 0.9=night */
   timeOfDay: number;
+  /** Four living seasons (cycles every 4 days or via peek switcher) */
+  season?: Season;
+  /** 1..4 within the current season */
+  dayInSeason?: number;
   weather: WeatherType;
   nextWeather: WeatherType;
   weatherChangedAt: number;
@@ -262,9 +301,15 @@ export interface WorldClock {
 }
 
 export type FarmerCarry =
-  | { kind: "harvest"; itemId: HarvestItemId; quantity: number }
+  | { kind: "harvest"; itemId: HarvestItemId; quantity: number; quality?: QualityTier; isGiant?: boolean }
   | { kind: "feed"; quantity: number }
-  | { kind: "wheat_to_mill"; quantity: number };
+  | { kind: "wheat_to_mill"; quantity: number }
+  | { kind: "workshop_input"; itemId: HarvestItemId; quantity: number; targetType: BuildingId }
+  | { kind: "merchant_trade"; itemId: HarvestItemId; quantity: number };
+
+export type FarmerLeaning = "balanced" | "crops" | "herd" | "pond" | "artisan";
+
+export type FarmerSkillKey = "crops" | "herd" | "pond" | "artisan";
 
 export interface QueuedTask {
   id: string;
@@ -287,6 +332,12 @@ export interface QueuedTask {
     | "deposit_warehouse"
     | "pickup_feed"
     | "pickup_wheat_for_mill"
+    | "pickup_workshop_input"
+    | "deliver_workshop_input"
+    | "collect_workshop_output"
+    | "pickup_merchant_trade"
+    | "deliver_merchant_trade"
+    | "rest_bench"
     | "feed_animal"
     | "demolish"
     | "pet_animal"
@@ -296,6 +347,7 @@ export interface QueuedTask {
   cropId?: CropId;
   fishSpecies?: FishSpecies;
   machineryId?: MachineryId;
+  itemId?: HarvestItemId;
   animalId?: string;
   planId?: string;
 }
@@ -330,6 +382,15 @@ export interface FarmerAgent {
   restTimer: number;
   /** Physical cargo carried in the farmer's hands between fields/pens/ponds and Warehouse */
   carrying?: FarmerCarry | null;
+  /** Soft chore preference set in the Farmer Inspector */
+  leaning?: FarmerLeaning;
+  /** Organic skill affinity earned by doing chores (0..100 each) */
+  xp?: Record<FarmerSkillKey, number>;
+  /** 0..100 crew mood; boosted by bench company, pets & rainbows */
+  mood?: number;
+  /** Cozy one-line bubble when chatting at a bench or carrying a giant crop */
+  chatter?: string;
+  chatterUntil?: number;
 }
 
 export interface PlayerState {
@@ -348,10 +409,17 @@ export interface PlayerState {
   path: Array<{ x: number; z: number }>;
 }
 
+export interface QualityBreakdown {
+  fine: number;
+  heirloom: number;
+}
+
 export interface Inventory {
   seeds: Record<CropId, number>;
   fishFry: Record<FishSpecies, number>;
   harvest: Record<HarvestItemId, number>;
+  /** Tracks how many units of each harvest item are Fine or Heirloom quality */
+  quality?: Partial<Record<HarvestItemId, QualityBreakdown>>;
   machinery: Record<MachineryId, number>;
   /** Animal & pond fish feed sacks stored in Warehouse */
   feed: number;
@@ -361,6 +429,82 @@ export interface MarketState {
   multipliers: Record<HarvestItemId, number>;
   featuredItem: HarvestItemId;
   refreshesAt: number;
+  /** Recent sales volume per item (gently shifts local village demand) */
+  recentSales?: Partial<Record<HarvestItemId, number>>;
+}
+
+export interface MerchantCartState {
+  id: string;
+  traderName: string;
+  x: number;
+  z: number;
+  arrivedAt: number;
+  departsAt: number;
+  requestItem: HarvestItemId;
+  requestQty: number;
+  rewardCoins: number;
+  rewardSeed?: CropId;
+  rewardSeedQty?: number;
+  rewardFeed?: number;
+  /** Player queued a farmer to deliver goods to the cart */
+  tradeQueued?: boolean;
+  fulfilled: boolean;
+}
+
+export interface VillageOrder {
+  id: string;
+  title: string;
+  requester: string;
+  items: Array<{ itemId: HarvestItemId; qty: number }>;
+  rewardCoins: number;
+  rewardReputation: number;
+  expiresAt: number;
+  completed: boolean;
+}
+
+export type WishKind =
+  | "harvest_crops"
+  | "earn_coins"
+  | "craft_artisan"
+  | "grow_fish"
+  | "happy_herd"
+  | "build_structure";
+
+export interface FarmWish {
+  id: string;
+  kind: WishKind;
+  title: string;
+  description: string;
+  target: number;
+  progress: number;
+  rewardCoins: number;
+  pinned: boolean;
+  completed: boolean;
+  claimed: boolean;
+  movedBy?: string;
+}
+
+export interface ScrapbookEntry {
+  id: string;
+  title: string;
+  description: string;
+  category: "harvest" | "herd" | "pond" | "artisan" | "world";
+  unlockedAt?: number;
+  passiveLabel: string;
+}
+
+export interface VillagerVisitor {
+  id: string;
+  name: string;
+  accentColor: string;
+  x: number;
+  z: number;
+  facing: -1 | 1;
+  state: "arriving" | "browsing" | "leaving";
+  standX: number;
+  standZ: number;
+  timer: number;
+  boughtLabel?: string;
 }
 
 export interface EnclosureSummary {
@@ -392,6 +536,9 @@ export interface FarmStats {
   animalsCollected: number;
   pestsCleared: number;
   visitorsHelped: number;
+  artisanCrafted?: number;
+  giantCropsHarvested?: number;
+  ordersCompleted?: number;
 }
 
 export interface FarmState {
@@ -403,11 +550,22 @@ export interface FarmState {
   createdAt: number;
   lastSimulatedAt: number;
   coins: number;
+  reputation?: number;
   unlockedParcels: ParcelId[];
   tiles: FarmTile[]; // row-major: index = z * WORLD_SIZE + x
   animals: AnimalInstance[];
   /** Free-roaming farm dogs & cats (never need fences!) */
   companions?: CompanionInstance[];
+  /** Strolling village customers visiting your Roadside Farm Stand */
+  visitors?: VillagerVisitor[];
+  /** Traveling Merchant Cart parked outside the south gate */
+  merchantCart?: MerchantCartState | null;
+  /** Rotating Village Delivery Orders */
+  villageOrders?: VillageOrder[];
+  /** Farmhouse Slate soft wishes */
+  wishes?: FarmWish[];
+  /** Pocket Scrapbook collectible keepsakes */
+  scrapbook?: ScrapbookEntry[];
   /** Active cozy dynamic farm world event */
   activeEvent?: FarmWorldEvent | null;
   /** Timestamp (ms) after which the next organic world event may roll */
@@ -438,6 +596,12 @@ export interface WelcomeBackSummary {
   coinsFromWindmill: number;
   babiesBorn: number;
   fishGrown: number;
+  /** Signed postcard details for Away Letters */
+  letterAuthor?: string;
+  letterNote?: string;
+  letterSuggestion?: { label: string; cropId?: CropId; fishSpecies?: FishSpecies };
+  scrapbookUnlocked?: string[];
+  standCoinsEarned?: number;
 }
 
 export interface NeighborFarmSummary {
@@ -473,6 +637,17 @@ export type PlayerAction =
   | { type: "deposit_warehouse"; farmerId: string }
   | { type: "pickup_feed"; farmerId: string }
   | { type: "pickup_wheat_for_mill"; farmerId: string }
+  | { type: "pickup_workshop_input"; farmerId: string; targetType: BuildingId; itemId: HarvestItemId }
+  | { type: "deliver_workshop_input"; x: number; z: number; farmerId: string }
+  | { type: "collect_workshop_output"; x: number; z: number; farmerId: string }
+  | { type: "queue_merchant_trade" }
+  | { type: "pickup_merchant_trade"; farmerId: string }
+  | { type: "deliver_merchant_trade"; farmerId: string }
+  | { type: "complete_village_order"; orderId: string }
+  | { type: "pin_wish"; wishId: string }
+  | { type: "claim_wish"; wishId: string }
+  | { type: "set_farmer_leaning"; farmerId: string; leaning: FarmerLeaning }
+  | { type: "rest_at_bench"; farmerId: string; x: number; z: number }
   | { type: "feed_animal"; animalId: string; farmerId?: string }
   | { type: "move_animal"; animalId: string; x: number; z: number }
   | { type: "set_coop_species"; x: number; z: number; species: AnimalSpecies[] }
@@ -493,6 +668,8 @@ export type PlayerAction =
   | { type: "adopt_companion"; species: CompanionSpecies }
   | { type: "pet_companion"; companionId: string }
   | { type: "trigger_event_debug"; eventType: FarmEventType }
+  | { type: "set_season_debug"; season: Season }
+  | { type: "spawn_merchant_debug" }
   | { type: "sell_animal"; animalId: string }
   | { type: "buy_machinery"; machineryId: MachineryId }
   | { type: "buy_parcel"; parcelId: ParcelId }
@@ -536,7 +713,8 @@ export type SelectedTarget =
   | { kind: "companion"; id: string }
   | { kind: "farmer"; id: string }
   | { kind: "building"; x: number; z: number }
-  | { kind: "field"; x: number; z: number };
+  | { kind: "field"; x: number; z: number }
+  | { kind: "merchant" };
 
 export function tileIndex(x: number, z: number): number {
   return z * WORLD_SIZE + x;

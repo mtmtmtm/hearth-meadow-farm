@@ -19,9 +19,11 @@ import {
   type CompanionInstance,
   type CompanionSpecies,
   type CropId,
+  type FarmerLeaning,
   type FarmState,
   type FarmTile,
   type FarmerAgent,
+  type FarmerSkillKey,
   type MachineryId,
   type PlayerAction,
   type SelectedTarget,
@@ -155,11 +157,50 @@ function Meter({ label, value, tone }: { label: string; value: number; tone: str
   );
 }
 
+const LEANING_PILLS: Array<{ id: FarmerLeaning; label: string }> = [
+  { id: "balanced", label: "Balanced" },
+  { id: "crops", label: "Crops" },
+  { id: "herd", label: "Herd" },
+  { id: "pond", label: "Pond" },
+  { id: "artisan", label: "Artisan" },
+];
+
+const SKILL_LABEL: Record<FarmerSkillKey, string> = {
+  crops: "Crops",
+  herd: "Herd",
+  pond: "Pond",
+  artisan: "Artisan",
+};
+
+function specialtyBadge(farmer: FarmerAgent): string {
+  const keys: FarmerSkillKey[] = ["crops", "herd", "pond", "artisan"];
+  let best: FarmerSkillKey = "crops";
+  let bestXp = -1;
+  for (const key of keys) {
+    const value = farmer.xp?.[key] ?? 0;
+    if (value > bestXp) {
+      best = key;
+      bestXp = value;
+    }
+  }
+  const level = Math.max(1, Math.min(5, Math.floor(Math.max(0, bestXp) / 20) + 1));
+  return `${SKILL_LABEL[best]} Lv ${level}`;
+}
+
 function carryLabel(farmer: FarmerAgent): string {
   const carrying = farmer.carrying;
   if (!carrying) return "Hands free";
   if (carrying.kind === "feed") return "Carrying Feed Sack";
   if (carrying.kind === "wheat_to_mill") return "Carrying Wheat -> Windmill";
+  if (carrying.kind === "workshop_input") {
+    const item = HARVEST_ITEMS[carrying.itemId];
+    const shop = MACHINERY_CATALOG[carrying.targetType]?.name ?? "workshop";
+    return `Carrying ${item?.name ?? "ingredients"} -> ${shop}`;
+  }
+  if (carrying.kind === "merchant_trade") {
+    const item = HARVEST_ITEMS[carrying.itemId];
+    return `Carrying ${item?.name ?? "goods"} -> Merchant Cart`;
+  }
   const item = HARVEST_ITEMS[carrying.itemId];
   return `Carrying ${carrying.quantity} ${item?.name ?? "Goods"} -> Warehouse`;
 }
@@ -169,7 +210,17 @@ function behaviorLabel(animal: AnimalInstance): string {
   return BEHAVIOR_LABEL[animal.state];
 }
 
-function FarmerCard({ farmer }: { farmer: FarmerAgent }) {
+function FarmerCard({
+  farmer,
+  isVisiting,
+  onAction,
+}: {
+  farmer: FarmerAgent;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const leaning = farmer.leaning ?? "balanced";
+  const mood = Math.max(0, Math.min(100, Math.round(farmer.mood ?? 70)));
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2 pr-6">
@@ -180,9 +231,14 @@ function FarmerCard({ farmer }: { farmer: FarmerAgent }) {
         />
         <div className="min-w-0">
           <p className="truncate text-sm font-semibold">{farmer.name}</p>
-          <span className="mt-0.5 inline-flex rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
-            Farmhand
-          </span>
+          <div className="mt-0.5 flex flex-wrap gap-1">
+            <span className="inline-flex rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
+              Farmhand
+            </span>
+            <span className="inline-flex rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] text-[#6a4a12]">
+              {specialtyBadge(farmer)}
+            </span>
+          </div>
         </div>
       </div>
       <p className="text-xs text-[var(--ink-soft)]">{farmer.status || "Tending the farm"}</p>
@@ -192,6 +248,29 @@ function FarmerCard({ farmer }: { farmer: FarmerAgent }) {
       <span className="inline-flex w-fit max-w-full rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
         {carryLabel(farmer)}
       </span>
+      <Meter label="Mood" value={mood} tone="#e6a83a" />
+      <div className="flex flex-col gap-1">
+        <p className="text-[11px] font-semibold">Leaning</p>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Farmer leaning">
+          {LEANING_PILLS.map((pill) => {
+            const on = leaning === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                aria-pressed={on}
+                disabled={isVisiting}
+                className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+                  on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+                onClick={() => onAction({ type: "set_farmer_leaning", farmerId: farmer.id, leaning: pill.id })}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -372,6 +451,7 @@ function FieldCard({
         </p>
       </div>
       <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
+      <FieldSoil tile={tile} />
       <div>
         <p className="text-xs font-semibold">Growth Speed: {speed}×</p>
         {environment.factors.length > 0 && (
@@ -434,6 +514,37 @@ function FieldCard({
       </div>
     </div>
   );
+}
+
+function FieldSoil({ tile }: { tile: FarmTile }) {
+  const fertility = Math.max(0, Math.min(1, tile.fertility ?? 0.72));
+  const fertWord = fertility >= 0.75 ? "Rich" : fertility >= 0.45 ? "Healthy" : "Tired";
+  const tone = fertility >= 0.75 ? "#355137" : fertility >= 0.45 ? "#6ea45e" : "#b84b3d";
+  const rotated = !!tile.lastCropId && !!tile.crop && tile.lastCropId !== tile.crop.id;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Meter label={`Soil Fertility · ${fertWord}`} value={Math.round(fertility * 100)} tone={tone} />
+      {rotated && (
+        <span className="inline-flex w-fit rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">Rotated (+15%)</span>
+      )}
+      {tile.crop?.isGiant && (
+        <p className="rounded-xl bg-[#f3d48a] px-2 py-1 text-center text-xs font-semibold tracking-wide text-[#6a4a12]">
+          GIANT PRIZE CROP!
+        </p>
+      )}
+    </div>
+  );
+}
+
+function workshopBatchLabel(structure: StructureInstance): string {
+  const batch = structure.batchState ?? "idle";
+  if (batch === "processing") {
+    const pct = Math.round(Math.max(0, Math.min(1, structure.batchProgress ?? 0)) * 100);
+    return `Simmering... ${pct}%`;
+  }
+  if (batch === "ready") return "Ready on the sill!";
+  if (batch === "inputs_waiting") return "Ingredients waiting";
+  return "Idle";
 }
 
 function scheduleOperate(onAction: (action: PlayerAction) => void, x: number, z: number) {
@@ -701,6 +812,60 @@ function BuildingCard({
     );
   }
 
+  if (
+    (structure.type === "preserves_kitchen" || structure.type === "creamery" || structure.type === "smokehouse") &&
+    structure.type in MACHINERY_CATALOG
+  ) {
+    const def = MACHINERY_CATALOG[structure.type];
+    const batch = structure.batchState ?? "idle";
+    const progress = Math.round(Math.max(0, Math.min(1, structure.batchProgress ?? 0)) * 100);
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="pr-6 text-sm font-semibold">{def.name}</p>
+        <span
+          className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+            batch === "ready"
+              ? "bg-[var(--wheat)] text-[var(--ink)]"
+              : batch === "processing"
+                ? "bg-[var(--forest)] text-[var(--cream)]"
+                : "bg-[var(--parchment-deep)] text-[var(--ink)]"
+          }`}
+        >
+          {workshopBatchLabel(structure)}
+        </span>
+        {batch === "processing" && <Meter label="Batch" value={progress} tone={def.accentColor} />}
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{def.description}</p>
+        {!isVisiting && (
+          <button
+            type="button"
+            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            onClick={() => scheduleOperate(onAction, x, z)}
+          >
+            Send Farmer to Tend
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (structure.type === "farm_stand") {
+    return (
+      <div className="flex flex-col gap-2 pr-6">
+        <p className="text-sm font-semibold">Roadside Farm Stand</p>
+        <p className="text-[11px] leading-snug">Roadside Farm Stand — Villagers browse & buy at +15%!</p>
+      </div>
+    );
+  }
+
+  if (structure.type === "bench") {
+    return (
+      <div className="flex flex-col gap-2 pr-6">
+        <p className="text-sm font-semibold">Cozy Timber Bench</p>
+        <p className="text-[11px] leading-snug">Cozy Bench — Farmhands & pets gather here!</p>
+      </div>
+    );
+  }
+
   if (OPERABLE_MACHINES.has(structure.type) && structure.type in MACHINERY_CATALOG) {
     const def = MACHINERY_CATALOG[structure.type as MachineryId];
     return (
@@ -726,6 +891,62 @@ function BuildingCard({
   return <p className="pr-6 text-sm font-semibold capitalize">{structure.type.replace(/_/g, " ")}</p>;
 }
 
+function formatRemain(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes <= 0) return `${seconds}s`;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+}
+
+function MerchantCard({
+  state,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const cart = state.merchantCart;
+  if (!cart || cart.fulfilled) {
+    return <p className="pr-6 text-sm">The merchant cart has rolled on.</p>;
+  }
+  const item = HARVEST_ITEMS[cart.requestItem];
+  const owned = state.inventory.harvest[cart.requestItem] ?? 0;
+  const canTrade = owned >= cart.requestQty && !cart.tradeQueued;
+  const rewards = [`${cart.rewardCoins} coins`];
+  if (cart.rewardSeed && (cart.rewardSeedQty ?? 0) > 0) {
+    rewards.push(`${cart.rewardSeedQty} ${CROP_CATALOG[cart.rewardSeed].name} seeds`);
+  }
+  if ((cart.rewardFeed ?? 0) > 0) rewards.push(`${cart.rewardFeed} feed`);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="pr-6">
+        <p className="text-sm font-semibold">{cart.traderName}</p>
+        <p className="text-[11px] text-[var(--ink-soft)]">Traveling Merchant at the Gate</p>
+      </div>
+      <p className="text-xs">
+        Wants {cart.requestQty} {item?.name ?? "goods"} · {owned} in the Warehouse
+      </p>
+      <p className="text-[11px] text-[var(--ink-soft)]">
+        Reward {rewards.join(" · ")} · {formatRemain(cart.departsAt - Date.now())} left
+      </p>
+      {cart.tradeQueued && <p className="text-[11px] text-[var(--forest)]">A farmhand is packing this trade.</p>}
+      {!isVisiting && (
+        <button
+          type="button"
+          className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+          disabled={!canTrade}
+          onClick={() => onAction({ type: "queue_merchant_trade" })}
+        >
+          Send Farmer to Trade
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function InspectorPanel({
   state,
   selectedTarget,
@@ -740,7 +961,11 @@ export function InspectorPanel({
   let body: ReactNode = null;
   if (selectedTarget.kind === "farmer") {
     const farmer = state.farmers.find((candidate) => candidate.id === selectedTarget.id);
-    body = farmer ? <FarmerCard farmer={farmer} /> : <p className="pr-6 text-sm">That farmhand has headed home.</p>;
+    body = farmer ? (
+      <FarmerCard farmer={farmer} isVisiting={isVisiting} onAction={onAction} />
+    ) : (
+      <p className="pr-6 text-sm">That farmhand has headed home.</p>
+    );
   } else if (selectedTarget.kind === "companion") {
     const companion = (state.companions ?? []).find((candidate) => candidate.id === selectedTarget.id);
     body = companion ? (
@@ -763,7 +988,9 @@ export function InspectorPanel({
     );
   } else if (selectedTarget.kind === "field") {
     body = <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />;
-  } else {
+  } else if (selectedTarget.kind === "merchant") {
+    body = <MerchantCard state={state} isVisiting={isVisiting} onAction={onAction} />;
+  } else if (selectedTarget.kind === "building") {
     body = (
       <BuildingCard
         state={state}

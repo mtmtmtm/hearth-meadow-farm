@@ -9,6 +9,9 @@ import type {
   HarvestItemId,
   MachineryId,
   ParcelId,
+  QualityTier,
+  ScrapbookEntry,
+  Season,
 } from "./types";
 
 export interface CropDefinition {
@@ -23,6 +26,12 @@ export interface CropDefinition {
   regrows: boolean;
   regrowSeconds?: number;
   isTree?: boolean;
+  /** Seasons where this crop thrives (+20% seasonal bonus) */
+  bestSeasons: Season[];
+  /** Soil nitrogen impact on harvest: negative drains fertility, positive rests/restores it */
+  soilDelta: number;
+  /** Can occasionally grow into a two-farmer Giant Prize Crop */
+  canGrowGiant?: boolean;
   yieldMin: number;
   yieldMax: number;
   accentColor: string;
@@ -76,6 +85,57 @@ export interface ParcelDefinition {
   description: string;
 }
 
+export interface ArtisanRecipe {
+  building: "preserves_kitchen" | "creamery" | "smokehouse";
+  inputs: HarvestItemId[];
+  output: HarvestItemId;
+  outputQty: number;
+  processSeconds: number;
+  label: string;
+}
+
+export const ARTISAN_RECIPES: Record<"preserves_kitchen" | "creamery" | "smokehouse", ArtisanRecipe> = {
+  preserves_kitchen: {
+    building: "preserves_kitchen",
+    inputs: ["strawberry", "apple_tree", "peach_tree", "tomato"],
+    output: "jam",
+    outputQty: 2,
+    processSeconds: 45,
+    label: "Simmering Orchard Jam",
+  },
+  creamery: {
+    building: "creamery",
+    inputs: ["milk"],
+    output: "cheese",
+    outputQty: 2,
+    processSeconds: 50,
+    label: "Aging Farmhouse Cheese",
+  },
+  smokehouse: {
+    building: "smokehouse",
+    inputs: ["carp", "trout", "koi"],
+    output: "smoked_fish",
+    outputQty: 2,
+    processSeconds: 48,
+    label: "Alder-Smoking Pond Fish",
+  },
+};
+
+export const QUALITY_MULTIPLIER: Record<QualityTier, number> = {
+  common: 1,
+  fine: 1.5,
+  heirloom: 2.35,
+};
+
+export const SEASON_ORDER: Season[] = ["spring", "summer", "autumn", "winter"];
+
+export const SEASON_META: Record<Season, { label: string; tagline: string; accentColor: string }> = {
+  spring: { label: "Spring", tagline: "Blossoms & thawing dew — roots and berries thrive", accentColor: "#7FA96B" },
+  summer: { label: "Summer", tagline: "Long warm sun — tomatoes, sunflowers & peaches soar", accentColor: "#E6A83A" },
+  autumn: { label: "Autumn", tagline: "Amber leaves — pumpkins, cabbages & apples shine", accentColor: "#C86A3B" },
+  winter: { label: "Winter", tagline: "Crisp frost & hearth smoke — workshops & lanterns shine", accentColor: "#7AA5B8" },
+};
+
 export const CROP_CATALOG: Record<CropId, CropDefinition> = {
   turnip: {
     id: "turnip",
@@ -85,10 +145,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 22,
     growSeconds: 360,
     regrows: false,
+    bestSeasons: ["spring", "autumn"],
+    soilDelta: 0.12,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#B76E9A",
-    description: "Crisp starter root; thrives much faster in moist, pollinator-rich soil.",
+    description: "Crisp starter root that gently rests soil fertility between heavy crops.",
   },
   carrot: {
     id: "carrot",
@@ -98,10 +160,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 36,
     growSeconds: 720,
     regrows: false,
+    bestSeasons: ["spring", "autumn"],
+    soilDelta: 0.1,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#E07A38",
-    description: "Sweet orange roots that love damp loam near pond water and sprinklers.",
+    description: "Sweet orange roots that enrich soil and love damp pond-side loam.",
   },
   wheat: {
     id: "wheat",
@@ -111,6 +175,8 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 40,
     growSeconds: 960,
     regrows: false,
+    bestSeasons: ["summer", "autumn"],
+    soilDelta: -0.14,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#E6A83A",
@@ -124,10 +190,13 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 62,
     growSeconds: 1500,
     regrows: false,
+    bestSeasons: ["spring", "autumn"],
+    soilDelta: 0.08,
+    canGrowGiant: true,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#6EA45E",
-    description: "Plump leafy heads; pair with Ladybug Habitats for healthy fast growth.",
+    description: "Plump leafy heads that rest soil and can occasionally grow GIANT!",
   },
   sunflower: {
     id: "sunflower",
@@ -137,10 +206,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 78,
     growSeconds: 1800,
     regrows: false,
+    bestSeasons: ["summer"],
+    soilDelta: -0.06,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#F0BA38",
-    description: "Tall blooms that draw bees and butterflies, boosting nearby crop speed!",
+    description: "Tall blooms that draw visible golden bees and butterflies to nearby crops!",
   },
   tomato: {
     id: "tomato",
@@ -151,10 +222,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     growSeconds: 2100,
     regrows: true,
     regrowSeconds: 900,
+    bestSeasons: ["summer"],
+    soilDelta: -0.1,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#B84B3D",
-    description: "Staked ruby vines that love sunny warmth and regrow harvest after harvest.",
+    description: "Staked ruby vines that love summer sun and cook into Orchard Jam.",
   },
   strawberry: {
     id: "strawberry",
@@ -165,10 +238,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     growSeconds: 2700,
     regrows: true,
     regrowSeconds: 1200,
+    bestSeasons: ["spring", "summer"],
+    soilDelta: -0.04,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#D85258",
-    description: "Fragrant berry bushes that flourish beside pollinators and water.",
+    description: "Fragrant berry bushes that regrow sweet clusters for the Preserves Kitchen.",
   },
   pumpkin: {
     id: "pumpkin",
@@ -178,10 +253,13 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     sellPrice: 185,
     growSeconds: 4200,
     regrows: false,
+    bestSeasons: ["autumn"],
+    soilDelta: -0.18,
+    canGrowGiant: true,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#D96F28",
-    description: "Slow-ripening prize squash that rewards rich soil and offline patience.",
+    description: "Hungry autumn squash—in rich soil it can become a Giant Prize Pumpkin!",
   },
   apple_tree: {
     id: "apple_tree",
@@ -193,10 +271,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     regrows: true,
     regrowSeconds: 2400,
     isTree: true,
+    bestSeasons: ["spring", "autumn"],
+    soilDelta: 0.04,
     yieldMin: 2,
     yieldMax: 4,
     accentColor: "#C84B3E",
-    description: "Blossoms into a shady orchard tree that boosts pollinators and fruits regularly.",
+    description: "Blossoms in Spring, attracts bees, and drops crisp apples for jam or market.",
   },
   peach_tree: {
     id: "peach_tree",
@@ -208,10 +288,12 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     regrows: true,
     regrowSeconds: 3000,
     isTree: true,
+    bestSeasons: ["spring", "summer"],
+    soilDelta: 0.04,
     yieldMin: 2,
     yieldMax: 4,
     accentColor: "#E88B6A",
-    description: "Pink-blossomed orchard tree prized for velvet summer peaches.",
+    description: "Pink-blossomed orchard tree prized for velvet summer peaches and preserves.",
   },
 };
 
@@ -227,7 +309,7 @@ export const FISH_CATALOG: Record<FishSpecies, FishDefinition> = {
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#E39B3B",
-    description: "Hardy pond carp that thrive in calm homestead waters.",
+    description: "Hardy pond carp that thrive in calm waters and smoke richly.",
   },
   trout: {
     species: "trout",
@@ -268,7 +350,7 @@ export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
     speed: 1.55,
     lovesWater: false,
     accentColor: "#D98642",
-    description: "Bustling backyard forager that lays warm speckled eggs.",
+    description: "Bustling backyard forager that pecks pests and lays warm speckled eggs.",
   },
   duck: {
     species: "duck",
@@ -282,7 +364,7 @@ export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
     speed: 1.4,
     lovesWater: true,
     accentColor: "#6FAAA0",
-    description: "Loves splashing in ponds and rain puddles; lays prized duck eggs.",
+    description: "Splashes in ponds (aerating pond fish!) and lays prized duck eggs.",
   },
   sheep: {
     species: "sheep",
@@ -296,7 +378,7 @@ export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
     speed: 1.15,
     lovesWater: false,
     accentColor: "#EFE6D2",
-    description: "Fluffy grazer that flocks with kin—watch for gaps in your fence!",
+    description: "Fluffy grazer that enriches nearby soil with Pasture Compost.",
   },
   cow: {
     species: "cow",
@@ -310,7 +392,7 @@ export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
     speed: 0.88,
     lovesWater: false,
     accentColor: "#5C473C",
-    description: "Gentle spotted grazer producing rich morning milk jugs.",
+    description: "Gentle spotted grazer producing fresh milk for the Creamery or Market.",
   },
 };
 
@@ -350,6 +432,9 @@ export const HARVEST_ITEMS: Record<
   trout: { id: "trout", name: "Brook Trout", basePrice: 112, accentColor: "#5E9FA3", kind: "fish" },
   koi: { id: "koi", name: "Sunburst Koi", basePrice: 198, accentColor: "#D95F43", kind: "fish" },
   flour: { id: "flour", name: "Artisan Flour", basePrice: 96, accentColor: "#F5E4BE", kind: "artisan" },
+  jam: { id: "jam", name: "Orchard Jam", basePrice: 145, accentColor: "#C84B52", kind: "artisan" },
+  cheese: { id: "cheese", name: "Farmhouse Cheese", basePrice: 165, accentColor: "#E8B949", kind: "artisan" },
+  smoked_fish: { id: "smoked_fish", name: "Smoked Fish", basePrice: 190, accentColor: "#A8663C", kind: "artisan" },
 };
 
 export const HARVEST_ITEM_IDS = Object.keys(HARVEST_ITEMS) as HarvestItemId[];
@@ -380,7 +465,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 180,
     radius: 5,
     accentColor: "#5E9FA3",
-    description: "Lakeside angler's hut! Boosts pond fish growth (+35%/+55%) & lets farmers fish for fresh catches.",
+    description: "Lakeside angler's hut! Boosts pond fish growth (+35%/+55%) & lets farmers fish.",
   },
   windmill: {
     id: "windmill",
@@ -390,6 +475,42 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     radius: 6,
     accentColor: "#E6A83A",
     description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby crop growth!",
+  },
+  preserves_kitchen: {
+    id: "preserves_kitchen",
+    name: "Preserves Kitchen",
+    category: "building",
+    cost: 280,
+    radius: 2,
+    accentColor: "#C84B52",
+    description: "Farmers bring fruit & tomatoes to simmer into prized Orchard Jam jars on the sill!",
+  },
+  creamery: {
+    id: "creamery",
+    name: "Stone Creamery",
+    category: "building",
+    cost: 300,
+    radius: 2,
+    accentColor: "#E8B949",
+    description: "Farmers bring Fresh Milk to age into golden Farmhouse Cheese wheels!",
+  },
+  smokehouse: {
+    id: "smokehouse",
+    name: "Alder Smokehouse",
+    category: "building",
+    cost: 310,
+    radius: 2,
+    accentColor: "#8C583A",
+    description: "Farmers bring pond fish to alder-smoke into high-value Smoked Fish!",
+  },
+  farm_stand: {
+    id: "farm_stand",
+    name: "Roadside Farm Stand",
+    category: "building",
+    cost: 190,
+    radius: 3,
+    accentColor: "#B84B3D",
+    description: "Invites strolling villagers to visit and buy Warehouse goods directly at +15% coin!",
   },
   sprinkler: {
     id: "sprinkler",
@@ -443,7 +564,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 420,
     radius: 1,
     accentColor: "#B84B3D",
-    description: "Farmers board it automatically for open-field rows (stays outside fenced animal pens!).",
+    description: "Farmers board it automatically for open-field work (stays off crops & fences!).",
   },
   lantern: {
     id: "lantern",
@@ -452,13 +573,31 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 35,
     radius: 3,
     accentColor: "#F5C05A",
-    description: "Farmers trim and light it at dusk for an extra-warm golden glow pool.",
+    description: "Farmers trim and light it at dusk for warm glow and winter frost protection!",
+  },
+  bench: {
+    id: "bench",
+    name: "Cozy Timber Bench",
+    category: "decor",
+    cost: 45,
+    radius: 3,
+    accentColor: "#A6764E",
+    description: "Resting farmhands & pets gather here to chat and recover mood & work spirit!",
   },
 };
 
 export const MACHINERY_IDS = Object.keys(MACHINERY_CATALOG) as MachineryId[];
 
-export const BUILDING_IDS: BuildingId[] = ["warehouse", "coop", "fishing_booth", "windmill"];
+export const BUILDING_IDS: BuildingId[] = [
+  "warehouse",
+  "coop",
+  "fishing_booth",
+  "windmill",
+  "preserves_kitchen",
+  "creamery",
+  "smokehouse",
+  "farm_stand",
+];
 
 export const EQUIPMENT_IDS: MachineryId[] = MACHINERY_IDS.filter(
   (id) => MACHINERY_CATALOG[id].category !== "building"
@@ -678,3 +817,62 @@ export const FARM_EVENTS_CATALOG: Record<
 };
 
 export const FARM_EVENT_TYPES = Object.keys(FARM_EVENTS_CATALOG) as FarmEventType[];
+
+export const SCRAPBOOK_CATALOG: ScrapbookEntry[] = [
+  {
+    id: "first_heirloom",
+    title: "Pressed Heirloom Bloom",
+    description: "Harvested a gleaming Heirloom-quality crop grown in rich organic soil.",
+    category: "harvest",
+    passiveLabel: "+5% Fine/Heirloom harvest chance",
+  },
+  {
+    id: "giant_prize",
+    title: "Two-Farmer Prize Ribbon",
+    description: "Grew and harvested an oversized Giant Pumpkin or Giant Cabbage!",
+    category: "harvest",
+    passiveLabel: "+10% Giant crop growth luck",
+  },
+  {
+    id: "newborn_meadow",
+    title: "First Meadow Birth",
+    description: "Welcomed a newborn calf, lamb, chick, or duckling in a closed pasture.",
+    category: "herd",
+    passiveLabel: "+8% animal happiness gain",
+  },
+  {
+    id: "golden_koi_scale",
+    title: "Iridescent Koi Scale",
+    description: "Raised and netted a mature pond fish from your homestead waters.",
+    category: "pond",
+    passiveLabel: "+10% pond fish growth speed",
+  },
+  {
+    id: "artisan_kettle",
+    title: "Warm Kettle Seal",
+    description: "Crafted your first batch of Orchard Jam, Farmhouse Cheese, Smoked Fish, or Flour.",
+    category: "artisan",
+    passiveLabel: "+8% artisan batch speed",
+  },
+  {
+    id: "merchant_friend",
+    title: "Potter's Painted Tile",
+    description: "Completed a trade with the Traveling Merchant Cart at your farm gate.",
+    category: "world",
+    passiveLabel: "+10% Merchant coin rewards",
+  },
+  {
+    id: "rainbow_harvest",
+    title: "Rainbow Dewdrop",
+    description: "Witnessed a Sunbreak Rainbow arching across Hearth Meadow.",
+    category: "world",
+    passiveLabel: "Longer Rainbow blooms",
+  },
+  {
+    id: "cozy_company",
+    title: "Lantern Bench Sketch",
+    description: "Farmhands shared a peaceful rest together at a Cozy Timber Bench.",
+    category: "world",
+    passiveLabel: "+15% bench mood recovery",
+  },
+];

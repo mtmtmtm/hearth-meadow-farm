@@ -6,6 +6,7 @@ import { useId } from "react";
 export interface WelcomeBackModalProps {
   summary: WelcomeBackSummary;
   onDismiss: () => void;
+  onAcceptSuggestion?: (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => void;
 }
 
 function formatAway(elapsedMs: number): string {
@@ -26,11 +27,25 @@ function formatAway(elapsedMs: number): string {
   return `${days} day${days === 1 ? "" : "s"}`;
 }
 
-export function WelcomeBackModal({ summary, onDismiss }: WelcomeBackModalProps) {
+export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: WelcomeBackModalProps) {
   const titleId = useId();
+  const author = summary.letterAuthor ?? "Rowan";
+  const suggestion = summary.letterSuggestion;
   const lines: string[] = [];
   if (summary.cropsRipened > 0) {
     lines.push(`${summary.cropsRipened} crop${summary.cropsRipened === 1 ? "" : "s"} ripened in the beds.`);
+  }
+  if (summary.babiesBorn > 0) {
+    lines.push(`${summary.babiesBorn} baby animal${summary.babiesBorn === 1 ? "" : "s"} arrived in the pasture.`);
+  }
+  if ((summary.fishGrown ?? 0) > 0) {
+    lines.push(`${summary.fishGrown} pond fish grew full size while you were away.`);
+  }
+  if ((summary.standCoinsEarned ?? 0) > 0) {
+    lines.push(`The roadside stand earned ${summary.standCoinsEarned} coin${summary.standCoinsEarned === 1 ? "" : "s"}.`);
+  }
+  if ((summary.scrapbookUnlocked ?? []).length > 0) {
+    lines.push(`New scrapbook keepsakes: ${summary.scrapbookUnlocked?.join(", ")}.`);
   }
   if (summary.productsReady > 0) {
     lines.push(`${summary.productsReady} milk, wool, or egg${summary.productsReady === 1 ? "" : "s"} came ready.`);
@@ -47,9 +62,6 @@ export function WelcomeBackModal({ summary, onDismiss }: WelcomeBackModalProps) 
   if (summary.coinsFromWindmill > 0) {
     lines.push(`The windmill milled ${summary.coinsFromWindmill} coin${summary.coinsFromWindmill === 1 ? "" : "s"}.`);
   }
-  if ((summary.fishGrown ?? 0) > 0) {
-    lines.push(`${summary.fishGrown} pond fish grew full size while you were away!`);
-  }
 
   return (
     <div className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[rgba(73,51,43,0.32)] p-4">
@@ -57,36 +69,40 @@ export function WelcomeBackModal({ summary, onDismiss }: WelcomeBackModalProps) 
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-panel w-full max-w-md rounded-3xl px-5 py-5"
+        className="relative w-full max-w-md rotate-[-0.6deg] rounded-[1.6rem] border-2 border-[#8a6230] bg-[#f6ead2] px-5 py-5 text-[#49332b] shadow-[0_10px_0_rgba(73,51,43,0.16)]"
       >
-        <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--ink-soft)]">Welcome back</p>
+        <div className="pointer-events-none absolute inset-3 rounded-[1.2rem] border border-dashed border-[#c4a882]" aria-hidden />
+        <p className="text-[11px] uppercase tracking-[0.18em] text-[#8a6230]">Away Letter</p>
         <h2 id={titleId} className="pt-1 text-xl leading-snug">
-          While you were away for {formatAway(summary.elapsedMs)}...
+          A Letter from {author}
         </h2>
+        <p className="pt-2 text-sm italic text-[#6e5549]">While you were away for {formatAway(summary.elapsedMs)}...</p>
+        {summary.letterNote && <p className="pt-2 text-sm leading-relaxed">{summary.letterNote}</p>}
         {lines.length > 0 ? (
           <ul className="mt-3 flex flex-col gap-1.5 text-sm">
             {lines.map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ul>
-        ) : summary.babiesBorn > 0 ? null : (
+        ) : (
           <p className="mt-3 text-sm">The meadow stayed peaceful while you were gone.</p>
-        )}
-        {summary.babiesBorn > 0 && (
-          <p className="mt-3 rounded-2xl bg-[var(--wheat)] px-3 py-2 text-sm text-[var(--ink)]">
-            {summary.babiesBorn} baby animal{summary.babiesBorn === 1 ? "" : "s"} born while you were away!
-          </p>
         )}
         {summary.animalsEscaped > 0 && (
           <p className="mt-3 rounded-2xl bg-[var(--terracotta)] px-3 py-2 text-sm text-[var(--cream)]">
             {summary.animalsEscaped} animal{summary.animalsEscaped === 1 ? "" : "s"} slipped a fence gap. Herd them home before night.
           </p>
         )}
-        <button
-          type="button"
-          className="ink-btn mt-4 rounded-full bg-[var(--wheat)] px-4 py-2 text-sm"
-          onClick={onDismiss}
-        >
+        {suggestion && (
+          <button
+            type="button"
+            className="ink-btn mt-4 rounded-full bg-[var(--forest)] px-4 py-2 text-sm text-[var(--cream)]"
+            onClick={() => onAcceptSuggestion?.(suggestion)}
+          >
+            Accept Plan Suggestion{suggestion.label ? ` · ${suggestion.label}` : ""}
+          </button>
+        )}
+        <p className="pt-4 text-right text-sm italic text-[#8a6230]">— {author}</p>
+        <button type="button" className="ink-btn mt-2 rounded-full bg-[var(--wheat)] px-4 py-2 text-sm" onClick={onDismiss}>
           Step back outside
         </button>
       </div>

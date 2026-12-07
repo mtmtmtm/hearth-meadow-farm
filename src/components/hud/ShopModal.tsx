@@ -19,6 +19,7 @@ import {
   HARVEST_ITEMS,
   HARVEST_ITEM_IDS,
   MACHINERY_CATALOG,
+  QUALITY_MULTIPLIER,
   MAX_FARMERS,
   PARCEL_CATALOG,
 } from "@/lib/catalog";
@@ -31,6 +32,7 @@ import {
   type FishSpecies,
   type HarvestItemId,
   type MachineryId,
+  type QualityTier,
   type ParcelId,
   type PlayerAction,
 } from "@/lib/types";
@@ -84,6 +86,10 @@ function unitPrice(state: FarmState, id: HarvestItemId, festival: boolean): numb
   const base = HARVEST_ITEMS[id].basePrice;
   const multiplier = (state.market.multipliers[id] ?? 1) * (festival ? FESTIVAL_SELL_BONUS : 1);
   return Math.max(0, Math.round(base * multiplier));
+}
+
+function qualityUnitPrice(base: number, tier: QualityTier): number {
+  return Math.max(0, Math.round(base * QUALITY_MULTIPLIER[tier]));
 }
 
 function shopPreviewCacheKey(preview: ShopPreviewKey): string {
@@ -644,6 +650,14 @@ function SellGroup({
           const count = state.inventory.harvest[id] ?? 0;
           const price = unitPrice(state, id, festival);
           const featured = state.market.featuredItem === id;
+          const storedQuality = state.inventory.quality?.[id];
+          const heirloom = Math.max(0, Math.min(count, storedQuality?.heirloom ?? 0));
+          const fine = Math.max(0, Math.min(count - heirloom, storedQuality?.fine ?? 0));
+          const common = Math.max(0, count - fine - heirloom);
+          const priceBits: string[] = [];
+          if (common > 0 || (fine === 0 && heirloom === 0)) priceBits.push(`${price}c`);
+          if (fine > 0) priceBits.push(`Fine ${qualityUnitPrice(price, "fine")}c`);
+          if (heirloom > 0) priceBits.push(`Heirloom ${qualityUnitPrice(price, "heirloom")}c`);
           return (
             <li key={id} className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
               <ItemPicture preview={{ kind: "harvest", id }} alt={item.name} />
@@ -657,6 +671,16 @@ function SellGroup({
                   {item.kind === "artisan" && (
                     <span className="ml-2 rounded-full bg-[var(--wheat)] px-1.5 py-0.5 text-[10px] text-[var(--ink)]">Artisan</span>
                   )}
+                  {fine > 0 && (
+                    <span className="ml-1.5 rounded-full border border-[#d4b56a] bg-[#f8e7b8] px-1.5 py-0.5 text-[10px] text-[#7a5a1e]">
+                      Fine
+                    </span>
+                  )}
+                  {heirloom > 0 && (
+                    <span className="ml-1.5 rounded-full border border-[#c5963a] bg-[#f3d48a] px-1.5 py-0.5 text-[10px] text-[#6a4a12]">
+                      Heirloom
+                    </span>
+                  )}
                   {featured && (
                     <span className="ml-2 rounded-full bg-[var(--terracotta)] px-1.5 py-0.5 text-[10px] text-[var(--cream)]">1.35×</span>
                   )}
@@ -665,7 +689,7 @@ function SellGroup({
                   )}
                 </p>
                 <p className="text-[11px] text-[var(--ink-soft)]">
-                  {price}c each
+                  {fine === 0 && heirloom === 0 ? `${price}c each` : priceBits.join(" · ")}
                   {festival ? " · festival price" : ""}
                 </p>
               </div>

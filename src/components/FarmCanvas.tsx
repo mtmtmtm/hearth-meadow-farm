@@ -15,7 +15,7 @@ export interface FarmCanvasProps {
   isVisiting: boolean;
   hoveredTile: { x: number; z: number } | null;
   onHoverTile: (tile: { x: number; z: number } | null) => void;
-  onTileClick: (x: number, z: number, animalId?: string, farmerId?: string, companionId?: string) => void;
+  onTileClick: (x: number, z: number, animalId?: string, farmerId?: string, companionId?: string, merchantClicked?: boolean) => void;
   onAnimalDrop?: (animalId: string, x: number, z: number) => void;
   onRightClick?: (tile: { x: number; z: number } | null) => void;
   onTileDragPaint: (tiles: Array<{ x: number; z: number }>) => void;
@@ -48,7 +48,8 @@ export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
         get carryingAnimalId() { return latest.current.carryingAnimalId; },
         isVisiting: () => latest.current.isVisiting,
         onHoverTile: tile => latest.current.onHoverTile(tile),
-        onTileClick: (x, z, animalId, farmerId, companionId) => latest.current.onTileClick(x, z, animalId, farmerId, companionId),
+        onTileClick: (x, z, animalId, farmerId, companionId, merchantClicked) =>
+          latest.current.onTileClick(x, z, animalId, farmerId, companionId, merchantClicked),
         onAnimalDrop: (animalId, x, z) => latest.current.onAnimalDrop?.(animalId, x, z),
         onRightClick: tile => latest.current.onRightClick?.(tile),
         onTileDragPaint: tiles => latest.current.onTileDragPaint(tiles),

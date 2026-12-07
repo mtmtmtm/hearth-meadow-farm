@@ -1,14 +1,16 @@
 "use client";
 
-import { FARM_EVENTS_CATALOG, MAX_FARMERS } from "@/lib/catalog";
-import type { FarmEventType, FarmState, PlayerAction, WeatherType } from "@/lib/types";
+import { FARM_EVENTS_CATALOG, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
+import type { FarmEventType, FarmState, PlayerAction, VillageOrder, WeatherType } from "@/lib/types";
 import {
+  BookOpen,
   CloudLightning,
   CloudRain,
   Coins,
   House,
   Locate,
   PenLine,
+  Star,
   Store,
   Sun,
   Users,
@@ -71,6 +73,7 @@ export interface TopBarProps {
   onLeaveNote: () => void;
   onOpenFarmers: () => void;
   onOpenFeed: () => void;
+  onOpenJournal: () => void;
 }
 
 function clockParts(timeOfDay: number): { name: string; clock: string } {
@@ -88,6 +91,16 @@ function clockParts(timeOfDay: number): { name: string; clock: string } {
   else if (t >= 0.66 && t < 0.82) name = "Golden";
   else if (t >= 0.82 && t < 0.9) name = "Dusk";
   return { name, clock };
+}
+
+function orderCanDeliver(state: FarmState, order: VillageOrder, now: number): boolean {
+  if (order.completed || order.expiresAt <= now) return false;
+  return order.items.every((item) => (state.inventory.harvest[item.itemId] ?? 0) >= item.qty);
+}
+
+function journalNeedsAttention(state: FarmState, now: number): boolean {
+  if ((state.wishes ?? []).some((wish) => wish.completed && !wish.claimed)) return true;
+  return (state.villageOrders ?? []).some((order) => orderCanDeliver(state, order, now));
 }
 
 function weatherWord(weather: WeatherType): string {
@@ -123,6 +136,7 @@ export function TopBar({
   onLeaveNote,
   onOpenFarmers,
   onOpenFeed,
+  onOpenJournal,
 }: TopBarProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.name);
@@ -142,6 +156,12 @@ export function TopBar({
   const now = Date.now();
   const activeEvent = state.activeEvent && now < state.activeEvent.endsAt ? state.activeEvent : null;
   const eventRemaining = activeEvent ? activeEvent.endsAt - now : 0;
+  const season = state.clock.season ?? "spring";
+  const seasonLabel = SEASON_META[season].label;
+  const seasonDay = state.clock.dayInSeason ?? state.clock.dayCount;
+  const reputation = state.reputation ?? 0;
+  const journalAlert = journalNeedsAttention(state, now);
+  const merchant = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
 
   useEffect(() => {
     if (!editing) setDraft(state.name);
@@ -214,6 +234,13 @@ export function TopBar({
             {state.coins.toLocaleString()}
           </span>
 
+          {reputation > 0 && (
+            <span className={chip} title="Village reputation">
+              <Star className="h-3.5 w-3.5 fill-[#e6a83a] text-[#8a6230]" strokeWidth={2.25} />
+              {reputation}
+            </span>
+          )}
+
           <div className="relative" ref={peekRef}>
             <button
               type="button"
@@ -224,7 +251,7 @@ export function TopBar({
             >
               <WeatherGlyph weather={state.clock.weather} />
               <span>
-                Day {state.clock.dayCount} · {clock.name} {clock.clock}
+                {seasonLabel} · Day {seasonDay} · {clock.name} {clock.clock}
               </span>
               <span className="text-[var(--ink-soft)]">{weatherWord(state.clock.weather)}</span>
             </button>
@@ -242,6 +269,22 @@ export function TopBar({
                         onClick={() => onAction({ type: "set_time_debug", timeOfDay: preset.time })}
                       >
                         {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="px-1 pb-1 pt-2 text-[10px] uppercase tracking-wide text-[var(--ink-soft)]">Season</p>
+                <div className="flex flex-wrap gap-1">
+                  {SEASON_ORDER.map((id) => {
+                    const active = season === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`${chip} ${active ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
+                        onClick={() => onAction({ type: "set_season_debug", season: id })}
+                      >
+                        {SEASON_META[id].label}
                       </button>
                     );
                   })}
@@ -283,9 +326,29 @@ export function TopBar({
                     );
                   })}
                 </div>
+                <button
+                  type="button"
+                  className={`${chip} mt-2 w-full justify-center bg-[var(--wheat)]`}
+                  onClick={() => onAction({ type: "spawn_merchant_debug" })}
+                >
+                  Call Merchant Cart
+                </button>
               </div>
             )}
           </div>
+
+          {merchant && (
+            <button
+              type="button"
+              className="ink-btn inline-flex items-center gap-1.5 rounded-full border-2 border-[var(--ink)] bg-[var(--terracotta)] px-2.5 py-1 text-xs text-[var(--wheat)] shadow-[0_2px_0_rgba(73,51,43,0.3)]"
+              onClick={() => {
+                onFocusCoord?.(merchant.x, merchant.z);
+                onOpenJournal();
+              }}
+            >
+              Merchant at Gate!
+            </button>
+          )}
 
           <button
             type="button"
@@ -330,6 +393,16 @@ export function TopBar({
               {feedCount} Feed
             </button>
           )}
+          <button type="button" className={`${chip} relative`} onClick={onOpenJournal} title="Farm Journal">
+            <BookOpen className="h-3.5 w-3.5" strokeWidth={2.25} />
+            Journal
+            {journalAlert && (
+              <span
+                className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border border-[var(--cream)] bg-[var(--terracotta)]"
+                aria-hidden
+              />
+            )}
+          </button>
           {!isVisiting && (
             <button type="button" className={chip} onClick={onOpenShop}>
               <Store className="h-3.5 w-3.5" strokeWidth={2.25} />

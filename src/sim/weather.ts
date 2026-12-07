@@ -1,5 +1,6 @@
-import type { ActivityToast, FarmState, WeatherType } from "../lib/types";
+import type { ActivityToast, FarmState, Season, WeatherType, WorldClock } from "../lib/types";
 import { getTile } from "../lib/types";
+import { SEASON_META, SEASON_ORDER } from "../lib/catalog";
 
 /* ------------------------------------------------------------------ */
 /* Shared deterministic helpers (used across the sim modules)          */
@@ -78,6 +79,49 @@ export function hasRecentEvent(state: FarmState, key: string, windowMs: number, 
 /* ------------------------------------------------------------------ */
 /* Clock & weather                                                     */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Four living seasons                                                 */
+/* ------------------------------------------------------------------ */
+
+/** In-game days per season (a full year is 16 days ≈ 3.2 real hours). */
+export const DAYS_PER_SEASON = 4;
+
+function isSeason(v: unknown): v is Season {
+  return typeof v === "string" && (SEASON_ORDER as string[]).includes(v);
+}
+
+/** Older saves predate seasons: start them in Spring, day 1. Idempotent. */
+export function ensureSeasonClock(clock: WorldClock): void {
+  if (!isSeason(clock.season)) clock.season = "spring";
+  const d = clock.dayInSeason;
+  if (typeof d !== "number" || !Number.isFinite(d) || d < 1) clock.dayInSeason = 1;
+  else clock.dayInSeason = Math.min(DAYS_PER_SEASON, Math.floor(d));
+}
+
+/** Current season (defaults to Spring for unmigrated clocks). */
+export function currentSeason(state: FarmState): Season {
+  return isSeason(state.clock?.season) ? state.clock.season : "spring";
+}
+
+export function nextSeason(season: Season): Season {
+  const i = SEASON_ORDER.indexOf(season);
+  return SEASON_ORDER[(i + 1) % SEASON_ORDER.length];
+}
+
+/** Called once per new in-game day: step `dayInSeason`, rolling into the next season after day 4. */
+export function advanceSeasonDay(state: FarmState, nowMs: number): void {
+  const c = state.clock;
+  ensureSeasonClock(c);
+  const day = (c.dayInSeason ?? 1) + 1;
+  if (day > DAYS_PER_SEASON) {
+    c.dayInSeason = 1;
+    c.season = nextSeason(c.season ?? "spring");
+    pushFarmEvent(state, `${SEASON_META[c.season].label} has arrived across Hearth Meadow!`, "success", nowMs, "season");
+  } else {
+    c.dayInSeason = day;
+  }
+}
 
 /** One full in-game day lasts ~12 real minutes. */
 export const DAY_LENGTH_SECONDS = 720;
@@ -203,6 +247,7 @@ export function advanceClockAndWeather(
   while (t >= 1) {
     t -= 1;
     c.dayCount += 1;
+    advanceSeasonDay(state, nowMs);
   }
   c.timeOfDay = t;
 

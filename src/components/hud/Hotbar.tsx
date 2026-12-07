@@ -46,7 +46,8 @@ import {
   Tractor,
   Warehouse,
 } from "lucide-react";
-import { useEffect } from "react";
+import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
+import { useEffect, useState } from "react";
 
 const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   cow: "Cow",
@@ -334,6 +335,25 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
       return `${name} · ${Math.round((structure.feedLevel ?? 0) * 100)}% full · Click to refill`;
     case "windmill":
       return `${name} · ${active ? "Active milling" : "Idle"} · Click to operate`;
+    case "preserves_kitchen":
+    case "creamery":
+    case "smokehouse": {
+      const batch = structure.batchState ?? "idle";
+      const pct = Math.round((structure.batchProgress ?? 0) * 100);
+      const batchLabel =
+        batch === "ready"
+          ? "Ready on the sill"
+          : batch === "processing"
+            ? `Simmering ${pct}%`
+            : batch === "inputs_waiting"
+              ? "Ingredients waiting"
+              : "Idle";
+      return `${name} · ${batchLabel}`;
+    }
+    case "farm_stand":
+      return `${name} · Villagers browse & buy at +15%`;
+    case "bench":
+      return `${name} · Farmhands & pets gather here`;
     case "sprinkler":
       return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
     case "tractor":
@@ -360,6 +380,27 @@ function ownedOrCost(state: FarmState, id: MachineryId): string {
 function preferOwned(ids: readonly MachineryId[], state: FarmState, selected: MachineryId): MachineryId {
   if (ids.some((id) => id === selected)) return selected;
   return ids.find((id) => (state.inventory.machinery[id] ?? 0) > 0) ?? ids[0] ?? selected;
+}
+
+function GearThumb({ id }: { id: MachineryId }) {
+  const item = MACHINERY_CATALOG[id];
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      setUrl(getStyleBPreviewUrl({ kind: "machinery", id }));
+    } catch {
+      setUrl(null);
+    }
+  }, [id]);
+  return (
+    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--ink)]/20 bg-[var(--parchment)]">
+      {url ? (
+        <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
+      ) : (
+        <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
+      )}
+    </span>
+  );
 }
 
 function GroupRule() {
@@ -595,10 +636,8 @@ export function Hotbar({
       )}
 
       {!isVisiting && toolMode === "building" && (
-        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
-          <span className="shrink-0 px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
-            Buildings
-          </span>
+        <div className="ink-panel flex max-w-[min(48rem,94vw)] flex-wrap items-center gap-1 rounded-2xl px-2 py-1.5">
+          <span className="px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">Buildings</span>
           {BUILDING_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
@@ -611,15 +650,17 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "building") onToolModeChange("building");
                 }}
-                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
+                className={`ink-btn flex max-w-[11rem] items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[10px] leading-tight ${
                   active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
                 }`}
               >
-                <span className="flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
-                  {item.name}
+                <GearThumb id={id} />
+                <span className="min-w-0">
+                  <span className="block truncate">{item.name}</span>
+                  <span className={`block ${active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}`}>
+                    {ownedOrCost(state, id)}
+                  </span>
                 </span>
-                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{ownedOrCost(state, id)}</span>
               </button>
             );
           })}
@@ -630,10 +671,8 @@ export function Hotbar({
       )}
 
       {!isVisiting && toolMode === "machinery" && (
-        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
-          <span className="shrink-0 px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
-            Machinery
-          </span>
+        <div className="ink-panel flex max-w-[min(48rem,94vw)] flex-wrap items-center gap-1 rounded-2xl px-2 py-1.5">
+          <span className="px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">Machinery</span>
           {EQUIPMENT_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
@@ -646,15 +685,17 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "machinery") onToolModeChange("machinery");
                 }}
-                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
+                className={`ink-btn flex max-w-[11rem] items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[10px] leading-tight ${
                   active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
                 }`}
               >
-                <span className="flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
-                  {item.name}
+                <GearThumb id={id} />
+                <span className="min-w-0">
+                  <span className="block truncate">{item.name}</span>
+                  <span className={`block ${active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}`}>
+                    {ownedOrCost(state, id)}
+                  </span>
                 </span>
-                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{ownedOrCost(state, id)}</span>
               </button>
             );
           })}

@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, SelectedTarget, ToolMode, WelcomeBackSummary } from "@/lib/types";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { InspectorPanel } from "@/components/hud/InspectorPanel";
+import { JournalModal } from "@/components/hud/JournalModal";
 import { NeighborsModal } from "@/components/hud/NeighborsModal";
 import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
 import { TopBar } from "@/components/hud/TopBar";
@@ -35,6 +36,7 @@ export interface FarmHUDProps {
   onFocusCoord?: (x: number, z: number) => void;
   welcomeBack: WelcomeBackSummary | null;
   onDismissWelcomeBack: () => void;
+  onAcceptSuggestion?: (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => void;
   autonomous?: boolean;
   onToggleAutonomous?: () => void;
   selectedTarget?: SelectedTarget | null;
@@ -79,6 +81,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const selectedFieldCrop = props.selectedFieldCrop ?? fallbackFieldCrop;
   const onSelectedFieldCropChange = props.onSelectedFieldCropChange ?? setFallbackFieldCrop;
 
+  const [journalOpen, setJournalOpen] = useState(false);
   const [shopOpen, setShopOpen] = useState(false);
   const [shopTab, setShopTab] = useState<ShopTab>("market");
   const [neighborsOpen, setNeighborsOpen] = useState(false);
@@ -86,7 +89,14 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
 
-  const modalOpen = shopOpen || neighborsOpen || noteOpen || welcomeBack !== null;
+  const modalOpen = shopOpen || neighborsOpen || noteOpen || journalOpen || welcomeBack !== null;
+
+  const acceptSuggestion = (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => {
+    if (suggestion.cropId) onSelectedCropChange(suggestion.cropId);
+    if (suggestion.fishSpecies) onSelectedFishChange(suggestion.fishSpecies);
+    props.onAcceptSuggestion?.(suggestion);
+    onDismissWelcomeBack();
+  };
 
   const openShop = (tab: ShopTab) => {
     setShopTab(tab);
@@ -102,6 +112,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       }
       if (shopOpen) {
         setShopOpen(false);
+        return;
+      }
+      if (journalOpen) {
+        setJournalOpen(false);
         return;
       }
       if (neighborsOpen) {
@@ -133,6 +147,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     carryingAnimalId,
+    journalOpen,
     neighborsOpen,
     noteOpen,
     onDismissWelcomeBack,
@@ -192,6 +207,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onLeaveNote={() => setNoteOpen(true)}
         onOpenFarmers={() => openShop("farmers")}
         onOpenFeed={() => openShop("animals")}
+        onOpenJournal={() => setJournalOpen(true)}
       />
 
       {carriedAnimal && (
@@ -266,7 +282,16 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onVisitFarm={onVisitFarm}
         onPublishFarm={onPublishFarm}
       />
-      {welcomeBack && <WelcomeBackModal summary={welcomeBack} onDismiss={onDismissWelcomeBack} />}
+      <JournalModal
+        open={journalOpen}
+        state={state}
+        isVisiting={isVisiting}
+        onClose={() => setJournalOpen(false)}
+        onAction={onAction}
+      />
+      {welcomeBack && (
+        <WelcomeBackModal summary={welcomeBack} onDismiss={onDismissWelcomeBack} onAcceptSuggestion={acceptSuggestion} />
+      )}
 
       {noteOpen && (
         <div

@@ -103,7 +103,14 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
     case "deposit_warehouse":
     case "pickup_feed":
     case "pickup_wheat_for_mill":
+    case "pickup_workshop_input":
+    case "deliver_workshop_input":
+    case "collect_workshop_output":
+    case "pickup_merchant_trade":
+    case "deliver_merchant_trade":
       return "operate";
+    case "rest_bench":
+      return "feed";
     default:
       return "till";
   }
@@ -328,6 +335,26 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           return handleAction({ type: "pickup_feed", farmerId: farmer.id }).ok;
         case "pickup_wheat_for_mill":
           return handleAction({ type: "pickup_wheat_for_mill", farmerId: farmer.id }).ok;
+        case "pickup_workshop_input":
+          if (task.machineryId && task.itemId) {
+            return handleAction({
+              type: "pickup_workshop_input",
+              farmerId: farmer.id,
+              targetType: task.machineryId as import("@/lib/types").BuildingId,
+              itemId: task.itemId,
+            }).ok;
+          }
+          return false;
+        case "deliver_workshop_input":
+          return handleAction({ type: "deliver_workshop_input", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
+        case "collect_workshop_output":
+          return handleAction({ type: "collect_workshop_output", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
+        case "pickup_merchant_trade":
+          return handleAction({ type: "pickup_merchant_trade", farmerId: farmer.id }).ok;
+        case "deliver_merchant_trade":
+          return handleAction({ type: "deliver_merchant_trade", farmerId: farmer.id }).ok;
+        case "rest_bench":
+          return handleAction({ type: "rest_at_bench", farmerId: farmer.id, x: task.tx, z: task.tz }).ok;
         case "feed_animal":
           return task.animalId
             ? handleAction({ type: "feed_animal", animalId: task.animalId, farmerId: farmer.id }).ok
@@ -369,7 +396,14 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   );
 
   const handleTileClick = useCallback(
-    (x: number, z: number, animalId?: string, farmerId?: string, companionId?: string) => {
+    (
+      x: number,
+      z: number,
+      animalId?: string,
+      farmerId?: string,
+      companionId?: string,
+      merchantClicked?: boolean
+    ) => {
       ensureAudioUnlocked();
       const state = activeStateRef.current;
       const mode = toolModeRef.current;
@@ -377,6 +411,11 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
       if (carryingAnimalIdRef.current && !isVisitingRef.current) {
         handleAnimalDrop(carryingAnimalIdRef.current, x, z);
+        return;
+      }
+
+      if (merchantClicked && mode === "none" && !isVisitingRef.current) {
+        setSelectedTarget({ kind: "merchant" });
         return;
       }
 
@@ -610,6 +649,21 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     setFocusTargetSignal((prev) => ({ x, z, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
+  const handleAcceptSuggestion = useCallback(
+    (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => {
+      if (suggestion.cropId) {
+        setSelectedCrop(suggestion.cropId);
+        setSelectedFieldCrop(suggestion.cropId);
+        setToolMode("till");
+      } else if (suggestion.fishSpecies) {
+        setSelectedFish(suggestion.fishSpecies);
+        setToolMode("fish");
+      }
+      setWelcomeBack(null);
+    },
+    []
+  );
+
   // Initialize farm state, offline catch-up, URL ?visit param, and soundscape
   useEffect(() => {
     const now = Date.now();
@@ -805,6 +859,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onFocusCoord={handleFocusCoord}
         welcomeBack={welcomeBack}
         onDismissWelcomeBack={() => setWelcomeBack(null)}
+        onAcceptSuggestion={handleAcceptSuggestion}
       />
     </main>
   );
