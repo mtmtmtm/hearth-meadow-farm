@@ -8,6 +8,7 @@ import {
   House,
   Locate,
   PenLine,
+  Sparkles,
   Store,
   Sun,
   Tractor,
@@ -43,6 +44,8 @@ export interface TopBarProps {
   onFocusCoord?: (x: number, z: number) => void;
   onReturnHome: () => void;
   onLeaveNote: () => void;
+  autonomous?: boolean;
+  onToggleAutonomous?: () => void;
 }
 
 function clockParts(timeOfDay: number): { name: string; clock: string } {
@@ -98,6 +101,8 @@ export function TopBar({
   onFocusCoord,
   onReturnHome,
   onLeaveNote,
+  autonomous = false,
+  onToggleAutonomous,
 }: TopBarProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.name);
@@ -252,6 +257,24 @@ export function TopBar({
         </div>
 
         <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
+          <button
+            type="button"
+            className={
+              autonomous
+                ? "ink-btn inline-flex items-center gap-1.5 rounded-full bg-[var(--forest)] px-2.5 py-1 text-xs text-[var(--cream)]"
+                : chip
+            }
+            aria-pressed={autonomous}
+            title="Hand off controls — let the farmer tend the farm automatically (H)"
+            onClick={() => onToggleAutonomous?.()}
+          >
+            {autonomous ? (
+              <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-[var(--wheat)]" aria-hidden />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" strokeWidth={2.25} />
+            )}
+            {autonomous ? "Hands-Off: ON" : "Hands-Off"}
+          </button>
           {!isVisiting && (
             <button type="button" className={chip} onClick={onOpenShop}>
               <Store className="h-3.5 w-3.5" strokeWidth={2.25} />

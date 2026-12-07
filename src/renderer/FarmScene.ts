@@ -4,11 +4,12 @@ import {
   WORLD_SIZE, getTile, inBounds, tileIndex,
   type AnimalInstance, type CropId, type FarmState, type FarmTile, type MachineryId, type ToolMode,
 } from "@/lib/types";
-import { StyleBAtlas, STYLE_B, TAU, seededInk, type FarmerPose, type GrowthStage, type StyleBSprite } from "./styleBAtlas";
+import { FARMHOUSE_FLUE, StyleBAtlas, STYLE_B, TAU, seededInk, type FarmerPose, type GrowthStage, type StyleBSprite } from "./styleBAtlas";
 
 type TilePoint = { x: number; z: number };
 type Pick = { tile: TilePoint; animalId?: string };
 type ArtMesh = THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+type GroundMesh = THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
 
 export interface FarmSceneOptions {
   getState: () => FarmState;
@@ -221,9 +222,10 @@ class GroundPaint {
 
 class Terrain {
   readonly ground = new GroundPaint();
-  readonly surface: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  readonly surface: GroundMesh;
   private readonly side: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
   private readonly heights = new Float32Array((GRID + 1) ** 2);
+  readonly heightMap = new THREE.DataTexture(this.heights, GRID + 1, GRID + 1, THREE.RedFormat, THREE.FloatType);
   private readonly elevations = new Float32Array(WORLD_SIZE ** 2).fill(Number.NaN);
 
   constructor(scene: THREE.Scene) {
@@ -239,7 +241,37 @@ class Terrain {
     geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array((GRID + 1) ** 2 * 3), 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
     geometry.setIndex(index);
-    this.surface = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ map: this.ground.texture }));
+    this.surface = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
+      uniforms: {
+        uGround: { value: this.ground.texture }, uTint: { value: new THREE.Color(0xffffff) },
+        uSun: { value: new THREE.Vector3(0, 1, 0) }, uRelief: { value: 0 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        void main() {
+          vUv = uv;
+          vNormal = normal;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform sampler2D uGround;
+        uniform vec3 uTint;
+        uniform vec3 uSun;
+        uniform float uRelief;
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        void main() {
+          float slope = dot(normalize(vNormal), uSun) - uSun.y;
+          float highlight = max(slope, 0.0) * uRelief;
+          float shade = max(-slope, 0.0) * uRelief;
+          vec3 relief = 1.0 + highlight * vec3(1.17, 0.96, 0.57) - shade * vec3(1.14, 0.99, 0.82);
+          gl_FragColor = vec4(texture2D(uGround, vUv).rgb * uTint * relief, 1.0);
+          #include <colorspace_fragment>
+        }
+      `,
+    }));
     this.side = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
       map: this.paintEdges(), vertexColors: true, side: THREE.DoubleSide,
     }));
@@ -299,6 +331,8 @@ class Terrain {
       positions.setXYZ(vertex, x * .5, y, z * .5);
     }
     positions.needsUpdate = true;
+    this.heightMap.needsUpdate = true;
+    this.surface.geometry.computeVertexNormals();
     this.surface.geometry.computeBoundingSphere();
     this.surface.geometry.computeBoundingBox();
     this.reshapeSides();
@@ -350,13 +384,17 @@ class Terrain {
     return fx + fz <= 1 ? a + (b - a) * fx + (c - a) * fz : d + (c - d) * (1 - fx) + (b - d) * (1 - fz);
   }
 
-  tint(color: THREE.Color) {
-    this.surface.material.color.copy(color);
+  light(color: THREE.Color, sun: THREE.Vector3, relief: number) {
+    const uniforms = this.surface.material.uniforms;
+    uniforms.uTint.value.copy(color);
+    uniforms.uSun.value.copy(sun);
+    uniforms.uRelief.value = relief;
     this.side.material.color.copy(color);
   }
 
   dispose() {
     this.ground.texture.dispose();
+    this.heightMap.dispose();
     this.side.material.map?.dispose();
     for (const mesh of [this.surface, this.side]) {
       mesh.geometry.dispose();
@@ -378,21 +416,114 @@ const LIGHT = [
   { at: 1, sky: "#1d283d", horizon: "#49516b", tint: "#8393b6", night: 1 },
 ].map(frame => ({ ...frame, sky: new THREE.Color(frame.sky), horizon: new THREE.Color(frame.horizon), tint: new THREE.Color(frame.tint) }));
 
+const SUN_ARC = [
+  { at: 0, bearing: -Math.PI, length: .57 },
+  { at: .15, bearing: -Math.PI * .96, length: .56 },
+  { at: .25, bearing: -Math.PI * .875, length: 1.36 },
+  { at: .50, bearing: -Math.PI * .50, length: .44 },
+  { at: .72, bearing: Math.PI * .125, length: 1.55 },
+  { at: .83, bearing: Math.PI * .43, length: 1.30 },
+  { at: .90, bearing: Math.PI * .70, length: .60 },
+  { at: 1, bearing: Math.PI, length: .57 },
+];
+
+const SHADOW_COLORS = {
+  daylight: new THREE.Color("#2c2a3a"), golden: new THREE.Color("#382628"),
+  moon: new THREE.Color("#14192b"), overcast: new THREE.Color("#434653"),
+};
+
+// Each decal uses the same half-tile vertices and diagonals as the terrain it covers.
+const GROUND_VERTEX = /* glsl */`
+  uniform sampler2D uHeightMap;
+  uniform float uLift;
+  varying vec2 vGround;
+  void main() {
+    vGround = position.xz + modelMatrix[3].xz;
+    float y = texture2D(uHeightMap, (vGround * 2.0 + 0.5) / ${GRID + 1}.0).r;
+    gl_Position = projectionMatrix * viewMatrix * vec4(vGround.x, y + uLift, vGround.y, 1.0);
+  }
+`;
+
+const CAST_FRAGMENT = /* glsl */`
+  uniform sampler2D uMap;
+  uniform mat3 uShadowUv;
+  uniform vec4 uContact;
+  uniform vec4 uAnnexContact;
+  uniform vec3 uShadowTint;
+  uniform float uCastOpacity;
+  uniform float uContactOpacity;
+  uniform float uPenumbra;
+  uniform float uFacing;
+  uniform bool uHasCast;
+  varying vec2 vGround;
+
+  float alphaAt(vec2 p) {
+    vec2 inside = step(vec2(0.0), p) * step(p, vec2(1.0));
+    return texture2D(uMap, p).a * inside.x * inside.y;
+  }
+
+  float contactAt(vec4 footprint) {
+    if (footprint.z == 0.0) return 0.0;
+    vec2 offset = vGround - footprint.xy;
+    vec2 ellipse = vec2(offset.x - offset.y, offset.x + offset.y) * 0.70710678 / footprint.zw;
+    return 1.0 - smoothstep(0.15, 1.0, length(ellipse));
+  }
+
+  void main() {
+    float silhouette = 0.0;
+    if (uHasCast) {
+      vec2 vUv = (uShadowUv * vec3(vGround, 1.0)).xy;
+      if (uFacing < 0.0) vUv.x = 1.0 - vUv.x;
+      float tip = clamp(vUv.y, 0.0, 1.0);
+      float blur = mix(0.0015, uPenumbra, tip);
+      vec2 tapX = vec2(blur, 0.0);
+      vec2 tapY = vec2(0.0, blur * 0.72);
+      float coverage = 0.36 * alphaAt(vUv) + 0.16 * (
+        alphaAt(vUv + tapX) + alphaAt(vUv - tapX) + alphaAt(vUv + tapY) + alphaAt(vUv - tapY)
+      );
+      silhouette = coverage * mix(1.0, 0.38, tip) * uCastOpacity;
+    }
+    float contact = max(contactAt(uContact), contactAt(uAnnexContact)) * uContactOpacity;
+    float opacity = silhouette + contact * (1.0 - silhouette);
+    if (opacity < 0.002) discard;
+    gl_FragColor = vec4(uShadowTint * (1.0 - 0.42 * contact), opacity);
+    #include <colorspace_fragment>
+  }
+`;
+
+const SPILL_FRAGMENT = /* glsl */`
+  uniform vec4 uPool;
+  uniform float uIntensity;
+  uniform vec3 uWarm;
+  varying vec2 vGround;
+  void main() {
+    vec2 offset = vGround - uPool.xy;
+    vec2 ellipse = vec2(offset.x - offset.y, offset.x + offset.y) * 0.70710678 / uPool.zw;
+    float radius = length(ellipse);
+    float falloff = 1.0 - smoothstep(0.0, 1.0, radius);
+    gl_FragColor = vec4(uWarm, uIntensity * falloff * falloff);
+    #include <colorspace_fragment>
+  }
+`;
+
 interface Figure {
   mesh: ArtMesh;
   art: StyleBSprite;
-  shadow: ArtMesh | null;
-  castsSilhouette: boolean;
+  shadow: GroundMesh | null;
+  contact: "base" | "foundation" | null;
+  billboard: boolean;
   scale: number;
 }
 
 interface AnimatedFigure {
   figure: Figure;
-  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow";
+  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse";
   x: number;
   z: number;
   phase: number;
   detail?: ArtMesh;
+  rotor?: Figure;
+  spill?: GroundMesh;
   droplets?: ArtMesh[];
 }
 
@@ -401,6 +532,7 @@ interface TileArt {
   group: THREE.Group;
   animated: AnimatedFigure[];
   figures: Figure[];
+  materials: THREE.Material[];
 }
 
 interface AnimalArt {
@@ -492,6 +624,9 @@ export class FarmScene {
   private readonly screenShift = new THREE.Vector3();
   private readonly slopeAxisX = new THREE.Vector3(1, 0, 0);
   private readonly slopeAxisZ = new THREE.Vector3(0, 0, 1);
+  private readonly cameraRight = new THREE.Vector3();
+  private readonly cameraUp = new THREE.Vector3();
+  private readonly cameraToward = DIAGONAL.clone().normalize();
   private readonly terrain: Terrain;
   private readonly atlas = new StyleBAtlas();
   private readonly tileArt = new Map<number, TileArt>();
@@ -500,12 +635,19 @@ export class FarmScene {
   private readonly overlayRoot = new THREE.Group();
   private readonly solidMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly effectMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
-  private readonly castMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly geometries = new Map<number, THREE.PlaneGeometry>();
+  private readonly groundPatches = new Map<number, THREE.BufferGeometry>();
+  private readonly sun = new THREE.Vector3();
+  private readonly projection = new THREE.Vector2();
+  private readonly projectedRight = new THREE.Vector3();
+  private readonly projectedUp = new THREE.Vector3();
+  private readonly shadowLight = {
+    uShadowTint: { value: SHADOW_COLORS.daylight.clone() },
+    uCastOpacity: { value: .42 }, uContactOpacity: { value: .46 }, uPenumbra: { value: .016 },
+  };
   private readonly raycaster = new THREE.Raycaster();
   private readonly cursor = new THREE.Vector2();
   private readonly pointer = new THREE.Vector2();
-  private readonly shadowMaterial: THREE.MeshBasicMaterial;
   private readonly farmer: Figure;
   private readonly sky: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private readonly tint = new THREE.Color(0xffffff);
@@ -550,9 +692,6 @@ export class FarmScene {
   private stormAmount = 0;
   private nightAmount = 0;
   private windmillAngle = 0;
-  private shadowBearing = .35;
-  private shadowLength = 1;
-  private castOpacity = .28;
   private elapsed = 0;
   private worldKey = "";
   private penKey = "";
@@ -575,8 +714,6 @@ export class FarmScene {
     this.sky = this.createSky();
     this.terrain = new Terrain(this.scene);
     this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
-    this.shadowMaterial = this.effectMaterial(this.atlas.decoration("shadow"));
-    this.shadowMaterial.opacity = .54;
     this.farmer = this.makeFigure(this.atlas.farmer("idle"), .0225, this.figureRoot, true);
     this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
     this.hoverMark.renderOrder = 5;
@@ -650,6 +787,8 @@ export class FarmScene {
     this.camera.lookAt(this.center);
     this.camera.updateProjectionMatrix();
     this.camera.updateMatrixWorld();
+    this.cameraRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    this.cameraUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
   }
 
   private createSky() {
@@ -728,28 +867,18 @@ export class FarmScene {
     return mesh;
   }
 
-  private makeFigure(art: StyleBSprite, scale: number, parent: THREE.Object3D, shadow: boolean): Figure {
+  private makeFigure(art: StyleBSprite, scale: number, parent: THREE.Object3D, cast: boolean, contact: Figure["contact"] = "base", billboard = true): Figure {
     const mesh = new THREE.Mesh(this.geometry(art.pivotY), this.solidMaterial(art));
     mesh.scale.set(art.pixelWidth * scale, art.pixelHeight * scale, 1);
     mesh.quaternion.copy(this.camera.quaternion);
     parent.add(mesh);
-    const castsSilhouette = shadow && art.pixelHeight * scale > 1.95;
-    let contact: ArtMesh | null = null;
-    if (castsSilhouette) {
-      let material = this.castMaterials.get(art.texture);
-      if (!material) {
-        material = new THREE.MeshBasicMaterial({
-          map: art.texture, color: "#3c3027", opacity: this.castOpacity, alphaTest: .035,
-          transparent: true, depthWrite: false, side: THREE.DoubleSide,
-        });
-        this.castMaterials.set(art.texture, material);
-      }
-      contact = new THREE.Mesh(this.geometry(art.pivotY), material);
-      parent.add(contact);
-    } else if (shadow) {
-      contact = this.effect(this.atlas.decoration("shadow"), parent);
-    }
-    return { mesh, art, shadow: contact, castsSilhouette, scale };
+    const shadow = cast ? this.groundDecal(parent, .014, -3, CAST_FRAGMENT, {
+      ...this.shadowLight,
+      uMap: { value: art.texture }, uShadowUv: { value: new THREE.Matrix3() },
+      uContact: { value: new THREE.Vector4() }, uAnnexContact: { value: new THREE.Vector4() },
+      uFacing: { value: 1 }, uHasCast: { value: false },
+    }) : null;
+    return { mesh, art, shadow, contact, billboard, scale };
   }
 
   private setArt(figure: Figure, art: StyleBSprite) {
@@ -757,6 +886,130 @@ export class FarmScene {
     figure.art = art;
     figure.mesh.material = this.solidMaterial(art);
     figure.mesh.geometry = this.geometry(art.pivotY);
+    if (figure.shadow) figure.shadow.material.uniforms.uMap.value = art.texture;
+  }
+
+  private groundDecal(parent: THREE.Object3D, lift: number, order: number, fragmentShader: string, uniforms: Record<string, THREE.IUniform>, additive = false) {
+    const material = new THREE.ShaderMaterial({
+      uniforms: { uHeightMap: { value: this.terrain.heightMap }, uLift: { value: lift }, ...uniforms },
+      vertexShader: GROUND_VERTEX, fragmentShader, transparent: true, depthWrite: false,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+    const mesh = new THREE.Mesh(this.groundPatch(1, 1), material);
+    mesh.renderOrder = order;
+    mesh.visible = false;
+    parent.add(mesh);
+    return mesh;
+  }
+
+  private groundPatch(width: number, depth: number) {
+    const key = width * (GRID + 1) + depth;
+    let geometry = this.groundPatches.get(key);
+    if (!geometry) {
+      const stride = width + 1;
+      const positions: number[] = [], indices: number[] = [];
+      for (let z = 0; z <= depth; z++) for (let x = 0; x <= width; x++) {
+        positions.push(x * .5, 0, z * .5);
+        if (x < width && z < depth) {
+          const i = z * stride + x;
+          indices.push(i, i + stride, i + 1, i + 1, i + stride, i + stride + 1);
+        }
+      }
+      geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setIndex(indices);
+      geometry.computeBoundingSphere();
+      // The vertex shader drapes the flat patch over elevations above and below its origin.
+      geometry.boundingSphere!.radius += 2;
+      this.groundPatches.set(key, geometry);
+    }
+    return geometry;
+  }
+
+  private placeGroundDecal(mesh: GroundMesh, minX: number, minZ: number, maxX: number, maxZ: number) {
+    const x = clamp(Math.floor(minX * 2), 0, GRID), z = clamp(Math.floor(minZ * 2), 0, GRID);
+    const width = clamp(Math.ceil(maxX * 2), 0, GRID) - x;
+    const depth = clamp(Math.ceil(maxZ * 2), 0, GRID) - z;
+    mesh.visible = width > 0 && depth > 0;
+    if (!mesh.visible) return;
+    mesh.geometry = this.groundPatch(width, depth);
+    mesh.position.set(x * .5, this.terrain.height(x * .5, z * .5), z * .5);
+  }
+
+  private updateShadow(figure: Figure) {
+    const { mesh, shadow, contact, art } = figure;
+    if (!shadow) return;
+    const uniforms = shadow.material.uniforms;
+    const width = Math.abs(mesh.scale.x), height = mesh.scale.y;
+    const right = this.projectedRight.set(1, 0, 0).applyQuaternion(mesh.quaternion);
+    const up = this.projectedUp.set(0, 1, 0).applyQuaternion(mesh.quaternion);
+    if (figure.billboard) {
+      // Artwork faces the camera, but its ink silhouette casts as an upright object.
+      for (const axis of [right, up]) {
+        const vertical = axis.y / this.cameraUp.y;
+        axis.addScaledVector(this.cameraUp, -vertical);
+        axis.y = vertical;
+      }
+    }
+    const ux = (right.x + right.y * this.projection.x) * width;
+    const uz = (right.z + right.y * this.projection.y) * width;
+    const vx = (up.x + up.y * this.projection.x) * height;
+    const vz = (up.z + up.y * this.projection.y) * height;
+    const { x, y, z } = mesh.position;
+    const rise = y - this.terrain.height(x, z) - .037;
+    const originX = x + rise * this.projection.x - ux * .5 - vx * art.pivotY;
+    const originZ = z + rise * this.projection.y - uz * .5 - vz * art.pivotY;
+    const determinant = ux * vz - uz * vx;
+    const hasCast = Math.abs(determinant) > .004;
+    uniforms.uFacing.value = Math.sign(mesh.scale.x);
+    uniforms.uHasCast.value = hasCast;
+    if (hasCast) {
+      uniforms.uShadowUv.value.set(
+        vz / determinant, -vx / determinant, (vx * originZ - vz * originX) / determinant,
+        -uz / determinant, ux / determinant, (uz * originX - ux * originZ) / determinant,
+        0, 0, 1,
+      );
+    }
+
+    const foundation = contact === "foundation";
+    const contactX = foundation ? x - .45 : x;
+    const contactZ = foundation ? z + .78 : z;
+    const across = contact ? width * .29 : 0;
+    const along = contact ? (foundation ? .91 : Math.min(.44, width * .15 + .045)) : 0;
+    uniforms.uContact.value.set(contactX, contactZ, across, along);
+    const reach = Math.hypot(across, along) * Math.SQRT1_2;
+    const minX = hasCast ? originX + Math.min(0, ux) + Math.min(0, vx) : contactX;
+    const minZ = hasCast ? originZ + Math.min(0, uz) + Math.min(0, vz) : contactZ;
+    const maxX = hasCast ? originX + Math.max(0, ux) + Math.max(0, vx) : contactX;
+    const maxZ = hasCast ? originZ + Math.max(0, uz) + Math.max(0, vz) : contactZ;
+    if (!hasCast && !contact) {
+      shadow.visible = false;
+      return;
+    }
+    const padding = this.shadowLight.uPenumbra.value * Math.max(width, Math.hypot(vx, vz));
+    let left = Math.min(minX - padding, contactX - reach), back = Math.min(minZ - padding, contactZ - reach);
+    let rightEdge = Math.max(maxX + padding, contactX + reach), front = Math.max(maxZ + padding, contactZ + reach);
+    if (foundation) {
+      const annexX = x + .40, annexZ = z - 1.30, annexWidth = width * .20, annexDepth = .64;
+      uniforms.uAnnexContact.value.set(annexX, annexZ, annexWidth, annexDepth);
+      const annexReach = Math.hypot(annexWidth, annexDepth) * Math.SQRT1_2;
+      left = Math.min(left, annexX - annexReach);
+      back = Math.min(back, annexZ - annexReach);
+      rightEdge = Math.max(rightEdge, annexX + annexReach);
+      front = Math.max(front, annexZ + annexReach);
+    }
+    this.placeGroundDecal(shadow, left, back, rightEdge, front);
+  }
+
+  private lightPool(parent: THREE.Object3D, x: number, z: number, width: number, depth: number, color: string) {
+    const pool = this.groundDecal(parent, .025, -2, SPILL_FRAGMENT, {
+      uPool: { value: new THREE.Vector4(x, z, width, depth) },
+      uIntensity: { value: 0 }, uWarm: { value: new THREE.Color(color) },
+    }, true);
+    const reach = Math.hypot(width, depth) * Math.SQRT1_2;
+    this.placeGroundDecal(pool, x - reach, z - reach, x + reach, z + reach);
+    pool.visible = false;
+    return pool;
   }
 
   private layFlat(mesh: ArtMesh, x: number, z: number, width: number, depth: number, height = .022, rotation = 0) {
@@ -773,22 +1026,11 @@ export class FarmScene {
   }
 
   private placeFigure(figure: Figure, x: number, z: number, bob = 0, roll = 0, facing = 1, stretch = 1) {
-    const { mesh, art, scale, shadow } = figure;
+    const { mesh, art, scale } = figure;
     mesh.position.set(x, this.terrain.height(x, z) + .037 + bob, z);
     mesh.quaternion.copy(this.camera.quaternion);
     mesh.rotateZ(roll);
     mesh.scale.set(art.pixelWidth * scale * facing, art.pixelHeight * scale * stretch, 1);
-    if (shadow) {
-      const width = art.pixelWidth * scale;
-      const height = art.pixelHeight * scale;
-      if (figure.castsSilhouette) {
-        this.layFlat(shadow, x, z, width * .82, height * .48 * this.shadowLength, .034, this.shadowBearing + Math.PI);
-      } else {
-        const offset = Math.min(.6, height * .16 * this.shadowLength);
-        this.layFlat(shadow, x + Math.sin(this.shadowBearing) * offset, z + Math.cos(this.shadowBearing) * offset,
-          width * .75, height * .37 * this.shadowLength + .16, .015, this.shadowBearing);
-      }
-    }
   }
 
   private placeBillboard(mesh: ArtMesh, x: number, y: number, z: number, width: number, height: number, roll = 0) {
@@ -815,7 +1057,8 @@ export class FarmScene {
 
   private makeRail(parent: THREE.Group, x: number, z: number, dx: number, dz: number, gate: boolean, broken: boolean) {
     const art = this.atlas.rails(gate, broken);
-    const mesh = this.makeFigure(art, 1, parent, false).mesh;
+    const figure = this.makeFigure(art, 1, parent, true, null, false);
+    const { mesh } = figure;
     const start = this.terrain.height(x, z);
     const end = this.terrain.height(x + dx, z + dz);
     const distance = Math.hypot(dx, dz);
@@ -823,9 +1066,10 @@ export class FarmScene {
     mesh.rotation.set(0, -Math.atan2(dz, dx), 0);
     mesh.rotateZ(Math.atan2(end - start, distance));
     mesh.scale.set(distance * 1.045, .70, 1);
+    return figure;
   }
 
-  private drawFence(state: FarmState, tile: FarmTile, group: THREE.Group) {
+  private drawFence(state: FarmState, tile: FarmTile, group: THREE.Group, figures: Figure[]) {
     const structure = tile.structure;
     if (!structure) return;
     const x = tile.x + .5, z = tile.z + .5;
@@ -836,61 +1080,83 @@ export class FarmScene {
       const dx = axis === 0 ? 1 : 0, dz = 1 - dx;
       const hx = x - dx * .48, hz = z - dz * .48;
       for (const [px, pz] of [[hx, hz], [x + dx * .48, z + dz * .48]]) {
-        this.placeFigure(this.makeFigure(post, .014, group, false), px, pz);
+        const figure = this.makeFigure(post, .014, group, true);
+        this.placeFigure(figure, px, pz);
+        figures.push(figure);
       }
-      this.makeRail(group, hx, hz,
+      figures.push(this.makeRail(group, hx, hz,
         structure.isOpen ? -dz * .96 : dx * .96,
-        structure.isOpen ? dx * .96 : dz * .96, true, damaged);
+        structure.isOpen ? dx * .96 : dz * .96, true, damaged));
       return;
     }
-    this.placeFigure(this.makeFigure(post, .014, group, false), x, z, 0, damaged ? -.21 : 0);
+    const figure = this.makeFigure(post, .014, group, true);
+    this.placeFigure(figure, x, z, 0, damaged ? -.21 : 0);
+    figures.push(figure);
     for (const [dx, dz] of DIRECTIONS) {
       const neighbor = getTile(state, tile.x + dx, tile.z + dz);
       if (!isFence(neighbor)) continue;
       if (neighbor?.structure?.type === "gate" && gateAxis(state, neighbor.x, neighbor.z) !== (dx ? 0 : 1)) continue;
-      this.makeRail(group, x, z, dx * .5, dz * .5, false, damaged);
+      figures.push(this.makeRail(group, x, z, dx * .5, dz * .5, false, damaged));
     }
   }
 
   private drawTile(state: FarmState, tile: FarmTile, key: string): TileArt {
     const group = new THREE.Group(), animated: AnimatedFigure[] = [], figures: Figure[] = [];
+    const materials: THREE.Material[] = [];
     const { crop, structure, pest } = tile;
     const x = tile.x + .5, z = tile.z + .5;
     const rand = seededInk(state.seed + tileIndex(tile.x, tile.z) * 8819);
     const phase = rand() * TAU;
-    const add = (art: StyleBSprite, scale: number, shadow: boolean, px = x, pz = z, rise = 0) => {
-      const figure = this.makeFigure(art, scale, group, shadow);
+    const add = (art: StyleBSprite, scale: number, shadow: boolean, px = x, pz = z, rise = 0, contact: Figure["contact"] = "base") => {
+      const figure = this.makeFigure(art, scale, group, shadow, contact);
       this.placeFigure(figure, px, pz, rise);
-      figures.push(figure);
+      if (figure.shadow) figures.push(figure);
       return figure;
     };
     if (crop) {
       const stage = growthStage(crop.growth);
-      const tree = CROP_CATALOG[crop.id].isTree;
+      const tree = CROP_CATALOG[crop.id].isTree === true;
       const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed));
       const scale = (tree ? (stage === 2 ? .0165 : .020) : crop.id === "wheat" ? .0192 : .021) * (crop.nibbled ? .87 : 1);
-      const figure = add(art, scale, stage >= 1);
+      const figure = add(art, scale, stage >= 2 || (tree && stage === 1));
       animated.push({ figure, type: "foliage", x, z, phase });
     }
     if (structure) {
       if (isFence(tile)) {
-        this.drawFence(state, tile, group);
+        this.drawFence(state, tile, group, figures);
       } else {
-        const sizes = { barn: .027, coop: .020, wild_tree: .019, rock: .018, tractor: .021, windmill: .025 };
+        const sizes = { barn: .023, coop: .020, wild_tree: .019, rock: .018, tractor: .021, windmill: .025 };
         const type = structure.type;
         const scale = sizes[type as keyof typeof sizes] ?? .019;
-        const figure = add(this.atlas.structure(type), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1), true);
+        const figure = add(this.atlas.structure(type), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1),
+          true, x, z, 0, type === "barn" ? "foundation" : "base");
         if (type === "wild_tree") animated.push({ figure, type: "foliage", x, z, phase });
         if (type === "windmill") {
-          const detail = this.effect(this.atlas.decoration("windmill_sails"), group);
-          detail.material = this.solidMaterial(this.atlas.decoration("windmill_sails"));
-          animated.push({ figure, type, x, z, phase, detail });
+          const rotor = this.makeFigure(this.atlas.decoration("windmill_sails"), 1, group, true, null);
+          figures.push(rotor);
+          animated.push({ figure, type, x, z, phase, rotor });
         }
         if (type === "lantern") {
           const detail = this.effect(this.atlas.decoration("glow"), group);
-          detail.material = this.effectMaterial(this.atlas.decoration("glow"));
           detail.material.blending = THREE.AdditiveBlending;
-          animated.push({ figure, type, x, z, phase, detail, droplets: [this.effect(this.atlas.decoration("glow"), group)] });
+          const spill = this.lightPool(group, x + .19, z + .13, 1.42, 1.28, "#f6b960");
+          materials.push(spill.material);
+          animated.push({ figure, type, x, z, phase, detail, spill });
+        }
+        if (type === "barn") {
+          const detail = this.effect(this.atlas.farmhouseLights(), group);
+          detail.material.blending = THREE.AdditiveBlending;
+          detail.renderOrder = 2;
+          const spill = this.lightPool(group, x - .33, z + 1.12, 2.25, 1.48, "#ffc078");
+          const droplets = Array.from({ length: 6 }, () => {
+            const smoke = this.effect(this.atlas.decoration("hearth_smoke"), group);
+            smoke.material = smoke.material.clone();
+            smoke.renderOrder = 3;
+            materials.push(smoke.material);
+            return smoke;
+          });
+          materials.push(spill.material);
+          animated.push({ figure, type: "farmhouse", x, z, phase, detail, droplets, spill });
         }
         if (type === "sprinkler") {
           const droplets = Array.from({ length: 12 }, () => this.effect(this.atlas.decoration("mist"), group));
@@ -911,7 +1177,13 @@ export class FarmScene {
       if (pest.type === "crow") animated.push({ figure, type: "crow", x: x + .21, z: z + .19, phase });
     }
     if (group.children.length) this.figureRoot.add(group);
-    return { key, group, animated, figures };
+    for (const { shadow } of figures) if (shadow) materials.push(shadow.material);
+    return { key, group, animated, figures, materials };
+  }
+
+  private removeTile({ group, materials }: TileArt) {
+    group.removeFromParent();
+    for (const material of materials) material.dispose();
   }
 
   private syncWorld(state: FarmState) {
@@ -919,7 +1191,7 @@ export class FarmScene {
     const newFarm = this.worldKey !== identity;
     if (newFarm) {
       this.worldKey = identity;
-      for (const { group } of this.tileArt.values()) group.removeFromParent();
+      for (const tile of this.tileArt.values()) this.removeTile(tile);
       this.tileArt.clear();
       this.previousTiles.clear();
       this.penKey = "";
@@ -933,7 +1205,7 @@ export class FarmScene {
       const key = this.tileSignature(state, tile);
       const existing = this.tileArt.get(index);
       if (reshaped || existing?.key !== key) {
-        existing?.group.removeFromParent();
+        if (existing) this.removeTile(existing);
         this.tileArt.set(index, this.drawTile(state, tile, key));
       }
       if (tile.ground === "water" && (tile.x + 2 * tile.z) % 3 !== 0 && waterIndex < 80) {
@@ -951,7 +1223,8 @@ export class FarmScene {
     }
     for (const index of this.previousTiles) {
       if (present.has(index)) continue;
-      this.tileArt.get(index)?.group.removeFromParent();
+      const tile = this.tileArt.get(index);
+      if (tile) this.removeTile(tile);
       this.tileArt.delete(index);
     }
     this.previousTiles = present;
@@ -984,24 +1257,25 @@ export class FarmScene {
     const wind = clamp(state.clock.windStrength, 0, 1);
     this.windmillAngle = (this.windmillAngle + dt * (.24 + wind * 1.7)) % TAU;
     for (const { animated } of this.tileArt.values()) for (const entry of animated) {
-      const { figure, type, x, z, phase, detail, droplets } = entry;
+      const { figure, type, x, z, phase, detail, rotor, droplets, spill } = entry;
       if (type === "foliage") {
         const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44) * (.009 + wind * .055);
         figure.mesh.quaternion.copy(this.camera.quaternion);
         figure.mesh.rotateZ(lean);
-      } else if (type === "windmill" && detail) {
+      } else if (type === "windmill" && rotor) {
         const toward = .19;
-        this.placeBillboard(detail, x + toward, figure.mesh.position.y + 1.51, z + toward, 2.91, 2.91, this.windmillAngle + phase);
-      } else if (type === "lantern" && detail && droplets) {
-        const glow = this.atlas.decoration("glow");
-        this.effectMaterial(glow).opacity = this.nightAmount * .72;
+        this.placeBillboard(rotor.mesh, x + toward, figure.mesh.position.y + 1.51, z + toward, 2.91, 2.91, this.windmillAngle + phase);
+      } else if (type === "lantern" && detail && spill) {
+        detail.material.opacity = this.nightAmount * .72;
         detail.visible = this.nightAmount > .08;
-        droplets[0].visible = detail.visible;
+        spill.visible = detail.visible;
         if (detail.visible) {
           const radius = .82 + .05 * Math.sin(t * 5.5 + phase);
           this.placeBillboard(detail, x + .21, figure.mesh.position.y + .36, z, radius, radius);
-          this.layFlat(droplets[0], x + .19, z + .13, 2.63, 2.42, .035);
+          spill.material.uniforms.uIntensity.value = this.nightAmount * (.32 + radius * .1);
         }
+      } else if (type === "farmhouse" && detail && droplets && spill) {
+        this.animateFarmhouse(figure, detail, droplets, spill, t, phase, wind);
       } else if (type === "sprinkler" && droplets) {
         for (const [i, droplet] of droplets.entries()) {
           const age = (t * .81 + i * .129) % 1;
@@ -1013,6 +1287,37 @@ export class FarmScene {
       } else if (type === "crow") {
         this.placeFigure(figure, x, z, .18 + Math.sin(t * 4.2 + phase) * .075, .09 * Math.sin(t * 2.3 + phase));
       }
+    }
+    for (const { figures } of this.tileArt.values()) for (const figure of figures) this.updateShadow(figure);
+  }
+
+  private animateFarmhouse(figure: Figure, windows: ArtMesh, smoke: ArtMesh[], spill: GroundMesh, t: number, phase: number, wind: number) {
+    const { mesh, scale } = figure;
+    const light = THREE.MathUtils.smoothstep(this.nightAmount + this.rainAmount * .13, .07, .71);
+    windows.visible = spill.visible = light > .008;
+    if (windows.visible) {
+      windows.position.copy(mesh.position).addScaledVector(this.cameraToward, .018);
+      windows.quaternion.copy(mesh.quaternion);
+      windows.scale.copy(mesh.scale);
+      windows.material.opacity = light * .91;
+      spill.material.uniforms.uIntensity.value = light * .43;
+    }
+    const flueX = FARMHOUSE_FLUE[0] * scale, flueY = -FARMHOUSE_FLUE[1] * scale;
+    const driftSign = Math.sin(phase) < 0 ? -1 : 1;
+    for (const [i, puff] of smoke.entries()) {
+      const age = (t * .25 + i / smoke.length + phase) % 1;
+      const drift = driftSign * (wind * 1.65 + .16) * age * age;
+      const curl = Math.sin(age * 8.5 + phase) * age * .27;
+      puff.position.copy(mesh.position)
+        .addScaledVector(this.cameraRight, flueX + drift + curl)
+        .addScaledVector(this.cameraUp, flueY + age * (1.42 - wind * .33))
+        .addScaledVector(this.cameraToward, .02 + age * .12);
+      puff.quaternion.copy(this.camera.quaternion);
+      puff.rotateZ(phase + age * 1.4 + drift * .4);
+      puff.scale.set(.28 + age * .68, .34 + age * .72, 1);
+      puff.material.opacity = (.51 - this.nightAmount * .20) * (1 - this.rainAmount * .33)
+        * THREE.MathUtils.smoothstep(age, 0, .14) * (1 - THREE.MathUtils.smoothstep(age, .25, 1));
+      puff.visible = true;
     }
   }
 
@@ -1051,7 +1356,8 @@ export class FarmScene {
       const screenDirection = animal.vx - animal.vz;
       const facing = Math.abs(screenDirection) > .045 ? Math.sign(screenDirection) : animal.facing;
       this.placeFigure(art.figure, x, z, swimming ? -.074 + bob * .43 : bob, moving ? Math.sin(phase) * .035 : 0, facing, breath);
-      if (art.figure.shadow) art.figure.shadow.visible = !swimming;
+      if (!swimming) this.updateShadow(art.figure);
+      else if (art.figure.shadow) art.figure.shadow.visible = false;
       const iconY = y + art.figure.art.pixelHeight * art.figure.scale * (napping ? .55 : .76) + .18;
       const idleBob = .07 * Math.sin(t * 3.3 + animal.variantSeed * 9);
       art.product.visible = animal.productReady;
@@ -1071,6 +1377,7 @@ export class FarmScene {
     for (const [id, art] of this.animalArt) {
       if (present.has(id)) continue;
       for (const mesh of [art.figure.mesh, art.figure.shadow, art.product, art.alert, art.heart, art.ripple]) mesh?.removeFromParent();
+      art.figure.shadow?.material.dispose();
       this.animalArt.delete(id);
     }
 
@@ -1092,6 +1399,7 @@ export class FarmScene {
     this.setArt(this.farmer, this.atlas.farmer(pose));
     const bob = player.moving ? Math.abs(Math.sin(t * (player.ridingTractor ? 17 : 13))) * (player.ridingTractor ? .035 : .09) : 0;
     this.placeFigure(this.farmer, this.avatar.x, this.avatar.z, bob, player.working ? Math.sin(t * 12) * .06 : 0, player.facing);
+    this.updateShadow(this.farmer);
 
     if (player.controlMode === "direct" && player.moving && !this.panning) {
       const dx = this.avatar.x - this.target.x, dz = this.avatar.z - this.target.z;
@@ -1125,13 +1433,22 @@ export class FarmScene {
     uniforms.stars.value = this.nightAmount * (1 - Math.min(1, this.rainAmount + this.stormAmount));
     uniforms.aspect.value = this.width / this.height;
     this.tint.copy(first.tint).lerp(next.tint, fraction).lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse);
-    this.terrain.tint(this.tint);
     for (const material of this.solidMaterials.values()) material.color.copy(this.tint);
-    this.shadowMaterial.opacity = (.56 - .25 * this.nightAmount) * (1 - strength * .53);
-    this.shadowLength = 1 + 1.55 * Math.abs(time - .5);
-    this.shadowBearing = lerp(-.52, 1.02, clamp((time - .23) / .6, 0, 1));
-    this.castOpacity = (.32 - this.nightAmount * .18) * (1 - strength * .56);
-    for (const material of this.castMaterials.values()) material.opacity = this.castOpacity;
+    const arcIndex = SUN_ARC.findIndex(frame => frame.at > time);
+    const before = SUN_ARC[arcIndex - 1], after = SUN_ARC[arcIndex];
+    const arc = THREE.MathUtils.smoothstep(time, before.at, after.at);
+    const cloud = clamp(Math.sqrt(this.rainAmount) * 1.03 + this.stormAmount * .50, 0, 1);
+    const bearing = lerp(before.bearing, after.bearing, arc);
+    const length = lerp(before.length, after.length, arc);
+    this.projection.set(Math.cos(bearing) * length, Math.sin(bearing) * length);
+    this.sun.set(-this.projection.x, 1, -this.projection.y).normalize();
+    const golden = Math.max(0, 1 - Math.abs(time - .72) / .17);
+    this.shadowLight.uShadowTint.value.copy(SHADOW_COLORS.daylight).lerp(SHADOW_COLORS.golden, golden)
+      .lerp(SHADOW_COLORS.moon, this.nightAmount).lerp(SHADOW_COLORS.overcast, cloud * .77);
+    this.shadowLight.uCastOpacity.value = lerp(.46, .18, this.nightAmount) * lerp(1, .19, cloud) + pulse * .07;
+    this.shadowLight.uContactOpacity.value = lerp(.48, .38, this.nightAmount) * lerp(1, .74, cloud);
+    this.shadowLight.uPenumbra.value = .014 + this.nightAmount * .013 + cloud * .042;
+    this.terrain.light(this.tint, this.sun, 1.45 * lerp(1, .30, this.nightAmount) * lerp(1, .25, cloud));
   }
 
   private animateWeather(state: FarmState, t: number) {
@@ -1273,11 +1590,6 @@ export class FarmScene {
     if (this.elapsed - this.lastWorldUpdate > .09 || this.worldKey !== state.id + "/" + state.seed) {
       this.syncWorld(state);
       this.lastWorldUpdate = this.elapsed;
-      for (const { figures } of this.tileArt.values()) for (const figure of figures) {
-        if (!figure.shadow) continue;
-        const { x, z, y } = figure.mesh.position;
-        this.placeFigure(figure, x, z, y - this.terrain.height(x, z) - .037);
-      }
     }
 
     this.center.lerp(this.target, 1 - Math.exp(-dt * (this.panning ? 21 : 7.4)));
@@ -1470,12 +1782,17 @@ export class FarmScene {
   dispose() {
     cancelAnimationFrame(this.raf);
     this.lifecycle.abort();
+    for (const tile of this.tileArt.values()) this.removeTile(tile);
+    this.tileArt.clear();
+    for (const { figure } of this.animalArt.values()) figure.shadow?.material.dispose();
+    this.animalArt.clear();
+    this.farmer.shadow?.material.dispose();
     this.terrain.dispose();
     this.atlas.dispose();
     for (const geometry of this.geometries.values()) geometry.dispose();
+    for (const patch of this.groundPatches.values()) patch.dispose();
     for (const material of this.solidMaterials.values()) material.dispose();
     for (const material of this.effectMaterials.values()) material.dispose();
-    for (const material of this.castMaterials.values()) material.dispose();
     for (const art of [this.hoverArt, this.dragArt, this.pathArt, this.activeArt, this.gapArt]) art.texture.dispose();
     this.sky.geometry.dispose();
     this.sky.material.dispose();

@@ -29,6 +29,8 @@ export interface FarmHUDProps {
   onFocusCoord?: (x: number, z: number) => void;
   welcomeBack: WelcomeBackSummary | null;
   onDismissWelcomeBack: () => void;
+  autonomous?: boolean;
+  onToggleAutonomous?: () => void;
 }
 
 export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
@@ -53,7 +55,9 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onFocusCoord,
     welcomeBack,
     onDismissWelcomeBack,
+    onToggleAutonomous,
   } = props;
+  const autonomous = props.autonomous ?? state.player.autonomous ?? false;
 
   const [shopOpen, setShopOpen] = useState(false);
   const [neighborsOpen, setNeighborsOpen] = useState(false);
@@ -103,6 +107,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onFocusCoord={onFocusCoord}
         onReturnHome={onReturnHome}
         onLeaveNote={() => setNoteOpen(true)}
+        autonomous={autonomous}
+        onToggleAutonomous={onToggleAutonomous}
       />
 
       <div className="pointer-events-none absolute left-3 top-20 flex w-[min(18rem,80vw)] flex-col gap-1.5">
@@ -132,6 +138,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           isVisiting={isVisiting}
           shortcutsEnabled={!modalOpen}
           onOpenShop={() => setShopOpen(true)}
+          autonomous={autonomous}
+          onToggleAutonomous={onToggleAutonomous}
         />
       </div>
 

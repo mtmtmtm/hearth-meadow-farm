@@ -75,6 +75,8 @@ export interface HotbarProps {
   isVisiting: boolean;
   shortcutsEnabled: boolean;
   onOpenShop: () => void;
+  autonomous?: boolean;
+  onToggleAutonomous?: () => void;
 }
 
 function moistureWord(moisture: number): string {
@@ -163,13 +165,26 @@ export function Hotbar({
   isVisiting,
   shortcutsEnabled,
   onOpenShop,
+  autonomous = false,
+  onToggleAutonomous,
 }: HotbarProps) {
   useEffect(() => {
     if (!shortcutsEnabled) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key.toLowerCase() === "h") {
+        if (!onToggleAutonomous) return;
+        event.preventDefault();
+        onToggleAutonomous();
+        return;
+      }
       const tools = isVisiting ? VISITOR_TOOLS : HOME_TOOLS;
       const match = tools.find((tool) => tool.key === event.key);
       if (!match) return;
@@ -178,12 +193,15 @@ export function Hotbar({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isVisiting, onToolModeChange, shortcutsEnabled]);
+  }, [isVisiting, onToggleAutonomous, onToolModeChange, shortcutsEnabled]);
 
   const hoverText = hoveredTile ? describeHover(state, hoveredTile) : null;
   const hint = isVisiting
-    ? "Wander the meadow · Water a thirsty crop · Pet the animals · Right-drag to pan · Scroll to zoom"
-    : "WASD to walk · Space to interact · Click/Drag to auto-work · Right-drag to pan · Scroll to zoom";
+    ? "Wander the meadow · Water a thirsty crop · Pet the animals · H for Hands-Off · Right-drag to pan · Scroll to zoom"
+    : "WASD to walk · Space to interact · Click/Drag to auto-work · H for Hands-Off · Right-drag to pan · Scroll to zoom";
+  const liveStatus =
+    state.player.autonomousStatus?.trim() ||
+    (isVisiting ? "Exploring neighbor's farm" : "Looking over the meadow");
   const ownedMachines = MACHINERY_IDS.filter((id) => state.inventory.machinery[id] > 0);
   const selectedSeed = CROP_CATALOG[selectedCrop];
 
@@ -192,6 +210,12 @@ export function Hotbar({
       className="pointer-events-auto relative mx-auto flex w-fit max-w-[96vw] flex-col items-center gap-1 pb-3"
       onWheel={(event) => event.stopPropagation()}
     >
+      {autonomous && (
+        <div className="max-w-[min(44rem,94vw)] rounded-full border-2 border-[var(--ink)] bg-[var(--forest)] px-3 py-1 text-center text-[11px] leading-snug text-[var(--cream)] shadow-[0_2px_0_rgba(73,51,43,0.3)]">
+          <span className="mr-1.5 inline-block h-1.5 w-1.5 translate-y-[-1px] animate-pulse rounded-full bg-[var(--wheat)] align-middle" />
+          ✦ Auto-farming: {liveStatus} · Press WASD or click Hands-Off to take over
+        </div>
+      )}
       {hoverText && (
         <div className="ink-panel max-w-[92vw] truncate rounded-full px-3 py-1 text-xs">{hoverText}</div>
       )}

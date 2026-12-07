@@ -7,6 +7,7 @@ import FarmHUD from "@/components/hud/FarmHUD";
 import {
   enqueueMouseTasks,
   findNearestInteractable,
+  stepAutonomousFarmer,
   stepPlayerController,
   type InputKeys,
 } from "@/controls/playerController";
@@ -387,6 +388,27 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     setFocusTargetSignal((prev) => ({ x, z, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
+  const handleToggleAutonomous = useCallback(() => {
+    ensureAudioUnlocked();
+    const state = activeStateRef.current;
+    const next = !Boolean(state.player.autonomous);
+    state.player.autonomous = next;
+    if (!next) {
+      state.player.autonomousStatus = undefined;
+      state.player.activeTask = null;
+      state.player.taskQueue = [];
+      state.player.path = [];
+      state.player.moving = false;
+    } else {
+      state.player.controlMode = "mouse";
+      state.player.autonomousStatus = "Looking around the farm";
+    }
+    if (!isVisitingRef.current) {
+      saveFarmToLocal(homeStateRef.current);
+    }
+    bumpHud();
+  }, [bumpHud, ensureAudioUnlocked]);
+
   // Initialize farm state, offline catch-up, URL ?visit param, and soundscape
   useEffect(() => {
     const now = Date.now();
@@ -526,6 +548,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
       const state = activeStateRef.current;
       stepPlayerController(state, keysRef.current, dt, handleExecuteTask);
+      stepAutonomousFarmer(state, {
+        preferredCropId: selectedCropRef.current,
+        isVisiting: isVisitingRef.current,
+        nowMs,
+        dtSeconds: dt,
+      });
       tickSimulation(state, dt, nowMs);
 
       soundscapeRef.current?.updateAmbient(
@@ -599,6 +627,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onFocusCoord={handleFocusCoord}
         welcomeBack={welcomeBack}
         onDismissWelcomeBack={() => setWelcomeBack(null)}
+        autonomous={Boolean(activeStateRef.current.player.autonomous)}
+        onToggleAutonomous={handleToggleAutonomous}
       />
     </main>
   );

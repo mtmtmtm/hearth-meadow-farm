@@ -89,7 +89,7 @@ type Artist = ReturnType<typeof artist>;
 export type GrowthStage = 0 | 1 | 2 | 3;
 export type FarmerPose = "idle" | "walk1" | "walk2" | "hoe" | "water" | "tend" | "riding";
 export type AnimalPose = "idle" | "walk1" | "walk2" | "nap";
-type Decoration = "wildflowers" | "grass" | "butterfly" | "firefly" | "shadow" | "glow" | "windmill_sails" | "ripple" | "mist";
+type Decoration = "wildflowers" | "grass" | "butterfly" | "firefly" | "glow" | "windmill_sails" | "ripple" | "mist" | "hearth_smoke";
 type Status = AnimalProductId | "alert" | "heart";
 
 function hatch(a: Artist, x: number, y: number, count: number, spread = 2.6) {
@@ -307,7 +307,7 @@ function paintBird(a: Artist, duck: boolean, pose: AnimalPose) {
   g.restore();
 }
 
-function paintShed(a: Artist, barn: boolean) {
+function paintShed(a: Artist) {
   const { g, p, shape, line, oval } = a;
   shape('M-40-8 L-38 0 L-33 2 L-30-2 L-32-12Z M22-12 L21-1 L26 0 L29-3 L30-14Z', p.woodDark, p.ink, -13, 2, 1.1);
   shape('M-50-19 L-50-62 L13-57 L13-15 L-17 3Z', p.wood, p.woodDark, -62, 4, 1.42);
@@ -350,12 +350,228 @@ function paintShed(a: Artist, barn: boolean) {
   line('M-24-58 L-20-58', p.woodLight, .85);
   shape('M-22-8 L-10-5 L-23 8 L-38 4Z', p.woodLight, p.wood, -7, 10, .86);
   line('M-26-4 L-15-1 M-30-1 L-19 2 M-34 2 L-22 5', p.woodDark, .75, .81);
-  if (barn) {
-    shape("M-29-15 L-28-37 Q-26-44 -17-44 Q-8-44 -8-37 L-9-8 L-17-4Z", "#a94e3d", "#773d38", -45, -5, .6);
-    line("M-18-43 L-18-6 M-27-15 L-18-30 L-9-12 M-28-35 L-18-20 L-9-35", p.cream, 1.8, .8);
-    shape("M15-81 L17-98 L25-96 L25-77Z", p.clay, p.woodDark, -97, -77, .8);
-    shape("M15-98 L26-98 L27-94 L15-93Z", p.brightRed, p.red, -98, -93, .7);
+}
+
+type InkPoint = readonly [number, number];
+
+const FARMHOUSE_SIZE = [230, 195, 12] as const;
+export const FARMHOUSE_FLUE = [-44, -170] as const;
+const PORCH_AWNING = "M-73-77 L-23-61 L-34-45 L-88-61Z";
+const FARMHOUSE_WINDOWS = [
+  { x: -88, y: -78, slope: .30, width: 18, height: 23, shutters: true },
+  { x: 8, y: -65, slope: -.51, width: 15, height: 20, shutters: true },
+  { x: -7, y: -109, slope: -.53, width: 16, height: 19, shutters: false },
+  { x: 79, y: -101, slope: -.52, width: 15, height: 16, shutters: false },
+  { x: -53, y: -47, slope: .30, width: 13, height: 8, shutters: false },
+];
+
+function tiledRoof(a: Artist, ridge: InkPoint, crest: InkPoint, eave: InkPoint, verge: InkPoint, rows: number, columns: number, seed: number) {
+  const { g, p, shape, line, oval } = a;
+  const rand = seededInk(seed);
+  const path = new Path2D(`M${ridge} L${crest} L${verge} L${eave}Z`);
+  const point = (u: number, v: number): InkPoint => [
+    THREE.MathUtils.lerp(ridge[0] + (crest[0] - ridge[0]) * u, eave[0] + (verge[0] - eave[0]) * u, v),
+    THREE.MathUtils.lerp(ridge[1] + (crest[1] - ridge[1]) * u, eave[1] + (verge[1] - eave[1]) * u, v),
+  ];
+  shape(path, "#ca7151", "#8d453d", ridge[1], verge[1], 1.6);
+  g.save();
+  g.clip(path);
+  const glaze = ["#a75144", "#b45b47", "#c4674d", "#ce7656", "#d88460", "#be644f"];
+  for (let row = 0; row < rows; row++) for (let col = -1; col < columns; col++) {
+    const u = (col + (row % 2) * .49) / columns, next = u + 1 / columns;
+    const v = row / rows, bottom = (row + 1) / rows;
+    const left = point(u, v), right = point(next, v);
+    const lip = point(next, bottom), sole = point(u, bottom), curve = point((u + next) / 2, bottom + .085 / rows);
+    shape(`M${left} L${right} L${lip} Q${curve} ${sole}Z`, glaze[Math.floor(rand() * glaze.length)], null, 0, 0, 0);
+    line(`M${right} Q${point(next - .012, v + .45 / rows)} ${lip} Q${curve} ${sole}`, "#65382f", .64, .72);
+    if (rand() < .72) line(`M${point(u + .022, bottom - .28 / rows)} L${point(next - .027, bottom - .13 / rows)}`, "#f1a474", .54, .53);
+    if (rand() < .15) {
+      const [x, y] = point(u + .04, bottom - .17 / rows);
+      oval(x, y, 1.7 + rand() * 2.2, .77, "#777247", .30);
+      oval(x - .7, y - .55, 1.2, .58, "#a59a5a", .28);
+    }
   }
+  g.restore();
+  line(`M${eave} L${verge}`, p.ink, 4.4);
+  line(`M${eave} L${verge}`, "#975d3e", 2.2);
+  line(`M${ridge} L${crest}`, "#f1a37b", 1.7);
+}
+
+function farmhouseStone(a: Artist, outline: string, x: number, y: number, width: number, height: number, slope: number, seed: number) {
+  const { g, shape, line, oval } = a;
+  const path = new Path2D(outline), rand = seededInk(seed);
+  const stone = ["#9a8a70", "#b5a17c", "#816e60", "#c2b495", "#a18b76", "#b1a084"];
+  shape(path, "#6e5c50", null, 0, 0, .96);
+  g.save();
+  g.clip(path);
+  g.transform(1, slope, 0, 1, x, y);
+  for (let row = 0; row * 6 < height; row++) {
+    let left = row % 2 ? -6 : -2;
+    while (left < width) {
+      const w = 5 + rand() * 6, top = row * 6 + rand() * .8, right = left + w;
+      shape(`M${left} ${top + 2} l2 -2 L${right - 1} ${top + .3} L${right} ${top + 3} l-2 2.2 L${left + 1} ${top + 5.3}Z`,
+        stone[Math.floor(rand() * stone.length)], null, 0, 0, 0);
+      line(`M${left + 2} ${top + 1.4} l${w * .43} -.48`, "#dbccaa", .66, .69);
+      if (rand() < .22) oval(left + w * .6, top + 4.4, w * .30, .7, "#777a4d", -.11);
+      left += w + .58;
+    }
+  }
+  g.restore();
+}
+
+function farmhouseWindow(a: Artist, window: typeof FARMHOUSE_WINDOWS[number], lit: boolean) {
+  const { g, p, shape, line } = a;
+  const { x, y, slope, width: w, height: h, shutters } = window;
+  g.save();
+  g.transform(1, slope, 0, 1, x, y);
+  if (lit) {
+    const glow = g.createLinearGradient(0, 0, 0, h);
+    glow.addColorStop(0, "#ffd38995");
+    glow.addColorStop(.60, "#ffae52ad");
+    glow.addColorStop(1, "#ffdc9699");
+    g.fillStyle = glow;
+    for (const left of [1, w / 2 + .7]) for (const top of [1, h / 2 + .7]) {
+      g.fillRect(left, top, w / 2 - 1.7, h / 2 - 1.7);
+    }
+    g.restore();
+    return;
+  }
+  if (shutters) for (const left of [-7.2, w + 1.3]) {
+    shape(`M${left} -1 l5.5 1 v${h - 1} l-5.5 1Z`, "#73816a", "#435745", -1, h, .73);
+    for (let j = 4; j < h; j += 3) line(`M${left + 1} ${j} l3.5 -.5`, "#b0ae81", .62, .78);
+  }
+  shape(`M-1 -1 H${w + 1} V${h + 1} H-1Z`, "#533b30", null, 0, 0, 1.06);
+  shape(`M0 0 H${w} V${h} H0Z`, "#82979a", "#3e5860", 0, h, .48);
+  line(`M3 ${h * .42} l4 ${-h * .27} M${w * .66} ${h * .88} l3 ${-h * .24}`, "#d8d9b6", .84, .61);
+  line(`M${w / 2} 0 V${h} M0 ${h / 2} H${w}`, "#dcc394", 1.24);
+  line(`M-1 -1 H${w + 1} M-2 ${h + 1.6} H${w + 2}`, p.woodLight, 1.4);
+  g.restore();
+}
+
+function farmhouseFlowers(a: Artist, x: number, y: number, slope: number, seed: number) {
+  const { g, p, shape, line, leaf } = a;
+  const rand = seededInk(seed);
+  g.save();
+  g.transform(1, slope, 0, 1, x, y);
+  shape("M-2 0 H24 L21 7 H1Z", "#af7054", "#6f4539", 0, 7, .86);
+  line("M-2 1 H23 M3 5 l16 -.4", "#d7a179", .7, .75);
+  for (let i = 0; i < 10; i++) {
+    const u = i * 2.8 - 2, top = -2.6 - rand() * 5;
+    leaf(u, 2, 5 + rand() * 4, (i - 5) * .16, i % 3 ? p.leaf : p.shoot, p.shoot, .31);
+    if (i % 3 !== 0) flower(a, u, top, 1.2 + rand() * .48, i % 2 ? "#edaa9c" : "#f8dfae", "#b97443", 5);
+  }
+  g.restore();
+}
+
+function farmhouseIvy(a: Artist) {
+  a.line("M4-15 C1-31 13-32 6-44 Q-1-60 5-74 M7-40 Q21-43 29-53", "#4f5a39", 1.35);
+  for (const [x, y, angle] of [[4,-18,-.8],[5,-23,.84],[7,-29,-.77],[8,-34,.92],[7,-40,-.79],[13,-43,1.05],[20,-47,.66],[24,-50,1.48],[29,-53,1],[4,-46,-.7],[3,-52,.84],[2,-57,-.61],[3,-63,.6],[4,-69,.45]]) {
+    a.leaf(x, y, 5 + (x % 4), angle, x % 2 ? "#748545" : "#9c9c56", "#b3ae6d", .38);
+  }
+}
+
+function paintFarmhouse(a: Artist) {
+  const { g, p, shape, line, oval } = a;
+
+  // The lower barn wing sits behind the plaster cottage along the same ridge axis.
+  shape("M9-91 L64-71 L108-94 L109-39 L65-14 L10-32Z", "#b9624c", "#884037", -94, -16, 1.75);
+  shape("M64-70 L85-128 L108-95 L109-39 L65-14Z", "#aa4d40", "#723a35", -128, -14, 1.2);
+  const boards = new Path2D("M9-91 L64-71 L85-128 L108-95 L109-39 L65-14 L10-32Z");
+  g.save();
+  g.clip(boards);
+  for (let x = 13; x < 111; x += 5) {
+    line(`M${x} -132 q1 63 0 126`, "#623632", .86, .73);
+    line(`M${x + 1.3} -131 v108`, "#e9956a", .55, .54);
+  }
+  g.restore();
+  farmhouseStone(a, "M10-38 L65-21 L109-46 L109-39 L65-13 L10-31Z", 10, -39, 57, 11, .32, 367);
+  farmhouseStone(a, "M65-21 L109-46 L109-39 L65-13Z", 65, -22, 45, 11, -.56, 237);
+  line("M65-69 L65-20 M106-93 L107-45 M65-73 L108-96", "#633c32", 3.2);
+  line("M66-69 L67-24 M65-72 L105-94", "#d09a70", 1.25);
+  shape("M74-24 L74-54 Q75-63 86-71 L101-77 L102-40Z", "#d0a477", "#895c45", -77, -25, 1.19);
+  shape("M77-27 L77-55 Q78-62 87-68 L98-73 L99-40Z", "#9e503e", "#662f2f", -74, -25, .65);
+  line("M77-54 L88-47 L98-68 M77-33 L88-57 L98-45 M88-68 V-33", "#ddb080", 2);
+  line("M79-56 L98-67 M78-35 L98-46", "#b17c5b", .84);
+  oval(85.6, -46, 1.5, 1.2, p.ink, -.3);
+  oval(90, -48, 1.5, 1.2, p.ink, -.3);
+  farmhouseWindow(a, FARMHOUSE_WINDOWS[3], false);
+  tiledRoof(a, [23, -149], [85, -130], [4, -95], [64, -72], 9, 9, 617);
+  shape("M63-72 L84-132 Q94-124 111-95 L109-91 L85-123 L68-72 L65-68Z", "#a15d43", "#633b34", -132, -68, 1.17);
+  line("M65-73 L85-130 Q99-116 109-96", "#e0a47b", 1.3);
+  line("M72-81 L85-114 L100-98 M86-125 L86-111", "#ddb48a", 1.18);
+  line("M85-131 L85-147 M78-143 L91-144 L88-147 M80-143 L77-146", p.ink, 1.32);
+  shape("M83-146 Q79-151 81-154 L85-151 Q89-153 89-149 L87-145Z", "#c48253", null, 0, 0, .6);
+
+  // Plaster, exposed oak framing, and the cut-stone plinth.
+  shape("M-102-104 L-22-81 L-22-2 L-102-27Z", "#f1d6a0", "#c9a274", -105, -1, 1.61);
+  shape("M-22-81 L4-136 L34-105 L34-33 L-22-2Z", "#e8c994", "#ad8567", -135, -5, 1.47);
+  shape("M-99-102 L-22-79 L-22-68 L-99-93Z M-21-78 L34-106 L34-98 L-21-69Z", "#92624c66", null, 0, 0, 0);
+  const flecks = seededInk(922);
+  for (let i = 0; i < 82; i++) {
+    const x = -97 + flecks() * 125, slope = x < -22 ? (x + 97) * .28 : 20 - (x + 22) * .52;
+    const y = -89 + slope + flecks() * 47;
+    line(`M${x} ${y} l${.7 + flecks() * 1.9} -.5`, i % 4 ? "#a48161" : "#fff1c8", .56, .39);
+  }
+  farmhouseStone(a, "M-102-38 L-22-13 L-22-2 L-102-27Z", -102, -39, 81, 14, .312, 295);
+  farmhouseStone(a, "M-22-13 L34-44 L34-33 L-22-2Z", -22, -14, 57, 14, -.553, 83);
+  line("M-101-102 L-101-38 M-23-80 L-23-13 M33-103 L33-44 M-101-48 L-23-23 L34-53", "#6e4634", 3.1);
+  line("M-100-98 L-100-47 M-22-78 L-22-20 M32-98 L32-53 M-98-48 L-25-25 L31-54", "#c48a61", .95);
+  line("M-92-93 L-99-80 M-25-68 L-36-84 M-20-65 L-10-84 M25-96 L32-86", "#80523a", 2.4);
+  hatch(a, -99, -41, 5, 2.4);
+  hatch(a, 18, -52, 5, 2.1);
+
+  tiledRoof(a, [-76, -158], [4, -137], [-107, -104], [-23, -79], 10, 11, 395);
+  shape("M-25-81 L4-140 Q14-134 37-106 L36-101 L5-130 L-18-81 L-22-75Z", "#a56543", "#663b30", -141, -75, 1.38);
+  line("M-23-81 L5-138 Q18-128 34-107", "#eaa47b", 1.5);
+  line("M-16-89 L5-125 L28-104 M5-130 L5-112 M-18-82 L31-106", "#8c5539", 1.74);
+  for (let i = 0; i < 8; i++) {
+    const x = -99 + i * 10, y = -102 + i * 3;
+    line(`M${x} ${y} l-.1 3.8`, "#653e31", 1.8);
+  }
+  farmhouseStone(a, "M-55-137 L-56-169 L-35-174 L-33-140 L-41-131Z", -56, -177, 25, 51, -.24, 538);
+  shape("M-41-165 L-35-170 L-33-140 L-41-131Z", "#5d494447", null, 0, 0, 0);
+  shape("M-58-171 L-48-177 L-34-174 L-32-170 L-42-164 L-58-167Z", "#bba285", "#826c60", -178, -164, 1.14);
+  shape("M-54-171 L-47-175 L-38-173 L-45-169Z", "#50433d", null, 0, 0, .51);
+  line("M-56-166 L-42-163 L-34-169 M-53-142 L-44-139", "#e0c698", .91);
+
+  for (const window of FARMHOUSE_WINDOWS.slice(0, 3)) farmhouseWindow(a, window, false);
+  farmhouseFlowers(a, -90, -55, .30, 54);
+  farmhouseFlowers(a, 5, -44, -.52, 93);
+
+  // The porch overlaps the stone base, with a recessed front door behind its posts.
+  shape("M-71-31 L-23-16 L-34 1 L-82-14Z", "#c09162", "#9d6745", -31, 3, 1.18);
+  shape("M-82-14 L-34 1 L-34 6 L-82-9Z", "#896044", null, 0, 0, 1);
+  line("M-79-13 L-34 1 M-72-20 L-28-5 M-66-26 L-24-13", "#6e4535", .91);
+  shape("M-59-28 L-59-53 Q-58-59-48-56 Q-36-53-35-47 L-35-21Z", "#9d7953", "#644434", -59, -22, 1.55);
+  shape("M-56-28 L-56-51 Q-47-54-38-47 L-38-23Z", "#a16b47", "#694133", -55, -23, .88);
+  line("M-53-38 L-53-29 M-48-37 L-48-27 M-43-37 L-43-25", "#d3a473", .66);
+  farmhouseWindow(a, FARMHOUSE_WINDOWS[4], false);
+  oval(-42, -32, 1.5, 1.52, "#e4b366", -.15, .5);
+  tiledRoof(a, [-73, -77], [-23, -61], [-88, -61], [-34, -45], 4, 8, 634);
+  line("M-86-60 L-34-44 M-33-45 L-23-59", "#d19264", 1.46);
+  for (const [x, y] of [[-81, -57], [-37, -44]]) {
+    shape(`M${x} ${y} l4 1 v42 l-4 -1Z`, "#b38358", "#774e38", y, y + 41, .89);
+    line(`M${x + 1} ${y + 2} v37 m3 -32 l6 -5`, "#e0ad75", .89);
+  }
+  shape("M-64-9 L-46-3 L-54 9 L-73 3Z", "#b48357", "#845337", -8, 8, .97);
+  line("M-67-5 L-49 1 M-70-1 L-52 5 M-73 2 L-54 8", "#53392f", 1.05);
+  line("M-67-4 L-50 2 M-70 0 L-53 6", "#e3b181", .91);
+
+  // Firewood, a coopered rain barrel, and ivy leaning out over the wall.
+  shape("M-100-31 L-84-27 L-84-17 L-101-21Z", "#72503b", null, 0, 0, .85);
+  for (const [x, y] of [[-97, -24], [-91, -22], [-86, -20], [-95, -29], [-89, -27], [-92, -33]]) {
+    line(`M${x - 4} ${y - 2} l4 2`, "#865939", 4.4);
+    oval(x, y, 2.65, 2.44, "#d2a26c", .12, .52);
+    oval(x + .05, y, .93, .87, "#8d5d41", .12, 0);
+  }
+  shape("M35-44 Q49-47 54-38 L52-23 Q44-17 37-24 Q33-34 35-44Z", "#bd915f", "#785538", -46, -20, .92);
+  oval(44.4, -42, 8.8, 4.25, "#654838", .15, .77);
+  oval(44.5, -42.2, 6.6, 2.5, "#697a70", .16);
+  line("M39-38 Q38-30 40-24 M44-37 L44-22 M49-37 Q50-31 48-23", "#684b37", .77);
+  line("M35-36 Q44-31 54-35 M37-26 Q43-21 52-26", "#514641", 1.65);
+  farmhouseIvy(a);
+  hatch(a, -79, -10, 3, 2.25);
+  hatch(a, 65, -18, 3, 2.5);
 }
 
 function paintLantern(a: Artist) {
@@ -576,16 +792,15 @@ function paintRails(a: Artist, gate: boolean, broken: boolean) {
   }
 }
 
-function paintStructure(a: Artist, type: StructureType, damaged: boolean) {
+function paintStructure(a: Artist, type: Exclude<StructureType, "barn">, damaged: boolean) {
   const { g, p, shape, line, oval } = a;
   switch (type) {
     case "fence":
     case "gate":
       paintFence(a, damaged);
       break;
-    case "barn":
     case "coop":
-      paintShed(a, type === "barn");
+      paintShed(a);
       break;
     case "wild_tree":
       paintTree(a, 3, null, 0);
@@ -761,19 +976,22 @@ function paintDecoration(a: Artist, type: Decoration, variant: number) {
   } else if (type === "mist") {
     shape("M0-23 Q20-4 14 8 Q8 21-6 16 Q-24 11-13-5Z", "#eff9d3c9", "#9edbcc8a", -21, 15, 0);
     line("M-6-12 Q-15 1-8 8", "#fffeedb9", 2.4);
+  } else if (type === "hearth_smoke") {
+    for (const [x, y, radius] of [[-9, 9, 13], [1, 2, 17], [4, -8, 14], [-3, -13, 11]]) {
+      const wisp = g.createRadialGradient(x, y, 1, x, y, radius);
+      wisp.addColorStop(0, "#eee0c793");
+      wisp.addColorStop(.51, "#d8cbb478");
+      wisp.addColorStop(1, "#c4bfd100");
+      g.fillStyle = wisp;
+      g.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    }
+    line("M-11 12 C-11 4 14 2 12-8 Q11-15 1-15 Q-5-15-4-10", "#f6ebd4", 2.1, .23);
   } else {
     const gradient = g.createRadialGradient(0, 0, 0, 0, 0, 31);
-    if (type === "shadow") {
-      gradient.addColorStop(0, "#30211bdd");
-      gradient.addColorStop(.59, "#49332bab");
-      gradient.addColorStop(.85, "#49332b4a");
-      gradient.addColorStop(1, "#49332b00");
-    } else {
-      gradient.addColorStop(0, "#fff6b7ff");
-      gradient.addColorStop(.27, "#ffc35bd1");
-      gradient.addColorStop(.66, "#f59a3545");
-      gradient.addColorStop(1, "#f59a3500");
-    }
+    gradient.addColorStop(0, "#fff6b7ff");
+    gradient.addColorStop(.27, "#ffc35bd1");
+    gradient.addColorStop(.66, "#f59a3545");
+    gradient.addColorStop(1, "#f59a3500");
     g.fillStyle = gradient;
     g.fillRect(-31, -31, 62, 62);
     if (type === "firefly") oval(0, 0, 4.5, 4.1, "#fff8c2");
@@ -854,13 +1072,29 @@ export class StyleBAtlas {
   }
 
   structure(type: StructureType, damaged = false) {
-    const dimensions: Record<StructureType, [number, number]> = {
-      fence: [66, 57], gate: [66, 57], barn: [126, 118], coop: [126, 113], wild_tree: [166, 170],
+    if (type === "barn") return this.sprite("structure/barn", ...FARMHOUSE_SIZE, paintFarmhouse);
+    const dimensions: Record<Exclude<StructureType, "barn">, [number, number]> = {
+      fence: [66, 57], gate: [66, 57], coop: [126, 113], wild_tree: [166, 170],
       rock: [71, 38], sprinkler: [52, 38], trough: [87, 44], scarecrow: [88, 87], tractor: [92, 56],
       windmill: [65, 113], ladybug_box: [62, 58], owl_perch: [54, 90], lantern: [43, 54],
     };
     const [width, height] = dimensions[type];
     return this.sprite("structure/" + type + "/" + damaged, width, height, 7, a => paintStructure(a, type, damaged));
+  }
+
+  farmhouseLights() {
+    return this.sprite("farmhouse_lights", ...FARMHOUSE_SIZE, a => {
+      for (const window of FARMHOUSE_WINDOWS) farmhouseWindow(a, window, true);
+      // Mask the trim and plants painted in front of the glass in the base sprite.
+      a.g.save();
+      a.g.globalCompositeOperation = "destination-out";
+      a.shape(PORCH_AWNING, "#000", null, 0, 0, 2.1);
+      a.shape("M-81-57 l4 1 v42 l-4 -1Z", "#000", null, 0, 0, .89);
+      farmhouseFlowers(a, -90, -55, .30, 54);
+      farmhouseFlowers(a, 5, -44, -.52, 93);
+      farmhouseIvy(a);
+      a.g.restore();
+    }, false);
   }
 
   rails(gate = false, broken = false) {
@@ -872,7 +1106,7 @@ export class StyleBAtlas {
   }
 
   decoration(type: Decoration, variant = 0) {
-    const centered = type === "windmill_sails" || type === "shadow" || type === "glow" || type === "firefly" || type === "ripple" || type === "mist";
+    const centered = type === "windmill_sails" || type === "glow" || type === "firefly" || type === "ripple" || type === "mist" || type === "hearth_smoke";
     const size = type === "windmill_sails" ? 122 : centered ? 64 : 38;
     const height = centered ? size : 32;
     return this.sprite("decor/" + type + "/" + variant, size, height, centered ? height / 2 : 5, a => paintDecoration(a, type, variant), !centered || type === "windmill_sails");

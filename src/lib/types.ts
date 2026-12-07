@@ -186,6 +186,8 @@ export interface PlayerState {
   workAnimTimer: number;
   ridingTractor: boolean;
   controlMode: "direct" | "mouse";
+  autonomous?: boolean;
+  autonomousStatus?: string;
   activeTask: QueuedTask | null;
   taskQueue: QueuedTask[];
   path: Array<{ x: number; z: number }>;
