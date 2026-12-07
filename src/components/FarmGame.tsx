@@ -61,6 +61,7 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
       return "herd";
     case "spray":
       return "spray";
+    case "building":
     case "machinery":
       return "place_machinery";
     case "demolish":
@@ -70,7 +71,7 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
   }
 }
 
-function workKindForTask(kind: QueuedTask["kind"]): FarmerWorkKind {
+function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): FarmerWorkKind {
   switch (kind) {
     case "till":
       return "till";
@@ -98,6 +99,7 @@ function workKindForTask(kind: QueuedTask["kind"]): FarmerWorkKind {
     case "herd":
       return "bell";
     case "operate_machine":
+      return machineryId === "fishing_booth" ? "fish" : "operate";
     case "deposit_warehouse":
     case "pickup_feed":
     case "pickup_wheat_for_mill":
@@ -111,6 +113,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const [ready, setReady] = useState(false);
   const [toolMode, setToolMode] = useState<ToolMode>("none");
   const [selectedCrop, setSelectedCrop] = useState<CropId>("turnip");
+  const [selectedFieldCrop, setSelectedFieldCrop] = useState<CropId | "anything">("anything");
   const [selectedFish, setSelectedFish] = useState<FishSpecies>("carp");
   const [selectedMachinery, setSelectedMachinery] = useState<MachineryId>("sprinkler");
   const [hoveredTile, setHoveredTile] = useState<{ x: number; z: number } | null>(null);
@@ -134,8 +137,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const visitingFarmIdRef = useRef<string | null>(null);
   const visitorWateredRef = useRef(0);
   const soundscapeRef = useRef<FarmSoundscape | null>(null);
+  const lastEventStartedAtRef = useRef<number>(0);
   const toolModeRef = useRef<ToolMode>(toolMode);
   const selectedCropRef = useRef<CropId>(selectedCrop);
+  const selectedFieldCropRef = useRef<CropId | "anything">(selectedFieldCrop);
   const selectedFishRef = useRef<FishSpecies>(selectedFish);
   const selectedMachineryRef = useRef<MachineryId>(selectedMachinery);
   const selectedTargetRef = useRef<SelectedTarget | null>(selectedTarget);
@@ -143,6 +148,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
   toolModeRef.current = toolMode;
   selectedCropRef.current = selectedCrop;
+  selectedFieldCropRef.current = selectedFieldCrop;
   selectedFishRef.current = selectedFish;
   selectedMachineryRef.current = selectedMachinery;
   selectedTargetRef.current = selectedTarget;
@@ -214,7 +220,9 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
 
       if (task.kind !== "move") {
-        farmer.workKind = workKindForTask(task.kind);
+        const targetTile = getTile(state, task.tx, task.tz);
+        const structMachinery = targetTile?.structure?.type as MachineryId | undefined;
+        farmer.workKind = workKindForTask(task.kind, task.machineryId ?? structMachinery);
         farmer.workAnimTimer = 0.62;
         farmer.working = true;
       }
@@ -300,7 +308,6 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           return handleAction({ type: "place_gate", x: task.tx, z: task.tz }).ok;
         }
         case "herd":
-          // Always ring the herd bell so escaped animals actually switch to following_farmer!
           return handleAction({ type: "herd_bell", x: task.tx, z: task.tz }).ok;
         case "spray":
           return handleAction({ type: "spray_pest", x: task.tx, z: task.tz }).ok;
@@ -362,7 +369,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   );
 
   const handleTileClick = useCallback(
-    (x: number, z: number, animalId?: string, farmerId?: string) => {
+    (x: number, z: number, animalId?: string, farmerId?: string, companionId?: string) => {
       ensureAudioUnlocked();
       const state = activeStateRef.current;
       const mode = toolModeRef.current;
@@ -375,6 +382,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
       if (isVisitingRef.current) {
         if (mode === "none") {
+          if (companionId) {
+            setSelectedTarget({ kind: "companion", id: companionId });
+            return;
+          }
           if (farmerId) {
             setSelectedTarget({ kind: "farmer", id: farmerId });
             return;
@@ -386,6 +397,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           const tile = getTile(state, x, z);
           if (tile?.structure) {
             setSelectedTarget({ kind: "building", x, z });
+            return;
+          }
+          if (tile?.ground === "soil") {
+            setSelectedTarget({ kind: "field", x, z });
             return;
           }
           setSelectedTarget(null);
@@ -403,8 +418,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         return;
       }
 
-      // Inspect / Select mode: select farmers, animals, or buildings to view status & options
+      // Inspect / Select mode: select companions, farmers, animals, buildings, or field plots
       if (mode === "none") {
+        if (companionId) {
+          setSelectedTarget({ kind: "companion", id: companionId });
+          return;
+        }
         if (farmerId) {
           setSelectedTarget({ kind: "farmer", id: farmerId });
           return;
@@ -418,11 +437,24 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           setSelectedTarget({ kind: "building", x, z });
           return;
         }
+        if (tile?.ground === "soil") {
+          setSelectedTarget({ kind: "field", x, z });
+          return;
+        }
         if (tile?.fish && tile.fish.growth >= 1) {
           handleAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] });
           return;
         }
         setSelectedTarget(null);
+        return;
+      }
+
+      if (mode === "till") {
+        const tile = getTile(state, x, z);
+        handleAction({ type: "set_field_crop", tiles: [{ x, z }], crop: selectedFieldCropRef.current });
+        if (tile && tile.ground !== "soil") {
+          handleAction({ type: "add_plans", plans: [{ kind: "till", x, z }] });
+        }
         return;
       }
 
@@ -470,6 +502,22 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             type: "add_plans",
             plans: tiles.map((pt) => ({ kind: "water" as const, x: pt.x, z: pt.z })),
           });
+        }
+        return;
+      }
+
+      if (toolModeRef.current === "till") {
+        const state = activeStateRef.current;
+        handleAction({ type: "set_field_crop", tiles, crop: selectedFieldCropRef.current });
+        const tillPlans: Array<Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId">> = [];
+        for (const pt of tiles) {
+          const tile = getTile(state, pt.x, pt.z);
+          if (tile && tile.ground !== "soil" && tile.ground !== "water" && !tile.structure) {
+            tillPlans.push({ kind: "till", x: pt.x, z: pt.z });
+          }
+        }
+        if (tillPlans.length > 0) {
+          handleAction({ type: "add_plans", plans: tillPlans });
         }
         return;
       }
@@ -593,6 +641,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     }
 
     activeStateRef.current = homeStateRef.current;
+    lastEventStartedAtRef.current = activeStateRef.current.activeEvent?.startedAt ?? 0;
     soundscapeRef.current = new FarmSoundscape();
     setReady(true);
     bumpHud();
@@ -666,6 +715,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       });
       tickSimulation(state, dt, nowMs);
 
+      const activeEv = state.activeEvent;
+      if (activeEv && activeEv.startedAt !== lastEventStartedAtRef.current) {
+        lastEventStartedAtRef.current = activeEv.startedAt;
+        soundscapeRef.current?.playEffect("event");
+      }
+
       soundscapeRef.current?.updateAmbient(
         state.clock.weather,
         state.clock.timeOfDay,
@@ -727,6 +782,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onToolModeChange={handleToolModeChange}
         selectedCrop={selectedCrop}
         onSelectedCropChange={setSelectedCrop}
+        selectedFieldCrop={selectedFieldCrop}
+        onSelectedFieldCropChange={setSelectedFieldCrop}
         selectedFish={selectedFish}
         onSelectedFishChange={setSelectedFish}
         selectedMachinery={selectedMachinery}

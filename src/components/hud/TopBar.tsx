@@ -1,7 +1,7 @@
 "use client";
 
-import { MAX_FARMERS } from "@/lib/catalog";
-import type { FarmState, PlayerAction, WeatherType } from "@/lib/types";
+import { FARM_EVENTS_CATALOG, MAX_FARMERS } from "@/lib/catalog";
+import type { FarmEventType, FarmState, PlayerAction, WeatherType } from "@/lib/types";
 import {
   CloudLightning,
   CloudRain,
@@ -30,6 +30,31 @@ const WEATHER_PRESETS: Array<{ id: WeatherType; label: string }> = [
   { id: "rain", label: "Rain" },
   { id: "storm", label: "Storm" },
 ];
+
+const WORLD_EVENT_PEEKS: Array<{ id: FarmEventType; label: string }> = [
+  { id: "rainbow_bloom", label: "Rainbow" },
+  { id: "butterfly_swarm", label: "Butterflies" },
+  { id: "market_festival", label: "Festival" },
+  { id: "firefly_night", label: "Fireflies" },
+  { id: "morning_dew", label: "Dew" },
+  { id: "meadow_visitor", label: "Visitor" },
+];
+
+const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
+  rainbow_bloom: "Crops & pond fish grow +40% faster",
+  butterfly_swarm: "+30% pollinator crop speedup",
+  market_festival: "Warehouse goods sell for +35%",
+  firefly_night: "Herds stay extra calm & cozy",
+  morning_dew: "Fresh dew on every field & pond",
+  meadow_visitor: "Gift seeds & feed at the Warehouse",
+};
+
+function formatEventRemaining(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
 
 export interface TopBarProps {
   state: FarmState;
@@ -114,6 +139,9 @@ export function TopBar({
   const crewLabel = crewCount === 1 ? "1 Farmer" : `${crewCount} Farmers`;
   const feedCount = state.inventory.feed ?? 0;
   const feedLow = feedCount <= 3;
+  const now = Date.now();
+  const activeEvent = state.activeEvent && now < state.activeEvent.endsAt ? state.activeEvent : null;
+  const eventRemaining = activeEvent ? activeEvent.endsAt - now : 0;
 
   useEffect(() => {
     if (!editing) setDraft(state.name);
@@ -192,7 +220,7 @@ export function TopBar({
               className={chip}
               aria-expanded={peekOpen}
               onClick={() => setPeekOpen((open) => !open)}
-              title="Peek at the time and weather"
+              title="Peek at the time, weather, and world events"
             >
               <WeatherGlyph weather={state.clock.weather} />
               <span>
@@ -201,7 +229,7 @@ export function TopBar({
               <span className="text-[var(--ink-soft)]">{weatherWord(state.clock.weather)}</span>
             </button>
             {peekOpen && (
-              <div className="ink-panel absolute left-0 top-[calc(100%+0.4rem)] z-40 w-52 rounded-2xl p-2.5">
+              <div className="ink-panel absolute left-0 top-[calc(100%+0.4rem)] z-40 w-60 rounded-2xl p-2.5">
                 <p className="px-1 pb-1 text-[10px] uppercase tracking-wide text-[var(--ink-soft)]">Time of day</p>
                 <div className="flex flex-wrap gap-1">
                   {TIME_PRESETS.map((preset) => {
@@ -229,6 +257,27 @@ export function TopBar({
                         className={`${chip} ${active ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
                         onClick={() => onAction({ type: "set_weather_debug", weather: preset.id })}
                       >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="px-1 pb-1 pt-2 text-[10px] uppercase tracking-wide text-[var(--ink-soft)]">World Events</p>
+                <div className="flex flex-wrap gap-1">
+                  {WORLD_EVENT_PEEKS.map((preset) => {
+                    const active = state.activeEvent?.type === preset.id && Date.now() < state.activeEvent.endsAt;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`${chip} px-2 py-0.5 text-[10px] ${active ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
+                        onClick={() => onAction({ type: "trigger_event_debug", eventType: preset.id })}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ background: FARM_EVENTS_CATALOG[preset.id].accentColor }}
+                          aria-hidden
+                        />
                         {preset.label}
                       </button>
                     );
@@ -306,6 +355,26 @@ export function TopBar({
           </button>
         </div>
       </div>
+
+      {activeEvent && (
+        <div className="pointer-events-none mt-2 flex max-w-full">
+          <div className="ink-panel inline-flex max-w-full items-center gap-2 rounded-full bg-[var(--cream)] px-3 py-1 text-xs text-[var(--ink)] shadow-[0_2px_0_rgba(73,51,43,0.18)]">
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--ink)]/40"
+              style={{ background: FARM_EVENTS_CATALOG[activeEvent.type].accentColor }}
+              aria-hidden
+            />
+            <span className="min-w-0 leading-tight">
+              <span aria-hidden>✦ </span>
+              {activeEvent.title || FARM_EVENTS_CATALOG[activeEvent.type].title}
+              <span className="text-[var(--ink-soft)]">
+                {" "}
+                · {EVENT_PILL_EFFECT[activeEvent.type]} · {formatEventRemaining(eventRemaining)}
+              </span>
+            </span>
+          </div>
+        </div>
+      )}
 
       {isVisiting && (
         <div className="pointer-events-auto ink-panel mx-auto mt-2 flex w-fit max-w-full flex-wrap items-center justify-center gap-2 rounded-full px-3 py-1.5 text-sm">

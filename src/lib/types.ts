@@ -25,6 +25,50 @@ export type CropId =
 
 export type AnimalSpecies = "cow" | "sheep" | "chicken" | "duck";
 
+export type CompanionSpecies = "dog" | "cat";
+
+export type CompanionBehaviorState =
+  | "roaming"
+  | "napping"
+  | "herding"
+  | "chasing_pest"
+  | "watching_pond"
+  | "following_farmer"
+  | "playing";
+
+export interface CompanionInstance {
+  id: string;
+  species: CompanionSpecies;
+  name: string;
+  x: number;
+  z: number;
+  facing: -1 | 1;
+  targetX: number;
+  targetZ: number;
+  state: CompanionBehaviorState;
+  statusText: string;
+  happiness: number; // 0..100
+  lastPetAt: number;
+  stateTimer: number;
+  variantSeed: number;
+}
+
+export type FarmEventType =
+  | "rainbow_bloom"
+  | "butterfly_swarm"
+  | "market_festival"
+  | "firefly_night"
+  | "morning_dew"
+  | "meadow_visitor";
+
+export interface FarmWorldEvent {
+  type: FarmEventType;
+  title: string;
+  description: string;
+  startedAt: number;
+  endsAt: number;
+}
+
 export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
 
 export type FishSpecies = "carp" | "trout" | "koi";
@@ -33,14 +77,14 @@ export type ArtisanProductId = "flour";
 
 export type HarvestItemId = CropId | AnimalProductId | FishSpecies | ArtisanProductId;
 
+export type BuildingId = "warehouse" | "coop" | "fishing_booth" | "windmill";
+
 export type MachineryId =
-  | "warehouse"
-  | "coop"
+  | BuildingId
   | "sprinkler"
   | "trough"
   | "scarecrow"
   | "tractor"
-  | "windmill"
   | "ladybug_box"
   | "owl_perch"
   | "lantern";
@@ -66,6 +110,7 @@ export type ToolMode =
   | "fish"
   | "fence"
   | "gate"
+  | "building"
   | "herd"
   | "spray"
   | "machinery"
@@ -153,6 +198,8 @@ export interface FarmTile {
   grazed: number; // 0..1
   wildflower: number; // 0..1
   crop: CropInstance | null;
+  /** Persistent crop plan assigned to a field tile ("anything" = plant any owned seed) */
+  plannedCrop?: CropId | "anything" | null;
   /** Pond fish growing on water tiles */
   fish?: PondFishInstance | null;
   structure: StructureInstance | null;
@@ -359,6 +406,12 @@ export interface FarmState {
   unlockedParcels: ParcelId[];
   tiles: FarmTile[]; // row-major: index = z * WORLD_SIZE + x
   animals: AnimalInstance[];
+  /** Free-roaming farm dogs & cats (never need fences!) */
+  companions?: CompanionInstance[];
+  /** Active cozy dynamic farm world event */
+  activeEvent?: FarmWorldEvent | null;
+  /** Timestamp (ms) after which the next organic world event may roll */
+  nextEventAt?: number;
   /** Always-hands-off farmer crew (farmers[0] is synced to player) */
   farmers: FarmerAgent[];
   /** Blueprints placed by the user for farmers to walk over and finish */
@@ -423,6 +476,7 @@ export type PlayerAction =
   | { type: "feed_animal"; animalId: string; farmerId?: string }
   | { type: "move_animal"; animalId: string; x: number; z: number }
   | { type: "set_coop_species"; x: number; z: number; species: AnimalSpecies[] }
+  | { type: "set_field_crop"; tiles: Array<{ x: number; z: number }>; crop: CropId | "anything" }
   | { type: "spray_pest"; x: number; z: number }
   | { type: "interact_animal"; animalId: string; farmerId?: string }
   | { type: "herd_bell"; x: number; z: number }
@@ -436,6 +490,9 @@ export type PlayerAction =
   | { type: "buy_feed"; quantity: number }
   | { type: "craft_feed"; cropId: CropId }
   | { type: "buy_animal"; species: AnimalSpecies; x?: number; z?: number }
+  | { type: "adopt_companion"; species: CompanionSpecies }
+  | { type: "pet_companion"; companionId: string }
+  | { type: "trigger_event_debug"; eventType: FarmEventType }
   | { type: "sell_animal"; animalId: string }
   | { type: "buy_machinery"; machineryId: MachineryId }
   | { type: "buy_parcel"; parcelId: ParcelId }
@@ -466,6 +523,9 @@ export interface ActionResult {
     | "sheep"
     | "chicken"
     | "duck"
+    | "dog"
+    | "cat"
+    | "event"
     | "expand"
     | "error";
   coinsDelta?: number;
@@ -473,8 +533,10 @@ export interface ActionResult {
 
 export type SelectedTarget =
   | { kind: "animal"; id: string }
+  | { kind: "companion"; id: string }
   | { kind: "farmer"; id: string }
-  | { kind: "building"; x: number; z: number };
+  | { kind: "building"; x: number; z: number }
+  | { kind: "field"; x: number; z: number };
 
 export function tileIndex(x: number, z: number): number {
   return z * WORLD_SIZE + x;

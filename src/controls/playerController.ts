@@ -34,6 +34,8 @@ const MAX_STEP = 0.35;
 const THIRSTY_MOISTURE = 0.52;
 const PET_COOLDOWN_MS = 90_000;
 const TEND_GAP_MS = 180_000;
+const FISHING_BOOTH_GAP_MS = 120_000;
+const FISHING_BOOTH_WATER_RADIUS = 5;
 const GUARDIAN_TYPES: ReadonlySet<string> = new Set(["scarecrow", "ladybug_box", "owl_perch"]);
 const WORK_REST_MIN = 0.4;
 const WORK_REST_SPAN = 0.45;
@@ -120,6 +122,51 @@ function isFieldTaskKind(kind: string): boolean {
   return FIELD_TASK_KINDS.has(kind);
 }
 
+function dismountTractor(state: FarmState, farmer: FarmerAgent): void {
+  if (!farmer.ridingTractor) return;
+  farmer.ridingTractor = false;
+  if (state.farmers[0]?.id === farmer.id) state.player.ridingTractor = false;
+}
+
+function standingWhereTractorCannot(state: FarmState, farmer: FarmerAgent): boolean {
+  const tile = getTile(state, Math.floor(farmer.x), Math.floor(farmer.z));
+  if (!tile) return false;
+  if (tile.crop !== null) return true;
+  return tile.enclosureId !== null || tile.structure?.type === "gate";
+}
+
+/** Open-field till / plant / water / harvest. Pens, gates, animals, ponds, and booths are on foot. */
+function isOpenFieldTask(state: FarmState, task: QueuedTask): boolean {
+  if (!isFieldTaskKind(task.kind)) return false;
+  const tile = getTile(state, task.tx, task.tz);
+  if (!tile || tile.enclosureId !== null) return false;
+  if (tile.structure?.type === "gate") return false;
+  return true;
+}
+
+function pathFitsTractor(state: FarmState, path: Array<{ x: number; z: number }>): boolean {
+  for (const point of path) {
+    if (!isTileWalkableForPlayer(state, point.x, point.z, true)) return false;
+  }
+  return true;
+}
+
+/**
+ * Park the Vintage Tractor before a gate, a pen, a planted crop, or any route it cannot drive.
+ * When the only way through a planted field is on foot, the farmer steps in carefully.
+ */
+function parkBeforeFence(
+  state: FarmState,
+  farmer: FarmerAgent,
+  task: QueuedTask,
+  path: Array<{ x: number; z: number }>
+): void {
+  if (!farmer.ridingTractor) return;
+  if (standingWhereTractorCannot(state, farmer) || !isOpenFieldTask(state, task) || !pathFitsTractor(state, path)) {
+    dismountTractor(state, farmer);
+  }
+}
+
 /** Farmer is standing on, or within 0.45 tiles of, a walkable bank of this pond. */
 function besidePond(state: FarmState, x: number, z: number, waterX: number, waterZ: number): boolean {
   const shores = pondShoreTiles(state, waterX, waterZ);
@@ -148,8 +195,9 @@ function faceFromDelta(farmer: FarmerAgent, dx: number, dz: number): void {
 }
 
 function slideTo(state: FarmState, farmer: FarmerAgent, nx: number, nz: number): void {
-  if (isTileWalkableForPlayer(state, nx, farmer.z)) farmer.x = nx;
-  if (isTileWalkableForPlayer(state, farmer.x, nz)) farmer.z = nz;
+  const riding = farmer.ridingTractor;
+  if (isTileWalkableForPlayer(state, nx, farmer.z, riding)) farmer.x = nx;
+  if (isTileWalkableForPlayer(state, farmer.x, nz, riding)) farmer.z = nz;
 }
 
 function followPath(state: FarmState, farmer: FarmerAgent, dt: number): boolean {
@@ -166,7 +214,7 @@ function followPath(state: FarmState, farmer: FarmerAgent, dt: number): boolean 
     const dz = waypoint.z - farmer.z;
     const dist = Math.hypot(dx, dz);
     if (dist <= WAYPOINT_SNAP) {
-      if (isTileWalkableForPlayer(state, waypoint.x, waypoint.z)) {
+      if (isTileWalkableForPlayer(state, waypoint.x, waypoint.z, farmer.ridingTractor)) {
         farmer.x = waypoint.x;
         farmer.z = waypoint.z;
         moved = true;
@@ -287,16 +335,24 @@ function approachPath(
   const gx = Math.floor(x);
   const gz = Math.floor(z);
   const tile = getTile(state, gx, gz);
+  const riding = farmer.ridingTractor;
   if (allowAdjacent && tile?.ground === "water") {
     if (besidePond(state, farmer.x, farmer.z, gx, gz)) return [];
-    const shorePath = findPondShorePath(state, farmer.x, farmer.z, gx, gz);
-    return shorePath.length > 0 ? shorePath : null;
+    const shorePath = findPondShorePath(state, farmer.x, farmer.z, gx, gz, riding);
+    if (shorePath.length > 0) return shorePath;
+    if (riding) {
+      const onFoot = findPondShorePath(state, farmer.x, farmer.z, gx, gz, false);
+      if (onFoot.length > 0) return onFoot;
+    }
+    return null;
   }
   const reach = allowAdjacent ? WORK_REACH : MOVE_REACH;
   if (Math.hypot(farmer.x - x, farmer.z - z) <= reach) return [];
-  const path = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent);
-  if (path.length === 0) return null;
-  return path;
+  const path = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent, riding);
+  if (path.length > 0) return path;
+  if (!riding) return null;
+  const onFoot = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent, false);
+  return onFoot.length > 0 ? onFoot : null;
 }
 
 function routeToTask(
@@ -305,8 +361,24 @@ function routeToTask(
   task: QueuedTask,
   target: { x: number; z: number }
 ): Array<{ x: number; z: number }> {
-  if (targetsWater(state, task)) return findPondShorePath(state, farmer.x, farmer.z, task.tx, task.tz);
-  return findPath(state, farmer.x, farmer.z, target.x, target.z, task.kind !== "move");
+  const riding = farmer.ridingTractor;
+  if (targetsWater(state, task)) {
+    const shore = findPondShorePath(state, farmer.x, farmer.z, task.tx, task.tz, riding);
+    if (shore.length > 0) return shore;
+    if (!riding) return shore;
+    const onFoot = findPondShorePath(state, farmer.x, farmer.z, task.tx, task.tz, false);
+    if (onFoot.length === 0) return onFoot;
+    dismountTractor(state, farmer);
+    return onFoot;
+  }
+  const allowAdjacent = task.kind !== "move";
+  const path = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, riding);
+  if (path.length > 0) return path;
+  if (!riding) return path;
+  const onFoot = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, false);
+  if (onFoot.length === 0) return onFoot;
+  dismountTractor(state, farmer);
+  return onFoot;
 }
 
 function weatherSkipsWater(state: FarmState): boolean {
@@ -431,6 +503,8 @@ function pursue(
     dropTask(state, farmer, claimed);
     return "dropped";
   }
+
+  parkBeforeFence(state, farmer, task, farmer.path);
 
   const water = targetsWater(state, task);
   const dist = Math.hypot(farmer.x - target.x, farmer.z - target.z);
@@ -638,6 +712,16 @@ function ownedSeed(state: FarmState, preferred: CropId): CropId | null {
     if (available(id) > 0) return id;
   }
   return null;
+}
+
+/** Specific field plans only accept that crop. "anything" and unset tiles take any owned seed. */
+function plantableSeed(state: FarmState, tile: FarmTile, preferredCropId: CropId): CropId | null {
+  const plan = tile.plannedCrop;
+  if (plan && plan !== "anything") {
+    const available = (state.inventory.seeds[plan] ?? 0) - seedsReserved(state, plan);
+    return available >= 1 ? plan : null;
+  }
+  return ownedSeed(state, preferredCropId);
 }
 
 function nearestTile(
@@ -906,7 +990,10 @@ function herdNeedsFeed(state: FarmState, farmer: FarmerAgent, nowMs: number): bo
 function fieldPlansWaiting(state: FarmState): number {
   let count = 0;
   for (const plan of state.plans) {
-    if (isFieldTaskKind(plan.kind)) count += 1;
+    if (!isFieldTaskKind(plan.kind)) continue;
+    const tile = getTile(state, plan.x, plan.z);
+    if (!tile || tile.enclosureId !== null) continue;
+    count += 1;
   }
   return count;
 }
@@ -929,6 +1016,7 @@ function fieldChoreCount(state: FarmState): number {
   const skipWater = weatherSkipsWater(state);
   for (const tile of state.tiles) {
     if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (tile.enclosureId !== null) continue;
     if ((tile.crop?.growth ?? 0) >= 1) {
       count += 1;
       continue;
@@ -1099,6 +1187,16 @@ function pickDelivery(state: FarmState, farmer: FarmerAgent, claimed: Set<string
   return null;
 }
 
+function fishingBoothByWater(state: FarmState, x: number, z: number): boolean {
+  for (let dz = -FISHING_BOOTH_WATER_RADIUS; dz <= FISHING_BOOTH_WATER_RADIUS; dz += 1) {
+    for (let dx = -FISHING_BOOTH_WATER_RADIUS; dx <= FISHING_BOOTH_WATER_RADIUS; dx += 1) {
+      const tile = getTile(state, x + dx, z + dz);
+      if (tile?.ground === "water" && state.unlockedParcels.includes(tile.parcelId)) return true;
+    }
+  }
+  return false;
+}
+
 function collectStatus(animal: AnimalInstance): string {
   const label: Record<AnimalInstance["species"], string> = {
     sheep: "Collecting Wool",
@@ -1200,6 +1298,27 @@ function pickMachine(
         }),
       };
     }
+  }
+
+  const booth = nearestTile(state, farmer, claimed, (tile) => {
+    const structure = tile.structure;
+    if (!structure || structure.type !== "fishing_booth") return false;
+    if ((structure.activeUntil ?? 0) > nowMs) return false;
+    if (nowMs - (structure.lastOperatedAt ?? 0) <= FISHING_BOOTH_GAP_MS) return false;
+    if (coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)) return false;
+    return fishingBoothByWater(state, tile.x, tile.z);
+  });
+  if (booth) {
+    return {
+      path: booth.path,
+      status: "Fishing at Fishing Booth",
+      task: makeTask(nowMs, {
+        kind: "operate_machine",
+        tx: booth.tile.x,
+        tz: booth.tile.z,
+        machineryId: "fishing_booth",
+      }),
+    };
   }
 
   return null;
@@ -1396,26 +1515,25 @@ function pickChore(
     }
   }
 
-  const seed = ownedSeed(state, preferredCropId);
-  if (seed) {
-    const soil = nearestTile(
-      state,
-      farmer,
-      claimed,
-      (tile) =>
-        tile.ground === "soil" &&
-        !tile.crop &&
-        !tile.structure &&
-        !tile.pest &&
-        !coolingDown(farmer.id, "plant", tile.x, tile.z, nowMs)
-    );
-    if (soil) {
-      return {
-        path: soil.path,
-        status: `Planting ${CROP_CATALOG[seed].name}`,
-        task: makeTask(nowMs, { kind: "plant", tx: soil.tile.x, tz: soil.tile.z, cropId: seed }),
-      };
-    }
+  const soil = nearestTile(
+    state,
+    farmer,
+    claimed,
+    (tile) =>
+      tile.ground === "soil" &&
+      !tile.crop &&
+      !tile.structure &&
+      !tile.pest &&
+      !coolingDown(farmer.id, "plant", tile.x, tile.z, nowMs) &&
+      plantableSeed(state, tile, preferredCropId) !== null
+  );
+  const seed = soil ? plantableSeed(state, soil.tile, preferredCropId) : null;
+  if (soil && seed) {
+    return {
+      path: soil.path,
+      status: `Planting ${CROP_CATALOG[seed].name}`,
+      task: makeTask(nowMs, { kind: "plant", tx: soil.tile.x, tz: soil.tile.z, cropId: seed }),
+    };
   }
 
   const affectionate = nearestAnimal(
@@ -1443,6 +1561,7 @@ function pickChore(
 }
 
 function claimChoice(state: FarmState, farmer: FarmerAgent, choice: CrewChoice, claimed: Set<string>): void {
+  parkBeforeFence(state, farmer, choice.task, choice.path);
   if (choice.plan) choice.plan.claimedByFarmerId = farmer.id;
   farmer.activeTask = choice.task;
   farmer.path = choice.path;
@@ -1492,6 +1611,7 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     farmer.workAnimTimer = Math.max(0, farmer.workAnimTimer - dt);
     farmer.working = farmer.workAnimTimer > 0;
 
+    if (standingWhereTractorCannot(state, farmer)) dismountTractor(state, farmer);
     parkTractor(state, farmer);
 
     if (farmer.activeTask) {

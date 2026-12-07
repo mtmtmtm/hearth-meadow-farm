@@ -1,7 +1,10 @@
 import type {
   AnimalProductId,
   AnimalSpecies,
+  BuildingId,
+  CompanionSpecies,
   CropId,
+  FarmEventType,
   FishSpecies,
   HarvestItemId,
   MachineryId,
@@ -14,9 +17,9 @@ export interface CropDefinition {
   category: "vegetable" | "grain" | "fruit";
   seedCost: number;
   sellPrice: number;
-  /** Full real-time growth duration in seconds (at neutral moisture/weather) */
+  /** Full real-time base growth duration in seconds (a rich environment speeds this up significantly) */
   growSeconds: number;
-  /** If true, returns to 55% growth after harvest instead of disappearing */
+  /** If true, returns to 52% growth after harvest instead of disappearing */
   regrows: boolean;
   regrowSeconds?: number;
   isTree?: boolean;
@@ -57,7 +60,7 @@ export interface AnimalDefinition {
 export interface MachineryDefinition {
   id: MachineryId;
   name: string;
-  category: "machinery" | "pest_control" | "decor";
+  category: "building" | "machinery" | "pest_control" | "decor";
   cost: number;
   radius: number;
   accentColor: string;
@@ -79,131 +82,131 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     name: "Sweet Turnip",
     category: "vegetable",
     seedCost: 8,
-    sellPrice: 18,
-    growSeconds: 75,
+    sellPrice: 22,
+    growSeconds: 360,
     regrows: false,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#B76E9A",
-    description: "Crisp starter root that pops up quickly between chores.",
+    description: "Crisp starter root; thrives much faster in moist, pollinator-rich soil.",
   },
   carrot: {
     id: "carrot",
     name: "Honey Carrot",
     category: "vegetable",
     seedCost: 14,
-    sellPrice: 30,
-    growSeconds: 160,
+    sellPrice: 36,
+    growSeconds: 720,
     regrows: false,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#E07A38",
-    description: "Sweet orange roots beloved by cows and villagers alike.",
+    description: "Sweet orange roots that love damp loam near pond water and sprinklers.",
   },
   wheat: {
     id: "wheat",
     name: "Sunburst Wheat",
     category: "grain",
     seedCost: 16,
-    sellPrice: 34,
-    growSeconds: 210,
+    sellPrice: 40,
+    growSeconds: 960,
     regrows: false,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#E6A83A",
-    description: "Golden stalks that farmers mill into prized Artisan Flour at windmills.",
+    description: "Golden stalks that catch windmill breezes and mill into prized Artisan Flour.",
   },
   cabbage: {
     id: "cabbage",
     name: "Meadow Cabbage",
     category: "vegetable",
     seedCost: 22,
-    sellPrice: 52,
-    growSeconds: 320,
+    sellPrice: 62,
+    growSeconds: 1500,
     regrows: false,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#6EA45E",
-    description: "Plump leafy heads; watch out for aphids on humid mornings.",
+    description: "Plump leafy heads; pair with Ladybug Habitats for healthy fast growth.",
   },
   sunflower: {
     id: "sunflower",
     name: "Golden Sunflower",
     category: "grain",
     seedCost: 28,
-    sellPrice: 68,
-    growSeconds: 420,
+    sellPrice: 78,
+    growSeconds: 1800,
     regrows: false,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#F0BA38",
-    description: "Tall blooms that follow the sun and draw friendly butterflies.",
+    description: "Tall blooms that draw bees and butterflies, boosting nearby crop speed!",
   },
   tomato: {
     id: "tomato",
     name: "Heirloom Tomato",
     category: "vegetable",
     seedCost: 34,
-    sellPrice: 58,
-    growSeconds: 480,
+    sellPrice: 68,
+    growSeconds: 2100,
     regrows: true,
-    regrowSeconds: 220,
+    regrowSeconds: 900,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#B84B3D",
-    description: "Staked ruby vines that keep fruiting harvest after harvest.",
+    description: "Staked ruby vines that love sunny warmth and regrow harvest after harvest.",
   },
   strawberry: {
     id: "strawberry",
     name: "Wild Strawberry",
     category: "fruit",
     seedCost: 42,
-    sellPrice: 66,
-    growSeconds: 600,
+    sellPrice: 78,
+    growSeconds: 2700,
     regrows: true,
-    regrowSeconds: 260,
+    regrowSeconds: 1200,
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#D85258",
-    description: "Fragrant berry bushes that regrow sweet clusters all week.",
+    description: "Fragrant berry bushes that flourish beside pollinators and water.",
   },
   pumpkin: {
     id: "pumpkin",
     name: "Hearth Pumpkin",
     category: "vegetable",
     seedCost: 55,
-    sellPrice: 155,
-    growSeconds: 960,
+    sellPrice: 185,
+    growSeconds: 4200,
     regrows: false,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#D96F28",
-    description: "Prize autumn squash that rewards patient offline growth.",
+    description: "Slow-ripening prize squash that rewards rich soil and offline patience.",
   },
   apple_tree: {
     id: "apple_tree",
     name: "Orchard Apple Tree",
     category: "fruit",
     seedCost: 110,
-    sellPrice: 92,
-    growSeconds: 1350,
+    sellPrice: 110,
+    growSeconds: 6000,
     regrows: true,
-    regrowSeconds: 600,
+    regrowSeconds: 2400,
     isTree: true,
     yieldMin: 2,
     yieldMax: 4,
     accentColor: "#C84B3E",
-    description: "Blossoms into a shady fruit tree that drops crisp apples regularly.",
+    description: "Blossoms into a shady orchard tree that boosts pollinators and fruits regularly.",
   },
   peach_tree: {
     id: "peach_tree",
     name: "Sunbeam Peach Tree",
     category: "fruit",
     seedCost: 150,
-    sellPrice: 125,
-    growSeconds: 1800,
+    sellPrice: 148,
+    growSeconds: 7800,
     regrows: true,
-    regrowSeconds: 720,
+    regrowSeconds: 3000,
     isTree: true,
     yieldMin: 2,
     yieldMax: 4,
@@ -220,7 +223,7 @@ export const FISH_CATALOG: Record<FishSpecies, FishDefinition> = {
     name: "Golden Carp",
     fryCost: 22,
     sellPrice: 64,
-    growSeconds: 180,
+    growSeconds: 240,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#E39B3B",
@@ -231,18 +234,18 @@ export const FISH_CATALOG: Record<FishSpecies, FishDefinition> = {
     name: "Brook Trout",
     fryCost: 38,
     sellPrice: 112,
-    growSeconds: 300,
+    growSeconds: 420,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#5E9FA3",
-    description: "Shimmering creek trout—grows faster in rain and when fed from the warehouse.",
+    description: "Shimmering creek trout—grows faster in rain and near Fishing Booths.",
   },
   koi: {
     species: "koi",
     name: "Sunburst Koi",
     fryCost: 65,
     sellPrice: 198,
-    growSeconds: 480,
+    growSeconds: 660,
     yieldMin: 1,
     yieldMax: 2,
     accentColor: "#D95F43",
@@ -355,20 +358,38 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
   warehouse: {
     id: "warehouse",
     name: "Farm Warehouse",
-    category: "machinery",
+    category: "building",
     cost: 240,
     radius: 2,
     accentColor: "#9E6A42",
-    description: "Stores harvested crops, fish & animal feed. Place extra hubs closer to new fields!",
+    description: "Stores harvested crops, fish & animal feed. Build extra hubs near new fields!",
   },
   coop: {
     id: "coop",
     name: "Animal House",
-    category: "machinery",
+    category: "building",
     cost: 140,
     radius: 4,
     accentColor: "#B84B3D",
-    description: "Cozy shelter for fenced pastures—select it to assign which animal species live here!",
+    description: "Timber pasture shelter—select it to assign which animal species live here!",
+  },
+  fishing_booth: {
+    id: "fishing_booth",
+    name: "Fishing Booth",
+    category: "building",
+    cost: 180,
+    radius: 5,
+    accentColor: "#5E9FA3",
+    description: "Lakeside angler's hut! Boosts pond fish growth (+35%/+55%) & lets farmers fish for fresh catches.",
+  },
+  windmill: {
+    id: "windmill",
+    name: "Timber Windmill",
+    category: "building",
+    cost: 320,
+    radius: 6,
+    accentColor: "#E6A83A",
+    description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby crop growth!",
   },
   sprinkler: {
     id: "sprinkler",
@@ -404,7 +425,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 130,
     radius: 4,
     accentColor: "#C84B3E",
-    description: "Eco-friendly box clearing aphids & slugs; farmers refresh it for extra coverage.",
+    description: "Eco-friendly box clearing aphids & slugs while enriching nearby soil growth (+10%)!",
   },
   owl_perch: {
     id: "owl_perch",
@@ -415,15 +436,6 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     accentColor: "#7F6B5D",
     description: "Nocturnal guardian protecting crops; farmers bait it to expand night watch.",
   },
-  windmill: {
-    id: "windmill",
-    name: "Timber Windmill",
-    category: "machinery",
-    cost: 320,
-    radius: 6,
-    accentColor: "#E6A83A",
-    description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby growth!",
-  },
   tractor: {
     id: "tractor",
     name: "Vintage Tractor",
@@ -431,7 +443,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 420,
     radius: 1,
     accentColor: "#B84B3D",
-    description: "Farmers board it to zip across fields, tilling and harvesting 3-tile swaths!",
+    description: "Farmers board it automatically for open-field rows (stays outside fenced animal pens!).",
   },
   lantern: {
     id: "lantern",
@@ -445,6 +457,12 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
 };
 
 export const MACHINERY_IDS = Object.keys(MACHINERY_CATALOG) as MachineryId[];
+
+export const BUILDING_IDS: BuildingId[] = ["warehouse", "coop", "fishing_booth", "windmill"];
+
+export const EQUIPMENT_IDS: MachineryId[] = MACHINERY_IDS.filter(
+  (id) => MACHINERY_CATALOG[id].category !== "building"
+);
 
 export const PARCEL_CATALOG: Record<ParcelId, ParcelDefinition> = {
   homestead: {
@@ -461,7 +479,7 @@ export const PARCEL_CATALOG: Record<ParcelId, ParcelDefinition> = {
     cost: 280,
     growthBonus: 0.08,
     accentColor: "#6FAAA0",
-    description: "Eastern creekside with large ponds ideal for ducks and pond fish farming.",
+    description: "Eastern creekside with large ponds ideal for ducks and Fishing Booths.",
   },
   sunny_orchard: {
     id: "sunny_orchard",
@@ -469,7 +487,7 @@ export const PARCEL_CATALOG: Record<ParcelId, ParcelDefinition> = {
     cost: 360,
     growthBonus: 0.15,
     accentColor: "#D98A4E",
-    description: "Sun-warmed northern terrace ideal for fruit trees and tomatoes.",
+    description: "Sun-warmed northern terrace ideal for fruit trees and tomatoes (+15% growth).",
   },
   golden_valley: {
     id: "golden_valley",
@@ -572,3 +590,91 @@ export const ANIMAL_NAMES: Record<AnimalSpecies, string[]> = {
   chicken: ["Nugget", "Ginger", "Peep", "Saffron", "Tilly", "Pip", "Cinnamon", "Cluck", "Dot", "Sunny"],
   duck: ["Puddle", "Waddles", "Reed", "Quackers", "Willow", "Mallow", "Splash", "Ripple", "Breeze", "Dew"],
 };
+
+export interface CompanionDefinition {
+  species: CompanionSpecies;
+  name: string;
+  adoptCost: number;
+  maxCount: number;
+  speed: number;
+  accentColor: string;
+  description: string;
+}
+
+export const COMPANION_CATALOG: Record<CompanionSpecies, CompanionDefinition> = {
+  dog: {
+    species: "dog",
+    name: "Farm Dog",
+    adoptCost: 130,
+    maxCount: 2,
+    speed: 2.35,
+    accentColor: "#C87A3B",
+    description: "Roams freely! Shepherds escaped animals home, chases off crows, and naps by the porch.",
+  },
+  cat: {
+    species: "cat",
+    name: "Farm Cat",
+    adoptCost: 110,
+    maxCount: 2,
+    speed: 1.95,
+    accentColor: "#D99252",
+    description: "Roams freely! Hunts aphids & slugs, watches pond fish swim, and calms nearby animals.",
+  },
+};
+
+export const COMPANION_SPECIES_LIST: CompanionSpecies[] = ["dog", "cat"];
+
+export const COMPANION_NAMES: Record<CompanionSpecies, string[]> = {
+  dog: ["Scout", "Barnaby", "Rusty", "Biscuit", "Oakley"],
+  cat: ["Miso", "Mochi", "Pebble", "Nori", "Ginger"],
+};
+
+export const FARM_EVENTS_CATALOG: Record<
+  FarmEventType,
+  { type: FarmEventType; title: string; description: string; durationMs: number; accentColor: string }
+> = {
+  rainbow_bloom: {
+    type: "rainbow_bloom",
+    title: "Sunbreak Rainbow",
+    description: "A shimmering rainbow arches over the valley — crops & pond fish grow +40% faster!",
+    durationMs: 150_000,
+    accentColor: "#6FAAA0",
+  },
+  butterfly_swarm: {
+    type: "butterfly_swarm",
+    title: "Golden Butterfly Drift",
+    description: "Warm meadow butterflies dance across the beds — +30% pollinator crop speedup!",
+    durationMs: 150_000,
+    accentColor: "#E6A83A",
+  },
+  market_festival: {
+    type: "market_festival",
+    title: "Harvest Market Festival",
+    description: "Village peddlers are visiting — Warehouse goods sell for +35% coins!",
+    durationMs: 160_000,
+    accentColor: "#B84B3D",
+  },
+  firefly_night: {
+    type: "firefly_night",
+    title: "Lantern & Firefly Night",
+    description: "Glowing fireflies drift over the meadow — herds stay extra calm & cozy!",
+    durationMs: 150_000,
+    accentColor: "#F2C15A",
+  },
+  morning_dew: {
+    type: "morning_dew",
+    title: "Lush Morning Dew",
+    description: "Fresh morning dew blankets every field bed and invigorates pond fish!",
+    durationMs: 120_000,
+    accentColor: "#5E9FA3",
+  },
+  meadow_visitor: {
+    type: "meadow_visitor",
+    title: "Friendly Meadow Visitor",
+    description: "A cheerful wandering critter dropped off gift seeds & feed sacks at the Warehouse!",
+    durationMs: 90_000,
+    accentColor: "#6EA45E",
+  },
+};
+
+export const FARM_EVENT_TYPES = Object.keys(FARM_EVENTS_CATALOG) as FarmEventType[];

@@ -10,7 +10,7 @@ export const DIRS4: ReadonlyArray<readonly [number, number]> = [
 
 /**
  * A tile is an animal barrier if it is an intact fence, a closed gate,
- * a barn/coop/warehouse wall, or natural pond water (so players can build cozy
+ * a barn/coop/warehouse/fishing-booth wall, or natural pond water (so players can build cozy
  * pond-edge pens; ducks may still splash along the shore).
  */
 export function isAnimalBarrier(tile: FarmTile | null | undefined): boolean {
@@ -20,13 +20,15 @@ export function isAnimalBarrier(tile: FarmTile | null | undefined): boolean {
   if (!s) return false;
   if (s.type === "fence") return !s.damaged;
   if (s.type === "gate") return !s.isOpen;
-  return s.type === "barn" || s.type === "coop" || s.type === "warehouse";
+  return s.type === "barn" || s.type === "coop" || s.type === "warehouse" || s.type === "fishing_booth";
 }
 
 /** Fence/gate/building tiles that visually form a "wall" line (any state). */
 export function isWallLike(tile: FarmTile | null | undefined): boolean {
   const t = tile?.structure?.type;
-  return t === "fence" || t === "gate" || t === "barn" || t === "coop" || t === "warehouse";
+  return (
+    t === "fence" || t === "gate" || t === "barn" || t === "coop" || t === "warehouse" || t === "fishing_booth"
+  );
 }
 
 export function isUnlockedTile(state: FarmState, tile: FarmTile | null | undefined): boolean {

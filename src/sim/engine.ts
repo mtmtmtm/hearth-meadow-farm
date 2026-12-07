@@ -22,6 +22,7 @@ import { getParcelForCoord, getTile, tileIndex, WORLD_SIZE } from "../lib/types"
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
+  COMPANION_CATALOG,
   CROP_CATALOG,
   CROP_IDS,
   FEED_BUNDLE_COST,
@@ -30,6 +31,7 @@ import {
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   FARMER_ROSTER,
+  FARM_EVENTS_CATALOG,
   FENCE_REPAIR_COST,
   GATE_COST,
   getNextFarmerHireCost,
@@ -45,6 +47,8 @@ import { isAnimalBarrier, recomputeEnclosures } from "./enclosure";
 import { advanceClockAndWeather, clamp, createRng, hash01, hash32, pickWeather, pushFarmEvent, weatherDurationFor } from "./weather";
 import { GUARDIAN_BOOST_RADIUS, SPRINKLER_BOOSTED_RADIUS, tickCropsAndFlora, WATERED_THRESHOLD } from "./crops";
 import { tickPondFish } from "./fish";
+import { createStarterCompanions, findCompanionSpawn, makeCompanion, tickCompanions, uniqueCompanionName } from "./companions";
+import { EVENT_MIN_GAP_MS, eventSellMultiplier, tickWorldEvents, triggerWorldEvent } from "./events";
 import {
   bordersPen,
   canAnimalOccupy,
@@ -59,6 +63,11 @@ import {
 export { recomputeEnclosures } from "./enclosure";
 export { findMatchingCoop } from "./animals";
 export { DAY_LENGTH_SECONDS } from "./weather";
+export { computeCropEnvironment } from "./crops";
+export type { CropEnvironmentInfo } from "./crops";
+export { fishingBoothMultiplier } from "./fish";
+export { canCompanionOccupy, createStarterCompanions, tickCompanions } from "./companions";
+export { eventSellMultiplier, isWorldEventActive, tickWorldEvents, triggerWorldEvent } from "./events";
 
 export const FARM_STATE_VERSION = 1;
 /** Offline catch-up simulates at most this much time. */
@@ -210,6 +219,14 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     a.maturity = a.isBaby ? clamp(a.maturity ?? 0, 0, 1) : 1;
   }
   for (const f of state.farmers) if (f.carrying === undefined) f.carrying = null;
+  // Every farm has Scout the dog & Miso the cat; world-event bookkeeping.
+  if (!Array.isArray(state.companions)) {
+    state.companions = createStarterCompanions(state.lastSimulatedAt ?? state.createdAt ?? 0);
+  }
+  if (state.activeEvent === undefined) state.activeEvent = null;
+  if (typeof state.nextEventAt !== "number" || !Number.isFinite(state.nextEventAt)) {
+    state.nextEventAt = (state.lastSimulatedAt ?? state.createdAt ?? 0) + EVENT_MIN_GAP_MS;
+  }
   for (const t of Array.isArray(state.tiles) ? state.tiles : []) {
     const st = t?.structure;
     if (st?.type === "coop" && !Array.isArray(st.assignedSpecies)) st.assignedSpecies = [...DEFAULT_COOP_SPECIES];
@@ -225,6 +242,7 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     if (!inv.machinery || typeof inv.machinery !== "object") inv.machinery = emptyRecord(MACHINERY_IDS, 0);
     for (const id of MACHINERY_IDS) if (typeof inv.machinery[id] !== "number") inv.machinery[id] = 0;
     if (typeof inv.machinery.coop !== "number") inv.machinery.coop = 0;
+    inv.machinery.fishing_booth ??= 0;
   }
   const market = state.market;
   if (market) {
@@ -421,6 +439,9 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     unlockedParcels: ["homestead"],
     tiles,
     animals,
+    companions: createStarterCompanions(nowMs),
+    activeEvent: null,
+    nextEventAt: nowMs + EVENT_MIN_GAP_MS,
     farmers: [makeStarterFarmer()],
     plans: [],
     player: {
@@ -508,6 +529,7 @@ function refreshMarketIfDue(state: FarmState, nowMs: number): void {
 }
 
 function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepStats): void {
+  const prevWeather = state.clock.weather;
   const w = advanceClockAndWeather(state, dt, nowMs);
   if (w.rainOccurred) acc.rainEvents++;
   // Cheap BFS: keep pens exact every step (storms, actions & external edits).
@@ -522,6 +544,8 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   acc.animalsEscaped += a.animalsEscaped;
   acc.babiesBorn += a.babiesBorn;
   acc.fishGrown += tickPondFish(state, dt, nowMs).fishGrown;
+  tickCompanions(state, dt, nowMs);
+  tickWorldEvents(state, prevWeather, dt, nowMs);
   refreshMarketIfDue(state, nowMs);
   state.lastSimulatedAt = nowMs;
 }
@@ -843,6 +867,24 @@ const WINDMILL_ACTIVE_MS = 120_000;
 const TRACTOR_ACTIVE_MS = 180_000;
 const GUARDIAN_ACTIVE_MS = 300_000;
 const LANTERN_ACTIVE_MS = 360_000;
+const FISHING_BOOTH_ACTIVE_MS = 180_000;
+/** Fed boost a Fishing Booth visit gives every pond fish in range. */
+const FISHING_BOOTH_FED_BOOST = 0.85;
+/** Weighted wild catch at a Fishing Booth: 55% carp, 32% trout, 13% koi. */
+const WILD_CATCH_TABLE: ReadonlyArray<readonly [FishSpecies, number]> = [
+  ["carp", 0.55],
+  ["trout", 0.32],
+  ["koi", 0.13],
+];
+
+function rollWildCatch(roll: number): FishSpecies {
+  let acc = 0;
+  for (const [sp, w] of WILD_CATCH_TABLE) {
+    acc += w;
+    if (roll < acc) return sp;
+  }
+  return WILD_CATCH_TABLE[WILD_CATCH_TABLE.length - 1][0];
+}
 
 function findFarmer(state: FarmState, farmerId: string | undefined): FarmerAgent | undefined {
   if (!farmerId) return undefined;
@@ -1199,6 +1241,37 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           const who = welcomed.length === 0 ? "no one yet" : welcomed.map((sp) => ANIMAL_CATALOG[sp].name).join(", ");
           return { ok: true, message: `Fresh straw in the Animal House (home to ${who}) — ${cheered} residents perk up.`, sound: "fence" };
         }
+        case "fishing_booth": {
+          s.charge = 1;
+          s.activeUntil = nowMs + FISHING_BOOTH_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          const r = def.radius;
+          let pond = false;
+          let fed = 0;
+          forTilesInRadius(state, tile.x, tile.z, r, (t) => {
+            if (t.ground !== "water") return;
+            pond = true;
+            if (!t.fish) return;
+            t.fish.fedBoost = Math.max(t.fish.fedBoost ?? 0, FISHING_BOOTH_FED_BOOST);
+            fed++;
+          });
+          if (!pond) {
+            return {
+              ok: true,
+              message: `Tended the ${def.name} gear — place a Fishing Booth within ${r} tiles of pond water to fish!`,
+              sound: "water",
+            };
+          }
+          const caught = rollWildCatch(rng());
+          const fishName = FISH_CATALOG[caught].name;
+          const where = giveHarvest(state, farmer, caught, 1);
+          state.stats.totalHarvested += 1;
+          const who = farmer?.name ?? "You";
+          pushFarmEvent(state, `${who} caught a fresh ${fishName} at the Fishing Booth!`, "success", nowMs, "fishing_booth");
+          const fedNote = fed > 0 ? ` Fed ${fed} pond fish nearby.` : "";
+          const tail = where === "carried" ? " Off to the Warehouse!" : " Stored in the Warehouse.";
+          return { ok: true, message: `${who} caught a fresh ${fishName} at the Fishing Booth!${tail}${fedNote}`, sound: "harvest" };
+        }
         case "lantern": {
           s.charge = 1;
           s.activeUntil = nowMs + LANTERN_ACTIVE_MS;
@@ -1313,6 +1386,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
         if (tile.ground === "soil") {
           tile.ground = "grass";
           tile.moisture = 0.25;
+          tile.plannedCrop = null;
         }
         return { ok: true, message: "Cleared plot back to meadow.", sound: "till" };
       }
@@ -1397,11 +1471,20 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (isResult(tile)) return tile;
       const def = MACHINERY_CATALOG[action.machineryId];
       if (!def) return fail("Unknown machinery.");
-      if ((state.inventory.machinery[action.machineryId] ?? 0) <= 0) return fail(`Buy a ${def.name} first.`);
       if (tile.ground === "water") return fail("That would sink in the pond!");
       if (tile.structure) return fail("Something is already built here.");
       if (tile.crop) return fail("Harvest or clear the crop first.");
-      state.inventory.machinery[action.machineryId] -= 1;
+      if (action.machineryId === "tractor" && tile.enclosureId !== null) return fail("Tractors stay outside fenced animal pens.");
+      if (action.machineryId === "tractor" && tile.ground === "soil") return fail("Park the tractor off tilled fields so crops stay safe.");
+      // Spend owned stock first; otherwise build directly with coins.
+      let coinsDelta = 0;
+      if ((state.inventory.machinery[action.machineryId] ?? 0) > 0) {
+        state.inventory.machinery[action.machineryId] -= 1;
+      } else if (spend(state, def.cost)) {
+        coinsDelta = -def.cost;
+      } else {
+        return fail(`${def.name} costs ${def.cost} coins.`);
+      }
       if (action.machineryId === "tractor" && state.inventory.machinery.tractor <= 0) {
         state.player.ridingTractor = false;
         if (state.farmers[0]) state.farmers[0].ridingTractor = false;
@@ -1410,6 +1493,9 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (action.machineryId === "coop") tile.structure.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (tile.ground === "meadow_flower") tile.wildflower = Math.min(tile.wildflower, 0.4);
       recomputeEnclosures(state);
+      if (coinsDelta !== 0) {
+        return { ok: true, message: `Built a ${def.name} for ${def.cost} coins.`, sound: "fence", coinsDelta };
+      }
       return { ok: true, message: `${def.name} placed.`, sound: "fence" };
     }
 
@@ -1423,6 +1509,24 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       state.stats.pestsCleared++;
       const label = type === "crow" ? "Shooed the crow away" : type === "aphids" ? "Cleared the aphids" : "Relocated the slugs";
       return { ok: true, message: `${label} with organic neem spray.`, sound: "spray", coinsDelta: -SPRAY_COST };
+    }
+
+    case "set_field_crop": {
+      const crop = action.crop === "anything" || CROP_IDS.includes(action.crop) ? action.crop : "anything";
+      let updated = 0;
+      for (const pt of action.tiles) {
+        const tile = getTile(state, Math.floor(pt.x), Math.floor(pt.z));
+        if (!tile || !isUnlocked(state, tile) || tile.ground === "water") continue;
+        tile.plannedCrop = crop;
+        updated++;
+      }
+      if (updated === 0) return fail("Select unlocked farm tiles to assign a crop plan.");
+      const label = crop === "anything" ? "Anything" : cropName(crop);
+      return {
+        ok: true,
+        message: `Assigned ${updated} field plot${updated === 1 ? "" : "s"} to grow ${label}.`,
+        sound: "plant",
+      };
     }
 
     case "interact_animal": {
@@ -1592,27 +1696,65 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const have = state.inventory.harvest[action.itemId] ?? 0;
       const qty = Math.min(have, Math.floor(Math.max(0, action.quantity)));
       if (qty <= 0) return fail(`You have no ${item.name} to sell.`);
-      const unit = Math.max(1, Math.round(item.basePrice * (state.market.multipliers[action.itemId] ?? 1)));
+      const festival = eventSellMultiplier(state, nowMs);
+      const unit = Math.max(1, Math.round(item.basePrice * (state.market.multipliers[action.itemId] ?? 1) * festival));
       const total = unit * qty;
       state.inventory.harvest[action.itemId] = have - qty;
       earn(state, total);
-      return { ok: true, message: `Sold ${qty} ${item.name} for ${total} coins.`, sound: "coin", coinsDelta: total };
+      const bonus = festival > 1 ? " (Market Festival bonus!)" : "";
+      return { ok: true, message: `Sold ${qty} ${item.name} for ${total} coins${bonus}.`, sound: "coin", coinsDelta: total };
     }
 
     case "sell_all_harvest": {
       let total = 0;
       let count = 0;
+      const festival = eventSellMultiplier(state, nowMs);
       for (const id of HARVEST_ITEM_IDS) {
         const qty = state.inventory.harvest[id] ?? 0;
         if (qty <= 0) continue;
-        const unit = Math.max(1, Math.round(HARVEST_ITEMS[id].basePrice * (state.market.multipliers[id] ?? 1)));
+        const unit = Math.max(1, Math.round(HARVEST_ITEMS[id].basePrice * (state.market.multipliers[id] ?? 1) * festival));
         total += unit * qty;
         count += qty;
         state.inventory.harvest[id] = 0;
       }
       if (count === 0) return fail("Your basket is empty.");
       earn(state, total);
-      return { ok: true, message: `Sold ${count} goods at the market for ${total} coins!`, sound: "coin", coinsDelta: total };
+      const bonus = festival > 1 ? " Festival prices!" : "";
+      return { ok: true, message: `Sold ${count} goods at the market for ${total} coins!${bonus}`, sound: "coin", coinsDelta: total };
+    }
+
+    case "adopt_companion": {
+      const def = COMPANION_CATALOG[action.species];
+      if (!def) return fail("Unknown companion.");
+      const companions = (state.companions ??= []);
+      const have = companions.filter((c) => c.species === action.species).length;
+      if (have >= def.maxCount) return fail(`Your farm already has ${def.maxCount} ${def.name}s — that's a full, happy pack!`);
+      if (!spend(state, def.adoptCost)) return fail(`Adopting a ${def.name} costs ${def.adoptCost} coins.`);
+      const name = uniqueCompanionName(state, action.species, rng);
+      const spot = findCompanionSpawn(state, rng);
+      const id = `companion-${action.species}-${Math.floor(nowMs).toString(36)}-${companions.length}-${Math.floor(rng() * 1e6).toString(36)}`;
+      companions.push(makeCompanion(id, action.species, name, spot.x, spot.z, nowMs, rng()));
+      pushFarmEvent(state, `Welcome home, ${name} the ${def.name}!`, "success", nowMs, "companion");
+      return { ok: true, message: `${name} the ${def.name} bounded onto the porch!`, sound: action.species, coinsDelta: -def.adoptCost };
+    }
+
+    case "pet_companion": {
+      const c = (state.companions ?? []).find((x) => x.id === action.companionId);
+      if (!c) return fail("That companion isn't here.");
+      const recentlyPet = nowMs - c.lastPetAt < 30_000;
+      c.happiness = clamp(c.happiness + (recentlyPet ? 3 : 10), 0, 100);
+      c.lastPetAt = nowMs;
+      const reaction =
+        c.species === "dog"
+          ? recentlyPet ? "wags happily again" : "rolls over for belly rubs"
+          : recentlyPet ? "headbutts your hand again" : "purrs and kneads happily";
+      return { ok: true, sound: c.species, message: `${c.name} ${reaction} (♥ ${Math.round(c.happiness)}).` };
+    }
+
+    case "trigger_event_debug": {
+      if (!FARM_EVENTS_CATALOG[action.eventType]) return fail("Unknown world event.");
+      const ev = triggerWorldEvent(state, action.eventType, nowMs);
+      return { ok: true, sound: "event", message: `${ev.title}! ${ev.description}` };
     }
 
     case "toggle_tractor": {

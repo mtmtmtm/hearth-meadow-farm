@@ -149,6 +149,24 @@ export class FarmSoundscape {
         this.tone(520, 0.12, "triangle", 0.03, 0, 300);
         this.tone(480, 0.1, "sine", 0.02, 0.13, 280);
         break;
+      case "dog":
+        this.tone(310, 0.11, "triangle", 0.04, 0, 148);
+        this.noiseBurst(0.09, 460, 0.026, "bandpass");
+        this.tone(268, 0.13, "triangle", 0.036, 0.15, 124);
+        this.noiseBurst(0.08, 390, 0.022, "bandpass", 0.15);
+        break;
+      case "cat":
+        this.tone(430, 0.28, "sine", 0.026, 0, 710);
+        this.tone(680, 0.36, "triangle", 0.02, 0.14, 360);
+        this.tone(320, 0.42, "sine", 0.014, 0.32, 210);
+        break;
+      case "event":
+        [PENTATONIC[0], PENTATONIC[2], PENTATONIC[3], PENTATONIC[5]].forEach((freq, i) => {
+          const note = freq ?? 523.25;
+          this.tone(note, 0.62, "triangle", 0.022, i * 0.1);
+          this.tone(note, 0.38, "sine", 0.009, i * 0.1 + 0.03);
+        });
+        break;
       case "expand":
         [261.63, 329.63, 392, 523.25].forEach((freq, i) => {
           this.tone(freq, 0.48, "triangle", 0.028, i * 0.07);
@@ -333,7 +351,7 @@ export class FarmSoundscape {
     osc.stop(start + dur + 0.03);
   }
 
-  private noiseBurst(dur: number, filterFreq: number, gain: number, type: BiquadFilterType): void {
+  private noiseBurst(dur: number, filterFreq: number, gain: number, type: BiquadFilterType, delay = 0): void {
     const ctx = this.ctx;
     const master = this.master;
     const buffer = this.burstBuffer;
@@ -344,7 +362,7 @@ export class FarmSoundscape {
     filter.type = type;
     filter.frequency.value = filterFreq;
     const amp = ctx.createGain();
-    const start = ctx.currentTime;
+    const start = ctx.currentTime + delay;
     amp.gain.setValueAtTime(Math.max(0.0001, gain), start);
     amp.gain.exponentialRampToValueAtTime(0.0001, start + Math.max(0.04, dur));
     src.connect(filter).connect(amp).connect(master);

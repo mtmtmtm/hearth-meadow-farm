@@ -3,24 +3,27 @@
 import {
   ANIMAL_CATALOG,
   BABY_LABELS,
+  BUILDING_IDS,
   CROP_CATALOG,
+  CROP_IDS,
+  EQUIPMENT_IDS,
+  FENCE_COST,
   FISH_CATALOG,
   FISH_SPECIES_LIST,
-  CROP_IDS,
-  FENCE_COST,
   GATE_COST,
   HARVEST_ITEM_IDS,
   MACHINERY_CATALOG,
-  MACHINERY_IDS,
   PARCEL_CATALOG,
   SPRAY_COST,
 } from "@/lib/catalog";
 import {
   getTile,
+  WORLD_SIZE,
   type AnimalSpecies,
   type CropId,
   type FarmPlan,
   type FarmState,
+  type FarmTile,
   type FishSpecies,
   type MachineryId,
   type PlanKind,
@@ -41,6 +44,7 @@ import {
   SprayCan,
   Sprout,
   Tractor,
+  Warehouse,
 } from "lucide-react";
 import { useEffect } from "react";
 
@@ -51,26 +55,57 @@ const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   duck: "Duck",
 };
 
-const HOME_TOOLS: Array<{
+interface ToolButton {
   mode: ToolMode;
   label: string;
   shortcut: string;
   key: string;
   cost?: string;
   icon: typeof Shovel;
-}> = [
-  { mode: "till", label: "Field", shortcut: "1", key: "1", icon: Shovel },
-  { mode: "plant", label: "Plant", shortcut: "2", key: "2", icon: Sprout },
-  { mode: "water", label: "Water", shortcut: "3", key: "3", icon: Droplets },
-  { mode: "harvest", label: "Harvest", shortcut: "4", key: "4", icon: ShoppingBasket },
-  { mode: "fish", label: "Fish", shortcut: "F", key: "f", icon: Fish },
-  { mode: "fence", label: "Fence", shortcut: "5", key: "5", cost: `${FENCE_COST}c`, icon: Fence },
-  { mode: "gate", label: "Gate", shortcut: "6", key: "6", cost: `${GATE_COST}c`, icon: DoorOpen },
-  { mode: "herd", label: "Herd Bell", shortcut: "7", key: "7", icon: Bell },
-  { mode: "spray", label: "Spray", shortcut: "8", key: "8", cost: `${SPRAY_COST}c`, icon: SprayCan },
-  { mode: "machinery", label: "Machinery", shortcut: "9", key: "9", icon: Tractor },
-  { mode: "demolish", label: "Demolish", shortcut: "0", key: "0", icon: Hammer },
+}
+
+const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolButton[] }> = [
+  {
+    id: "crops",
+    label: "Crops",
+    tools: [
+      { mode: "till", label: "Field", shortcut: "1", key: "1", icon: Shovel },
+      { mode: "plant", label: "Plant", shortcut: "2", key: "2", icon: Sprout },
+      { mode: "water", label: "Water", shortcut: "3", key: "3", icon: Droplets },
+      { mode: "harvest", label: "Harvest", shortcut: "4", key: "4", icon: ShoppingBasket },
+    ],
+  },
+  {
+    id: "pond",
+    label: "Pond & Herd",
+    tools: [
+      { mode: "fish", label: "Fish", shortcut: "5", key: "5", icon: Fish },
+      { mode: "herd", label: "Herd", shortcut: "6", key: "6", icon: Bell },
+      { mode: "spray", label: "Spray", shortcut: "7", key: "7", cost: `${SPRAY_COST}c`, icon: SprayCan },
+    ],
+  },
+  {
+    id: "build",
+    label: "Build",
+    tools: [
+      { mode: "fence", label: "Fence", shortcut: "8", key: "8", cost: `${FENCE_COST}c`, icon: Fence },
+      { mode: "gate", label: "Gate", shortcut: "9", key: "9", cost: `${GATE_COST}c`, icon: DoorOpen },
+      { mode: "building", label: "Buildings", shortcut: "B", key: "b", icon: Warehouse },
+    ],
+  },
+  {
+    id: "machinery",
+    label: "Machinery",
+    tools: [{ mode: "machinery", label: "Machinery", shortcut: "M", key: "m", icon: Tractor }],
+  },
+  {
+    id: "clear",
+    label: "Clear",
+    tools: [{ mode: "demolish", label: "Demolish", shortcut: "0", key: "0", icon: Hammer }],
+  },
 ];
+
+const HOME_TOOLS: ToolButton[] = TOOL_GROUPS.flatMap((group) => group.tools);
 
 const VISITOR_TOOLS: Array<{ mode: ToolMode; label: string; shortcut: string; key: string; icon: typeof Droplets }> = [
   { mode: "water", label: "Water", shortcut: "1", key: "1", icon: Droplets },
@@ -87,19 +122,68 @@ export interface HotbarProps {
   onSelectedFishChange: (species: FishSpecies) => void;
   selectedMachinery: MachineryId;
   onSelectedMachineryChange: (machinery: MachineryId) => void;
+  /** Crop plan painted onto a Field-tool drag. Omitted means Anything. */
+  selectedFieldCrop?: CropId | "anything";
+  onSelectedFieldCropChange?: (crop: CropId | "anything") => void;
   hoveredTile: { x: number; z: number } | null;
   isVisiting: boolean;
   shortcutsEnabled: boolean;
   onOpenShop: () => void;
   /** Opens the shop on pond fry and warehouse feed. Falls back to onOpenShop. */
   onOpenSupply?: () => void;
+  /** Opens the Buildings shop tab. Falls back to onOpenShop. */
+  onOpenBuildings?: () => void;
+  /** Opens the Machinery shop tab. Falls back to onOpenShop. */
+  onOpenMachinery?: () => void;
   onAction: (action: PlayerAction) => void;
+}
+
+function fieldPlanLabel(tile: FarmTile): string {
+  const plan = tile.plannedCrop;
+  if (plan && plan !== "anything") return `Plan: ${CROP_CATALOG[plan].name}`;
+  return "Plan: Anything";
+}
+
+function withFieldPlan(tile: FarmTile, text: string): string {
+  if (tile.ground !== "soil") return text;
+  return `${text} · ${fieldPlanLabel(tile)}`;
 }
 
 function moistureWord(moisture: number): string {
   if (moisture >= 0.55) return "Moist";
   if (moisture >= 0.3) return "Damp";
   return "Dry";
+}
+
+const POLLINATOR_CROPS = new Set<CropId>(["sunflower", "apple_tree", "peach_tree"]);
+
+/** Lightweight crop-environment badges from the tile and its neighborhood. */
+function cropClimateBadges(state: FarmState, tile: FarmTile): string[] {
+  const badges = [moistureWord(tile.moisture)];
+  if (tile.parcelId === "golden_valley") badges.push("Golden Valley");
+  const windmillReach = MACHINERY_CATALOG.windmill.radius;
+  let nearPond = false;
+  let windmill = false;
+  let pollinators = tile.crop ? POLLINATOR_CROPS.has(tile.crop.id) : false;
+  const x0 = Math.max(0, tile.x - windmillReach);
+  const x1 = Math.min(WORLD_SIZE - 1, tile.x + windmillReach);
+  const z0 = Math.max(0, tile.z - windmillReach);
+  const z1 = Math.min(WORLD_SIZE - 1, tile.z + windmillReach);
+  for (let z = z0; z <= z1; z += 1) {
+    for (let x = x0; x <= x1; x += 1) {
+      if (x === tile.x && z === tile.z) continue;
+      const other = getTile(state, x, z);
+      if (!other) continue;
+      const reach = Math.max(Math.abs(x - tile.x), Math.abs(z - tile.z));
+      if (reach <= 2 && other.ground === "water") nearPond = true;
+      if (other.structure?.type === "windmill") windmill = true;
+      if (reach <= 2 && other.crop && POLLINATOR_CROPS.has(other.crop.id)) pollinators = true;
+    }
+  }
+  if (nearPond) badges.push("Near Pond");
+  if (windmill) badges.push("Windmill");
+  if (pollinators) badges.push("Pollinators");
+  return badges;
 }
 
 function planLabel(state: FarmState, plan: FarmPlan): string {
@@ -177,28 +261,35 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   }
 
   const plan = state.plans.find((candidate) => candidate.x === tile.x && candidate.z === tile.z);
-  if (plan) return describePlan(state, plan);
+  if (plan) return withFieldPlan(tile, describePlan(state, plan));
 
   if (tile.crop) {
     const crop = CROP_CATALOG[tile.crop.id];
-    const ripe = tile.crop.growth >= 0.999;
-    const growth = ripe ? "Ripe" : `${Math.round(tile.crop.growth * 100)}% grown`;
+    const pct = Math.round(tile.crop.growth * 100);
+    const growth = tile.crop.growth >= 0.999 ? `${pct}% · Ripe` : `${pct}% grown`;
     const pest =
       tile.pest?.type === "crow" ? "Crow" : tile.pest?.type === "aphids" ? "Aphids" : tile.pest ? "Slugs" : "";
     const extras = [tile.crop.nibbled ? "Nibbled" : "", pest].filter(Boolean);
-    return [`${crop.name} · ${growth} · ${moistureWord(tile.moisture)}`, ...extras].join(" · ");
+    return withFieldPlan(tile, [`${crop.name} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "));
   }
 
   if (tile.pest) {
     const label = tile.pest.type === "crow" ? "Crow" : tile.pest.type === "aphids" ? "Aphids" : "Slugs";
-    return `${label} · Pestering this patch`;
+    return withFieldPlan(tile, `${label} · Pestering this patch`);
   }
 
   const structure = tile.structure;
   if (structure?.type === "fence") return structure.damaged ? "Damaged Fence · Needs a repair" : "Wooden Fence";
   if (structure?.type === "gate") return structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed";
   if (structure?.type === "barn") return "Timber Barn";
-  if (structure?.type === "coop") return "Hen Coop";
+  if (structure?.type === "coop") {
+    const assigned = structure.assignedSpecies;
+    const species =
+      assigned && assigned.length > 0
+        ? assigned.map((id) => SPECIES_SHORT[id]).join(", ")
+        : "Cow, Sheep, Hen, Duck";
+    return `Animal House · ${species}`;
+  }
   if (structure?.type === "wild_tree") return "Wild Tree";
   if (structure?.type === "rock") return "Field Stone";
   if (structure && structure.type in MACHINERY_CATALOG) {
@@ -218,7 +309,7 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   }
 
   if (tile.ground === "water") return "Pond Water · Stock fish fry here";
-  if (tile.ground === "soil") return "Tilled Soil";
+  if (tile.ground === "soil") return withFieldPlan(tile, "Tilled Soil");
   if (tile.ground === "path") return "Dirt Path";
   if (tile.ground === "meadow_flower") return "Wildflowers";
   return "Meadow Grass";
@@ -237,6 +328,8 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
   switch (structure.type) {
     case "warehouse":
       return `${name} · ${storedGoods(state)} goods · ${state.inventory.feed ?? 0} feed`;
+    case "fishing_booth":
+      return `${name} · ${active ? "+55% fish growth" : "+35% fish growth"} · Click to send a farmer`;
     case "trough":
       return `${name} · ${Math.round((structure.feedLevel ?? 0) * 100)}% full · Click to refill`;
     case "windmill":
@@ -244,7 +337,7 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
     case "sprinkler":
       return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
     case "tractor":
-      return `${name} · ${state.farmers.some((farmer) => farmer.ridingTractor) ? "In the field" : "Parked"} · Click to operate`;
+      return `${name} · ${state.farmers.some((farmer) => farmer.ridingTractor) ? "In the field" : "Parked"} · Auto-used by farmers for open fields (stays outside fences)`;
     case "lantern":
       return `${name} · ${active ? "Lit" : "Unlit"} · Click to operate`;
     default:
@@ -258,6 +351,31 @@ function crewLine(state: FarmState): string {
     .join(" · ");
 }
 
+function ownedOrCost(state: FarmState, id: MachineryId): string {
+  const owned = state.inventory.machinery[id] ?? 0;
+  if (owned > 0) return String(owned);
+  return `${MACHINERY_CATALOG[id].cost}c`;
+}
+
+function preferOwned(ids: readonly MachineryId[], state: FarmState, selected: MachineryId): MachineryId {
+  if (ids.some((id) => id === selected)) return selected;
+  return ids.find((id) => (state.inventory.machinery[id] ?? 0) > 0) ?? ids[0] ?? selected;
+}
+
+function GroupRule() {
+  return (
+    <div className="mx-0.5 flex w-2 shrink-0 self-stretch py-1" aria-hidden>
+      <span
+        className="mx-auto w-[2px] rounded-full"
+        style={{
+          backgroundImage: "repeating-linear-gradient(to bottom, var(--ink) 0 3px, transparent 3px 6px)",
+          opacity: 0.45,
+        }}
+      />
+    </div>
+  );
+}
+
 export function Hotbar({
   state,
   toolMode,
@@ -268,13 +386,30 @@ export function Hotbar({
   onSelectedFishChange,
   selectedMachinery,
   onSelectedMachineryChange,
+  selectedFieldCrop = "anything",
+  onSelectedFieldCropChange,
   hoveredTile,
   isVisiting,
   shortcutsEnabled,
   onOpenShop,
   onOpenSupply,
+  onOpenBuildings,
+  onOpenMachinery,
   onAction,
 }: HotbarProps) {
+  const chooseTool = (mode: ToolMode) => {
+    if (toolMode === mode) {
+      onToolModeChange("none");
+      return;
+    }
+    if (mode === "building") {
+      onSelectedMachineryChange(preferOwned(BUILDING_IDS, state, selectedMachinery));
+    } else if (mode === "machinery") {
+      onSelectedMachineryChange(preferOwned(EQUIPMENT_IDS, state, selectedMachinery));
+    }
+    onToolModeChange(mode);
+  };
+
   useEffect(() => {
     if (!shortcutsEnabled) return;
     const onKey = (event: KeyboardEvent) => {
@@ -287,23 +422,32 @@ export function Hotbar({
         return;
       }
       const tools = isVisiting ? VISITOR_TOOLS : HOME_TOOLS;
-      const match = tools.find((tool) => tool.key === event.key);
+      const match = tools.find((tool) => tool.key === event.key.toLowerCase());
       if (!match) return;
       event.preventDefault();
-      onToolModeChange(toolMode === match.mode ? "none" : match.mode);
+      chooseTool(match.mode);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isVisiting, onToolModeChange, shortcutsEnabled, toolMode]);
+  }, [
+    isVisiting,
+    onSelectedMachineryChange,
+    onToolModeChange,
+    selectedMachinery,
+    shortcutsEnabled,
+    state,
+    toolMode,
+  ]);
 
   const hoverText = hoveredTile ? describeHover(state, hoveredTile) : null;
   const hint = isVisiting
     ? "Water a thirsty crop · Pet an animal · Or click nothing and watch the stroll · Right-drag or WASD to pan · Scroll to zoom"
     : "Click/Drag to plan · Right-click or Esc to deselect · Right-drag or WASD to pan · Scroll to zoom";
-  const ownedMachines = MACHINERY_IDS.filter((id) => state.inventory.machinery[id] > 0);
   const selectedSeed = CROP_CATALOG[selectedCrop];
   const selectedFry = FISH_CATALOG[selectedFish];
   const openSupply = onOpenSupply ?? onOpenShop;
+  const openBuildings = onOpenBuildings ?? onOpenShop;
+  const openMachinery = onOpenMachinery ?? onOpenShop;
   const crew = state.farmers.length > 0 ? crewLine(state) : "";
   const planCount = state.plans.length;
 
@@ -335,9 +479,52 @@ export function Hotbar({
         </div>
       )}
       {hoverText && (
-        <div className="ink-panel max-w-[92vw] truncate rounded-full px-3 py-1 text-xs">{hoverText}</div>
+        <div className="ink-panel max-w-[min(42rem,92vw)] rounded-2xl px-3 py-1 text-center text-xs leading-snug">
+          {hoverText}
+        </div>
       )}
       <p className="max-w-[92vw] truncate text-center text-[11px] text-[var(--ink-soft)]">{hint}</p>
+
+      {!isVisiting && toolMode === "till" && (
+        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
+          <span className="shrink-0 px-1 text-[10px] font-semibold text-[var(--ink)]">
+            Field Crop Plan (hold & drag a range):
+          </span>
+          <button
+            type="button"
+            aria-pressed={selectedFieldCrop === "anything"}
+            onClick={() => onSelectedFieldCropChange?.("anything")}
+            className={`ink-btn shrink-0 rounded-xl px-2 py-1 text-[10px] ${
+              selectedFieldCrop === "anything" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
+            }`}
+          >
+            Anything
+          </button>
+          {CROP_IDS.map((id) => {
+            const crop = CROP_CATALOG[id];
+            const owned = state.inventory.seeds[id] ?? 0;
+            const active = selectedFieldCrop === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onSelectedFieldCropChange?.(id)}
+                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
+                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
+                }`}
+                title={crop.description}
+              >
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: crop.accentColor }} />
+                  {crop.name}
+                </span>
+                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{owned} owned</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {!isVisiting && toolMode === "plant" && (
         <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
@@ -407,62 +594,138 @@ export function Hotbar({
         </div>
       )}
 
-      {!isVisiting && toolMode === "machinery" && (
+      {!isVisiting && toolMode === "building" && (
         <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
-          {ownedMachines.length === 0 && (
-            <button type="button" className="ink-btn rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={onOpenShop}>
-              Buy machinery in the Shop
-            </button>
-          )}
-          {ownedMachines.map((id) => {
+          <span className="shrink-0 px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
+            Buildings
+          </span>
+          {BUILDING_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
             return (
               <button
                 key={id}
                 type="button"
-                onClick={() => onSelectedMachineryChange(id)}
-                className={`ink-btn shrink-0 rounded-xl px-2 py-1 text-[10px] ${
+                title={item.description}
+                onClick={() => {
+                  onSelectedMachineryChange(id);
+                  if (toolMode !== "building") onToolModeChange("building");
+                }}
+                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
                   active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
                 }`}
               >
-                {item.name} · {state.inventory.machinery[id]}
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
+                  {item.name}
+                </span>
+                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{ownedOrCost(state, id)}</span>
               </button>
             );
           })}
+          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={openBuildings}>
+            Buy in Shop
+          </button>
         </div>
       )}
 
-      <div className="ink-panel cozy-scroll flex max-w-full gap-1 overflow-x-auto rounded-2xl p-1.5">
-        {(isVisiting ? VISITOR_TOOLS : HOME_TOOLS).map((tool) => {
-          const Icon = tool.icon;
-          const active = toolMode === tool.mode;
-          const cost = "cost" in tool ? tool.cost : undefined;
-          const demolishing = active && tool.mode === "demolish";
-          return (
-            <button
-              key={tool.mode}
-              type="button"
-              aria-pressed={active}
-              title={active ? `${tool.label} · click to deselect` : tool.label}
-              onClick={() => onToolModeChange(active ? "none" : tool.mode)}
-              className={`ink-btn flex min-w-[3.4rem] flex-col items-center rounded-xl px-2 py-1 text-[10px] leading-tight ${
-                demolishing
-                  ? "bg-[var(--terracotta)] text-[var(--cream)]"
-                  : active
-                    ? "bg-[var(--forest)] text-[var(--cream)]"
-                    : "bg-[var(--cream)] text-[var(--ink)]"
-              }`}
-            >
-              <Icon className="h-4 w-4" strokeWidth={2.25} />
-              <span>{tool.label}</span>
-              <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
-                {tool.shortcut}
-                {cost ? ` · ${cost}` : ""}
-              </span>
-            </button>
-          );
-        })}
+      {!isVisiting && toolMode === "machinery" && (
+        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
+          <span className="shrink-0 px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
+            Machinery
+          </span>
+          {EQUIPMENT_IDS.map((id) => {
+            const item = MACHINERY_CATALOG[id];
+            const active = selectedMachinery === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                title={item.description}
+                onClick={() => {
+                  onSelectedMachineryChange(id);
+                  if (toolMode !== "machinery") onToolModeChange("machinery");
+                }}
+                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
+                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
+                }`}
+              >
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
+                  {item.name}
+                </span>
+                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{ownedOrCost(state, id)}</span>
+              </button>
+            );
+          })}
+          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={openMachinery}>
+            Buy in Shop
+          </button>
+        </div>
+      )}
+
+      <div className="ink-panel cozy-scroll flex max-w-full flex-nowrap items-stretch overflow-x-auto rounded-2xl px-1 py-1">
+        {isVisiting
+          ? VISITOR_TOOLS.map((tool) => {
+              const Icon = tool.icon;
+              const active = toolMode === tool.mode;
+              return (
+                <button
+                  key={tool.mode}
+                  type="button"
+                  aria-pressed={active}
+                  title={active ? `${tool.label} · click to deselect` : tool.label}
+                  onClick={() => chooseTool(tool.mode)}
+                  className={`ink-btn flex min-w-[3rem] flex-col items-center rounded-xl px-2 py-1 text-[10px] leading-tight ${
+                    active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                  }`}
+                >
+                  <Icon className="h-4 w-4" strokeWidth={2.25} />
+                  <span>{tool.label}</span>
+                  <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{tool.shortcut}</span>
+                </button>
+              );
+            })
+          : TOOL_GROUPS.map((group, index) => (
+              <div key={group.id} className="flex shrink-0 items-stretch">
+                {index > 0 && <GroupRule />}
+                <div className="flex flex-col items-center px-0.5">
+                  <span className="pb-0.5 text-[8px] font-semibold uppercase leading-none tracking-[0.16em] text-[var(--ink-soft)]">
+                    {group.label}
+                  </span>
+                  <div className="flex gap-0.5">
+                    {group.tools.map((tool) => {
+                      const Icon = tool.icon;
+                      const active = toolMode === tool.mode;
+                      const demolishing = active && tool.mode === "demolish";
+                      return (
+                        <button
+                          key={tool.mode}
+                          type="button"
+                          aria-pressed={active}
+                          title={active ? `${tool.label} · click to deselect` : tool.label}
+                          onClick={() => chooseTool(tool.mode)}
+                          className={`ink-btn flex min-w-[2.85rem] flex-col items-center rounded-xl px-1.5 py-1 text-[10px] leading-tight ${
+                            demolishing
+                              ? "bg-[var(--terracotta)] text-[var(--cream)]"
+                              : active
+                                ? "bg-[var(--forest)] text-[var(--cream)]"
+                                : "bg-[var(--cream)] text-[var(--ink)]"
+                          }`}
+                        >
+                          <Icon className="h-4 w-4" strokeWidth={2.25} />
+                          <span>{tool.label}</span>
+                          <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
+                            {tool.shortcut}
+                            {tool.cost ? ` · ${tool.cost}` : ""}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            ))}
       </div>
     </div>
   );

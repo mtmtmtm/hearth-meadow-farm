@@ -1,6 +1,8 @@
 import type { CropId, FarmState, FarmTile, MachineryId, PestType, StructureInstance, StructureType } from "../lib/types";
 import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG } from "../lib/catalog";
+import { getTile } from "../lib/types";
 import { clamp, createRng, hash32, isNightTime, isRainy } from "./weather";
+import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
 
 /** Moisture threshold above which soil counts as "watered". */
 export const WATERED_THRESHOLD = 0.35;
@@ -129,6 +131,170 @@ function inSprinklerSpray(sprinklers: MachineContext["sprinklers"], x: number, z
   return false;
 }
 
+/* Rich organic crop environment ------------------------------------ */
+
+/** Soil above this moisture grows lush (×1.35); below it crops crawl (×0.55). */
+export const MOIST_SOIL_GROWTH = 1.35;
+export const DRY_SOIL_GROWTH = 0.55;
+export const SPRINKLER_MIST_GROWTH = 1.18;
+export const WARM_SUN_GROWTH = 1.2;
+export const RAIN_GROWTH = 1.25;
+export const STORM_GROWTH = 0.85;
+export const POLLINATOR_GROWTH = 1.15;
+export const POND_GROUNDWATER_GROWTH = 1.15;
+export const LADYBUG_SOIL_GROWTH = 1.1;
+export const PEST_GROWTH_PENALTY = 0.35;
+/** Happy grazing livestock enrich nearby soil (×1.12 "Pasture Compost"). */
+export const PASTURE_COMPOST_GROWTH = 1.12;
+export const PASTURE_COMPOST_RADIUS = 4;
+export const PASTURE_COMPOST_MIN_HAPPINESS = 65;
+/** Chebyshev radius searched for pollinator blooms and pond groundwater. */
+export const ECO_NEIGHBOR_RADIUS = 3;
+/** A sunflower / fruit tree counts as a pollinator bloom from this growth on. */
+export const POLLINATOR_BLOOM_GROWTH = 0.5;
+/** Wildflowers above this bloom level attract pollinators. */
+export const POLLINATOR_WILDFLOWER = 0.55;
+
+const POLLINATOR_CROPS: ReadonlySet<CropId> = new Set<CropId>(["sunflower", "apple_tree", "peach_tree"]);
+
+export interface CropEnvironmentInfo {
+  /** Combined growth-speed multiplier applied to the crop's base grow time. */
+  multiplier: number;
+  /** Human-readable factors in application order, e.g. "Moist Soil", "Pollinators". */
+  factors: string[];
+}
+
+/** Pre-gathered machine positions so per-tile environment checks stay cheap. */
+export interface CropEnvironmentContext {
+  structures: Map<StructureType, Point[]>;
+  /** Sprinklers currently misting, with their effective radius. */
+  sprinklers: Array<{ x: number; z: number; r: number }>;
+  /** Windmills a farmer recently operated. */
+  activeWindmills: Point[];
+  /** Tiles of happy cows & sheep (Pasture Compost); gathered on demand when omitted. */
+  pastureAnimals?: Point[];
+}
+
+/** Tiles where a happy cow or sheep currently stands. */
+export function collectPastureAnimals(state: FarmState): Point[] {
+  const out: Point[] = [];
+  for (const a of state.animals ?? []) {
+    if (a.species !== "cow" && a.species !== "sheep") continue;
+    if (a.happiness < PASTURE_COMPOST_MIN_HAPPINESS) continue;
+    out.push([Math.floor(a.x), Math.floor(a.z)]);
+  }
+  return out;
+}
+
+/** Snapshot machines without mutating them (sprinkler pressure is not drained). */
+function buildEnvironmentContext(state: FarmState, nowMs: number): CropEnvironmentContext {
+  const unlocked = new Set(state.unlockedParcels);
+  const ctx: CropEnvironmentContext = {
+    structures: collectStructures(state),
+    sprinklers: [],
+    activeWindmills: [],
+    pastureAnimals: collectPastureAnimals(state),
+  };
+  for (const t of state.tiles) {
+    const s = t.structure;
+    if (!s || !unlocked.has(t.parcelId)) continue;
+    if (s.type === "sprinkler") {
+      const charge = typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE;
+      if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
+      else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
+    } else if (s.type === "windmill" && isMachineActive(s, nowMs)) {
+      ctx.activeWindmills.push([t.x, t.z]);
+    }
+  }
+  return ctx;
+}
+
+function scanEcoNeighbors(state: FarmState, tile: FarmTile): { pollinators: boolean; pond: boolean } {
+  let pollinators = false;
+  let pond = false;
+  const r = ECO_NEIGHBOR_RADIUS;
+  for (let dz = -r; dz <= r && !(pollinators && pond); dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx === 0 && dz === 0) continue;
+      const n = getTile(state, tile.x + dx, tile.z + dz);
+      if (!n) continue;
+      if (n.ground === "water") pond = true;
+      if (!pollinators) {
+        const c = n.crop;
+        if (c && POLLINATOR_CROPS.has(c.id) && c.growth >= POLLINATOR_BLOOM_GROWTH) pollinators = true;
+        else if (n.wildflower > POLLINATOR_WILDFLOWER) pollinators = true;
+      }
+    }
+  }
+  return { pollinators, pond };
+}
+
+/**
+ * How lush is this crop's organic environment? Returns the combined growth
+ * multiplier plus the human-readable factors behind it (for the HUD).
+ * Dry, bare soil crawls along at ×0.55, while a watered crop beside
+ * pollinators, pond water, sprinklers, ladybugs, a windmill, happy grazing
+ * livestock and cozy world events (rainbows, butterflies) can grow ~3–4× faster.
+ */
+export function computeCropEnvironment(
+  state: FarmState,
+  tile: FarmTile,
+  nowMs: number,
+  ctx?: CropEnvironmentContext
+): CropEnvironmentInfo {
+  const env = ctx ?? buildEnvironmentContext(state, nowMs);
+  const factors: string[] = [];
+  let mult = 1;
+  const apply = (m: number, label: string) => {
+    mult *= m;
+    factors.push(label);
+  };
+
+  // 1. Soil moisture
+  if (tile.moisture > WATERED_THRESHOLD) apply(MOIST_SOIL_GROWTH, "Moist Soil");
+  else apply(DRY_SOIL_GROWTH, "Dry Soil");
+
+  // 2. Sprinkler microclimate
+  if (env.sprinklers.length > 0 && inSprinklerSpray(env.sprinklers, tile.x, tile.z)) apply(SPRINKLER_MIST_GROWTH, "Sprinkler Mist");
+
+  // 3. Weather & sun
+  const clock = state.clock;
+  if (clock.weather === "sunny" && clock.timeOfDay >= 0.22 && clock.timeOfDay <= 0.82) apply(WARM_SUN_GROWTH, "Warm Sun");
+  else if (clock.weather === "rain") apply(RAIN_GROWTH, "Nourishing Rain");
+  else if (clock.weather === "storm") apply(STORM_GROWTH, "Storm Wind");
+
+  // 4 & 5. Pollinators and pond groundwater
+  const eco = scanEcoNeighbors(state, tile);
+  if (eco.pollinators) apply(POLLINATOR_GROWTH, "Pollinators");
+  if (eco.pond) apply(POND_GROUNDWATER_GROWTH, "Pond Groundwater");
+
+  // 6. Eco soil health
+  if (withinRadius(env.structures.get("ladybug_box"), tile.x, tile.z, radiusOf("ladybug_box"))) apply(LADYBUG_SOIL_GROWTH, "Ladybug Soil");
+
+  // 7. Fertile parcel biome
+  const parcel = PARCEL_CATALOG[tile.parcelId];
+  const bonus = parcel?.growthBonus ?? 0;
+  if (bonus > 0) apply(1 + bonus, `${parcel.name} +${Math.round(bonus * 100)}%`);
+
+  // 8. Windmill breeze
+  const windmillRadius = radiusOf("windmill");
+  if (withinRadius(env.activeWindmills, tile.x, tile.z, windmillRadius)) apply(WINDMILL_ACTIVE_GROWTH, "Windmill Breeze+");
+  else if (withinRadius(env.structures.get("windmill"), tile.x, tile.z, windmillRadius)) apply(WINDMILL_PASSIVE_GROWTH, "Windmill Breeze");
+
+  // 9. Pasture compost from happy grazing livestock nearby
+  const pasture = env.pastureAnimals ?? collectPastureAnimals(state);
+  if (withinRadius(pasture, tile.x, tile.z, PASTURE_COMPOST_RADIUS)) apply(PASTURE_COMPOST_GROWTH, "Pasture Compost");
+
+  // 10. Cozy world events
+  if (isWorldEventActive(state, "rainbow_bloom", nowMs)) apply(RAINBOW_CROP_GROWTH, "Sunbreak Rainbow");
+  if (isWorldEventActive(state, "butterfly_swarm", nowMs)) apply(BUTTERFLY_CROP_GROWTH, "Butterfly Drift");
+
+  // 11. Pests
+  if (tile.pest) apply(PEST_GROWTH_PENALTY, "Pests!");
+
+  return { multiplier: mult, factors };
+}
+
 function choosePest(tile: FarmTile, rng: () => number): PestType | null {
   const crop = tile.crop;
   if (!crop) return null;
@@ -169,11 +335,12 @@ export function tickCropsAndFlora(
   else if (clock.weather === "breezy") dryRate = 0.0016;
   dryRate *= (night ? 0.45 : 1) * (1 + clock.windStrength * 0.3);
 
-  let weatherMult = 1;
-  if (clock.weather === "sunny") weatherMult = 1.15;
-  else if (clock.weather === "rain") weatherMult = 1.1;
-
-  const windmillRadius = MACHINERY_CATALOG.windmill.radius;
+  const envCtx: CropEnvironmentContext = {
+    structures,
+    sprinklers: machines.sprinklers,
+    activeWindmills: machines.activeWindmills,
+    pastureAnimals: collectPastureAnimals(state),
+  };
 
   for (const tile of state.tiles) {
     if (!unlocked.has(tile.parcelId)) continue;
@@ -243,12 +410,9 @@ export function tickCropsAndFlora(
       if (crop.growth < 1) {
         const duration =
           crop.regrowHarvests > 0 && def.regrowSeconds ? def.regrowSeconds : def.growSeconds;
-        let mult = m > WATERED_THRESHOLD ? 1.35 : 0.65;
-        mult *= weatherMult;
-        mult *= 1 + (PARCEL_CATALOG[tile.parcelId]?.growthBonus ?? 0);
-        if (withinRadius(machines.activeWindmills, tile.x, tile.z, windmillRadius)) mult *= WINDMILL_ACTIVE_GROWTH;
-        else if (windmills && withinRadius(windmills, tile.x, tile.z, windmillRadius)) mult *= WINDMILL_PASSIVE_GROWTH;
-        if (tile.pest) mult *= 0.35;
+        // Environment reads the freshly updated soil moisture for this step.
+        tile.moisture = clamp(m, tile.ground === "soil" ? 0.08 : 0.12, 1);
+        const mult = computeCropEnvironment(state, tile, nowMs, envCtx).multiplier;
         const prev = crop.growth;
         crop.growth = Math.min(1, prev + (dt / Math.max(1, duration)) * mult);
         if (prev < 1 && crop.growth >= 1) result.cropsRipened++;

@@ -4,6 +4,9 @@ import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
   BABY_LABELS,
+  COMPANION_CATALOG,
+  CROP_CATALOG,
+  CROP_IDS,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
   MACHINERY_CATALOG,
@@ -13,15 +16,21 @@ import {
   type AnimalBehaviorState,
   type AnimalInstance,
   type AnimalSpecies,
+  type CompanionInstance,
+  type CompanionSpecies,
+  type CropId,
   type FarmState,
+  type FarmTile,
   type FarmerAgent,
   type MachineryId,
   type PlayerAction,
   type SelectedTarget,
   type StructureInstance,
 } from "@/lib/types";
+import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
+import { computeCropEnvironment } from "@/sim/crops";
 import { X } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 const SPECIES_PILLS: Array<{ id: AnimalSpecies; label: string }> = [
   { id: "cow", label: "Cow" },
@@ -61,6 +70,74 @@ export interface InspectorPanelProps {
   onAction: (action: PlayerAction) => void;
   onOpenShop?: () => void;
   onOpenMarketFeed?: () => void;
+}
+
+const COMPANION_TITLE: Record<CompanionSpecies, string> = {
+  dog: "Free-Roaming Farm Dog",
+  cat: "Free-Roaming Farm Cat",
+};
+
+function CompanionPortrait({ species, alt }: { species: CompanionSpecies; alt: string }) {
+  const resolved = useMemo(() => {
+    try {
+      return getStyleBPreviewUrl({ kind: "companion", species });
+    } catch {
+      return null;
+    }
+  }, [species]);
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setUrl(resolved);
+  }, [resolved]);
+  return (
+    <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25 bg-[var(--parchment)]/80 p-0.5">
+      {url ? (
+        <img src={url} alt={alt} width={40} height={40} draggable={false} className="h-10 w-10 object-contain" />
+      ) : (
+        <span className="h-10 w-10" aria-hidden />
+      )}
+    </span>
+  );
+}
+
+function CompanionCard({
+  companion,
+  isVisiting,
+  onAction,
+}: {
+  companion: CompanionInstance;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const title = COMPANION_TITLE[companion.species];
+  const accent = COMPANION_CATALOG[companion.species].accentColor;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-2 pr-6">
+        <CompanionPortrait species={companion.species} alt={title} />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold">{companion.name}</p>
+          <span
+            className="mt-0.5 inline-flex rounded-full px-2 py-0.5 text-[10px] text-[var(--cream)]"
+            style={{ background: accent }}
+          >
+            {title}
+          </span>
+        </div>
+      </div>
+      <p className="text-xs text-[var(--ink-soft)]">{companion.statusText}</p>
+      <Meter label="Happiness" value={companion.happiness} tone={accent} />
+      {!isVisiting && (
+        <button
+          type="button"
+          className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+          onClick={() => onAction({ type: "pet_companion", companionId: companion.id })}
+        >
+          Pet {companion.name}
+        </button>
+      )}
+    </div>
+  );
 }
 
 function Meter({ label, value, tone }: { label: string; value: number; tone: string }) {
@@ -212,6 +289,153 @@ function AnimalCard({
   );
 }
 
+const SOIL_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+function contiguousSoilTiles(state: FarmState, x: number, z: number): Array<{ x: number; z: number }> {
+  const origin = getTile(state, x, z);
+  if (!origin || origin.ground !== "soil") return [{ x, z }];
+  const tiles: Array<{ x: number; z: number }> = [];
+  const seen = new Set<string>();
+  const queue: Array<{ x: number; z: number }> = [{ x, z }];
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head];
+    head += 1;
+    if (!current) continue;
+    const key = `${current.x},${current.z}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const tile = getTile(state, current.x, current.z);
+    if (!tile || tile.ground !== "soil" || !state.unlockedParcels.includes(tile.parcelId)) continue;
+    tiles.push(current);
+    for (const [dx, dz] of SOIL_NEIGHBORS) {
+      queue.push({ x: current.x + dx, z: current.z + dz });
+    }
+  }
+  return tiles.length > 0 ? tiles : [{ x, z }];
+}
+
+function fieldCropStatus(tile: FarmTile): string {
+  if (!tile.crop) return "Empty Tilled Field";
+  const name = CROP_CATALOG[tile.crop.id].name;
+  const pct = Math.round(tile.crop.growth * 100);
+  const ripe = tile.crop.growth >= 0.999 ? " · Ripe" : "";
+  return `${name} · ${pct}% grown${ripe}`;
+}
+
+function FieldCard({
+  state,
+  x,
+  z,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  x: number;
+  z: number;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const tile = getTile(state, x, z);
+  const spotKey = `${x},${z}`;
+  const [tileOnly, setTileOnly] = useState(false);
+  const [syncedSpot, setSyncedSpot] = useState(spotKey);
+  if (syncedSpot !== spotKey) {
+    setSyncedSpot(spotKey);
+    setTileOnly(false);
+  }
+
+  if (!tile) return <p className="pr-6 text-sm">That field has slipped out of the meadow.</p>;
+
+  const environment = computeCropEnvironment(state, tile, Date.now());
+  const speed = Number.isFinite(environment.multiplier) ? environment.multiplier.toFixed(1) : "1.0";
+  const assigned: CropId | "anything" = tile.plannedCrop && tile.plannedCrop !== "anything" ? tile.plannedCrop : "anything";
+  const moisture = Math.round(Math.max(0, Math.min(1, tile.moisture)) * 100);
+
+  const assign = (crop: CropId | "anything") => {
+    if (isVisiting) return;
+    const tiles = tileOnly ? [{ x, z }] : contiguousSoilTiles(state, x, z);
+    onAction({ type: "set_field_crop", tiles, crop });
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="pr-6">
+        <p className="text-sm font-semibold">{fieldCropStatus(tile)}</p>
+        <p className="text-[11px] text-[var(--ink-soft)]">
+          Field plot · {x}, {z}
+        </p>
+      </div>
+      <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
+      <div>
+        <p className="text-xs font-semibold">Growth Speed: {speed}×</p>
+        {environment.factors.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {environment.factors.map((factor) => (
+              <span key={factor} className="rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
+                {factor}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <p className="text-[11px] font-semibold">Assigned Crop Plan</p>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Assigned Crop Plan">
+          <button
+            type="button"
+            aria-pressed={assigned === "anything"}
+            disabled={isVisiting}
+            className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+              assigned === "anything" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => assign("anything")}
+          >
+            Anything
+          </button>
+          {CROP_IDS.map((id) => {
+            const crop = CROP_CATALOG[id];
+            const on = assigned === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={on}
+                disabled={isVisiting}
+                title={`${crop.name} · ${state.inventory.seeds[id] ?? 0} seeds`}
+                className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+                  on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+                onClick={() => assign(id)}
+              >
+                {crop.name}
+              </button>
+            );
+          })}
+        </div>
+        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--ink-soft)]">
+          <input
+            type="checkbox"
+            className="h-3.5 w-3.5 accent-[var(--forest)]"
+            checked={tileOnly}
+            disabled={isVisiting}
+            onChange={(event) => setTileOnly(event.target.checked)}
+          />
+          This tile only
+        </label>
+        <p className="text-[10px] text-[var(--ink-soft)]">
+          {tileOnly ? "Changes this plot alone." : "Changes the whole connected tilled patch."}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function scheduleOperate(onAction: (action: PlayerAction) => void, x: number, z: number) {
   onAction({ type: "add_plans", plans: [{ kind: "operate_machine", x, z }] });
 }
@@ -282,6 +506,12 @@ function BuildingCard({
             {sheltered} {sheltered === 1 ? "animal" : "animals"} sheltered nearby
           </p>
         </div>
+        <p className="text-[11px] font-semibold">
+          Assigned species:{" "}
+          {assigned.length === 0
+            ? "None"
+            : assigned.map((id) => SPECIES_PILLS.find((pill) => pill.id === id)?.label ?? id).join(", ")}
+        </p>
         <p className="text-[11px] text-[var(--ink-soft)]">Choose which animals belong in this house/pen (multiple allowed)</p>
         <div className="flex flex-wrap gap-1">
           {SPECIES_PILLS.map((pill) => {
@@ -341,6 +571,45 @@ function BuildingCard({
             onClick={() => onOpenMarketFeed?.()}
           >
             Open Market & Feed
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (structure.type === "fishing_booth") {
+    const now = Date.now();
+    const until = structure.activeUntil ?? 0;
+    const active = until > now;
+    const seconds = active ? Math.max(0, Math.ceil((until - now) / 1000)) : 0;
+    let fishCount = 0;
+    for (let dz = -5; dz <= 5; dz += 1) {
+      for (let dx = -5; dx <= 5; dx += 1) {
+        const nearby = getTile(state, x + dx, z + dz);
+        if (nearby?.ground === "water" && nearby.fish) fishCount += 1;
+      }
+    }
+    return (
+      <div className="flex flex-col gap-2">
+        <div className="pr-6">
+          <p className="text-sm font-semibold">Fishing Booth</p>
+          <p className="text-[11px] text-[var(--ink-soft)]">Nearby pond fish: {fishCount}</p>
+        </div>
+        <span
+          className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+            active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
+          }`}
+        >
+          {active ? `+55% Fish Growth (Active) · ${seconds}s` : "+35% Fish Growth (Passive)"}
+        </span>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.fishing_booth.description}</p>
+        {!isVisiting && (
+          <button
+            type="button"
+            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            onClick={() => scheduleOperate(onAction, x, z)}
+          >
+            Send Farmer to Fish
           </button>
         )}
       </div>
@@ -438,6 +707,9 @@ function BuildingCard({
       <div className="flex flex-col gap-2">
         <p className="pr-6 text-sm font-semibold">{def.name}</p>
         <MachineStatus structure={structure} description={def.description} />
+        {structure.type === "tractor" && (
+          <p className="text-[11px] font-semibold">Auto-used by farmers for open fields (stays outside fences)</p>
+        )}
         {!isVisiting && (
           <button
             type="button"
@@ -469,6 +741,13 @@ export function InspectorPanel({
   if (selectedTarget.kind === "farmer") {
     const farmer = state.farmers.find((candidate) => candidate.id === selectedTarget.id);
     body = farmer ? <FarmerCard farmer={farmer} /> : <p className="pr-6 text-sm">That farmhand has headed home.</p>;
+  } else if (selectedTarget.kind === "companion") {
+    const companion = (state.companions ?? []).find((candidate) => candidate.id === selectedTarget.id);
+    body = companion ? (
+      <CompanionCard companion={companion} isVisiting={isVisiting} onAction={onAction} />
+    ) : (
+      <p className="pr-6 text-sm">That companion has wandered off.</p>
+    );
   } else if (selectedTarget.kind === "animal") {
     const animal = state.animals.find((candidate) => candidate.id === selectedTarget.id);
     body = animal ? (
@@ -482,6 +761,8 @@ export function InspectorPanel({
     ) : (
       <p className="pr-6 text-sm">That animal is no longer here.</p>
     );
+  } else if (selectedTarget.kind === "field") {
+    body = <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />;
   } else {
     body = (
       <BuildingCard

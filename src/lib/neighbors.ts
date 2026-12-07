@@ -129,6 +129,7 @@ const CURATED_BLUEPRINTS: CuratedFarmBlueprint[] = [
       { x: 14, z: 13, id: "ladybug_box" },
       { x: 15, z: 16, id: "lantern" },
       { x: 20, z: 16, id: "trough" },
+      { x: 20, z: 23, id: "fishing_booth" },
     ],
     animals: [
       { species: "duck", x: 21.4, z: 18.2, name: "Puddle" },

@@ -15,6 +15,9 @@ export interface FarmHUDProps {
   onToolModeChange: (mode: ToolMode) => void;
   selectedCrop: CropId;
   onSelectedCropChange: (crop: CropId) => void;
+  /** Crop plan applied when the Field tool paints a range. Omitted means Anything. */
+  selectedFieldCrop?: CropId | "anything";
+  onSelectedFieldCropChange?: (crop: CropId | "anything") => void;
   selectedFish?: FishSpecies;
   onSelectedFishChange?: (species: FishSpecies) => void;
   selectedMachinery: MachineryId;
@@ -71,6 +74,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [fallbackFish, setFallbackFish] = useState<FishSpecies>(props.selectedFish ?? "carp");
   const selectedFish = props.selectedFish ?? fallbackFish;
   const onSelectedFishChange = props.onSelectedFishChange ?? setFallbackFish;
+
+  const [fallbackFieldCrop, setFallbackFieldCrop] = useState<CropId | "anything">(props.selectedFieldCrop ?? "anything");
+  const selectedFieldCrop = props.selectedFieldCrop ?? fallbackFieldCrop;
+  const onSelectedFieldCropChange = props.onSelectedFieldCropChange ?? setFallbackFieldCrop;
 
   const [shopOpen, setShopOpen] = useState(false);
   const [shopTab, setShopTab] = useState<ShopTab>("market");
@@ -214,6 +221,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           onToolModeChange={onToolModeChange}
           selectedCrop={selectedCrop}
           onSelectedCropChange={onSelectedCropChange}
+          selectedFieldCrop={selectedFieldCrop}
+          onSelectedFieldCropChange={onSelectedFieldCropChange}
           selectedFish={selectedFish}
           onSelectedFishChange={onSelectedFishChange}
           selectedMachinery={selectedMachinery}
@@ -223,6 +232,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           shortcutsEnabled={!modalOpen}
           onOpenShop={() => openShop("market")}
           onOpenSupply={() => openShop("animals")}
+          onOpenBuildings={() => openShop("buildings")}
+          onOpenMachinery={() => openShop("machinery")}
           onAction={onAction}
         />
       </div>

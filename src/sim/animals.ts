@@ -18,6 +18,7 @@ import {
 } from "../lib/catalog";
 import { DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
+import { isWorldEventActive } from "./events";
 import { clamp, createRng, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
 
 /** Seconds a herd bell keeps animals following the farmer. */
@@ -36,6 +37,18 @@ export const BIRTH_COOLDOWN_MS = 360_000;
 /** A freshly grown-up adult waits this long before its first litter. */
 export const GROWN_UP_BREED_DELAY_MS = 180_000;
 const BREED_MIN_HAPPINESS = 68;
+/** Firefly Night makes the herd extra cozy: births arrive this much more often. */
+export const FIREFLY_BIRTH_HARMONY = 1.5;
+
+/* Emergent cross-entity interactions ----------------------------------- */
+/** fedBoost per second a splashing duck adds to fish in the pond beside it. */
+export const DUCK_AERATION_PER_SECOND = 0.08;
+/** Chebyshev radius in which a chicken pecks up aphids & slugs. */
+export const CHICKEN_PECK_RADIUS = 2;
+/** Hunger points a chicken gains from a pest snack. */
+export const CHICKEN_PECK_HUNGER = 4;
+/** Herded animals trot a little faster in front of the farm dog. */
+const HERDED_SPEED_BOOST = 1.7;
 const BREED_MIN_HUNGER = 55;
 const MOVE_SUBSTEP = 0.25;
 
@@ -588,6 +601,18 @@ function chooseNearParent(ctx: TickContext, a: AnimalInstance): boolean {
 function decide(ctx: TickContext, a: AnimalInstance, dt: number): void {
   a.stateTimer -= dt;
 
+  // A farm dog is gently shepherding this escapee home: follow its lead.
+  const guide = herdGuides.get(a);
+  if (guide) {
+    if (guide.until > ctx.nowMs && a.escaped) {
+      setTarget(a, guide.x, guide.z);
+      if (a.state !== "wandering") a.state = "wandering";
+      a.stateTimer = Math.max(a.stateTimer, 1.5);
+      return;
+    }
+    herdGuides.delete(a);
+  }
+
   if (a.state === "following_farmer") {
     if (a.stateTimer > 0) {
       const p = ctx.state.player;
@@ -643,6 +668,7 @@ function moveAnimal(ctx: TickContext, a: AnimalInstance, h: number, baseSpeed: n
   const dist = Math.hypot(dx, dz);
   let speed = baseSpeed * STATE_SPEED[a.state];
   if (a.species === "chicken" && a.state === "wandering") speed *= 1.5;
+  if (isAnimalHerded(a, ctx.nowMs)) speed *= HERDED_SPEED_BOOST;
   if (a.state === "following_farmer") {
     const toPlayer = Math.hypot(ctx.state.player.x - a.x, ctx.state.player.z - a.z);
     if (toPlayer < 1.3) speed *= 0.2;
@@ -700,6 +726,7 @@ function checkEscape(ctx: TickContext, a: AnimalInstance, counters: { escaped: n
 
 function checkNibble(ctx: TickContext, a: AnimalInstance): void {
   if (!a.escaped || a.state === "nibbling" || a.state === "following_farmer" || a.state === "huddling") return;
+  if (isAnimalHerded(a, ctx.nowMs)) return; // the farm dog keeps it moving past the crops
   const tile = getTile(ctx.state, Math.floor(a.x), Math.floor(a.z));
   if (!tile?.crop || tile.crop.nibbled || tile.crop.growth <= 0.2) return;
   tile.crop.nibbled = true;
@@ -776,6 +803,9 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (ctx.nowMs - a.lastPetAt < 600_000) target += 10;
   if (ctx.storm && a.state !== "huddling") target -= 12;
   if (a.species === "duck" && a.state === "splashing") target += 8;
+  if (a.species === "duck" && a.state === "splashing" && aeratePondNear(ctx.state, a, dt)) target += 6;
+  if (isWorldEventActive(ctx.state, "firefly_night", ctx.nowMs)) target += 8;
+  if (isWorldEventActive(ctx.state, "rainbow_bloom", ctx.nowMs)) target += 5;
   if (a.escaped) target -= 4;
   a.happiness = clamp(a.happiness + (clamp(target, 0, 100) - a.happiness) * (1 - Math.exp(-dt / 90)), 0, 100);
 
@@ -859,6 +889,7 @@ export function tickAnimals(
       checkNibble(ctx, a);
       remaining -= h;
     }
+    if (a.species === "chicken") peckNearbyPests(state, a, nowMs);
   });
 
   out.animalsEscaped = counters.escaped;
@@ -952,7 +983,8 @@ function tickBirths(state: FarmState, dt: number, nowMs: number): number {
   for (const parents of groups.values()) {
     if (parents.length < 2 || state.animals.length >= MAX_FARM_ANIMALS) continue;
     const pairs = Math.floor(parents.length / 2);
-    const chance = 1 - Math.exp(-(dt * pairs) / BIRTH_MEAN_SECONDS_PER_PAIR);
+    const harmony = isWorldEventActive(state, "firefly_night", nowMs) ? FIREFLY_BIRTH_HARMONY : 1;
+    const chance = 1 - Math.exp(-(dt * pairs * harmony) / BIRTH_MEAN_SECONDS_PER_PAIR);
     if (rng() >= chance) continue;
 
     const enclosureId = parents[0].enclosureId as number;
@@ -1030,4 +1062,166 @@ export function ringHerdBell(state: FarmState, x: number, z: number, radius = 8)
     answered.push(a);
   }
   return answered;
+}
+
+/* ------------------------------------------------------------------ */
+/* Emergent cross-entity interactions                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Ducks + pond fish symbiosis: a duck splashing beside (or in) a pond
+ * aerates every fish in that connected pond. Returns true when it did.
+ */
+export function aeratePondNear(state: FarmState, a: AnimalInstance, dt: number): boolean {
+  const ax = Math.floor(a.x);
+  const az = Math.floor(a.z);
+  const seen = new Set<number>();
+  const queue: number[] = [];
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const t = getTile(state, ax + dx, az + dz);
+      if (!t || t.ground !== "water" || !state.unlockedParcels.includes(t.parcelId)) continue;
+      const i = tileIndex(t.x, t.z);
+      if (!seen.has(i)) {
+        seen.add(i);
+        queue.push(i);
+      }
+    }
+  }
+  if (queue.length === 0) return false;
+  // Flood the connected pond (capped so a long river stays cheap).
+  let aerated = false;
+  for (let head = 0; head < queue.length && head < 160; head++) {
+    const t = state.tiles[queue[head]];
+    if (t.fish) {
+      t.fish.fedBoost = Math.min(1, (t.fish.fedBoost ?? 0) + dt * DUCK_AERATION_PER_SECOND);
+      aerated = true;
+    }
+    for (const [dx, dz] of DIRS4) {
+      const n = getTile(state, t.x + dx, t.z + dz);
+      if (!n || n.ground !== "water") continue;
+      const ni = tileIndex(n.x, n.z);
+      if (seen.has(ni)) continue;
+      seen.add(ni);
+      queue.push(ni);
+    }
+  }
+  return aerated;
+}
+
+/** Chickens + garden pests: peck up aphids & slugs within 2 tiles. Returns pests eaten. */
+export function peckNearbyPests(state: FarmState, a: AnimalInstance, nowMs: number): number {
+  if (a.species !== "chicken") return 0;
+  const ax = Math.floor(a.x);
+  const az = Math.floor(a.z);
+  const r = CHICKEN_PECK_RADIUS;
+  let eaten = 0;
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const t = getTile(state, ax + dx, az + dz);
+      const type = t?.pest?.type;
+      if (!t || (type !== "aphids" && type !== "slugs")) continue;
+      if (!state.unlockedParcels.includes(t.parcelId)) continue;
+      t.pest = null;
+      a.hunger = clamp(a.hunger + CHICKEN_PECK_HUNGER, 0, 100);
+      state.stats.pestsCleared++;
+      eaten++;
+      if (!hasRecentEvent(state, "peck", 20_000, nowMs)) {
+        pushFarmEvent(state, `${a.name} pecked up the ${type} — tasty garden patrol!`, "success", nowMs, "peck");
+      }
+    }
+  }
+  return eaten;
+}
+
+/* ------------------------------------------------------------------ */
+/* Farm-dog herding hooks                                              */
+/* ------------------------------------------------------------------ */
+
+/** Transient shepherding guidance (refreshed every tick by a herding dog). */
+const herdGuides = new WeakMap<AnimalInstance, { x: number; z: number; until: number }>();
+
+/** A farm dog nudges this escaped animal toward (x,z) until `untilMs`. */
+export function guideAnimalHome(a: AnimalInstance, x: number, z: number, untilMs: number): void {
+  herdGuides.set(a, { x: clamp(x, 0.05, WORLD_SIZE - 0.05), z: clamp(z, 0.05, WORLD_SIZE - 0.05), until: untilMs });
+}
+
+/** Is a farm dog currently shepherding this animal? */
+export function isAnimalHerded(a: AnimalInstance, nowMs: number): boolean {
+  const g = herdGuides.get(a);
+  return !!g && g.until > nowMs && a.escaped;
+}
+
+/**
+ * Where a dog should steer an escaped animal: the open (unfenced) walkable
+ * spot closest to its assigned Animal House. Falls back to the house itself.
+ */
+export function herdingDestination(state: FarmState, a: AnimalInstance): { x: number; z: number; coop: FarmTile | null } {
+  const coop = findMatchingCoop(state, a.species, a.x, a.z);
+  if (!coop) return { x: a.x, z: a.z, coop: null };
+  const loose: AnimalInstance = { ...a, enclosureId: null };
+  let best: { t: FarmTile; score: number } | null = null;
+  for (let r = 1; r <= 5 && !best; r++) {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const t = getTile(state, coop.x + dx, coop.z + dz);
+        if (!t || t.ground === "water" || t.enclosureId !== null) continue;
+        if (!canAnimalOccupy(state, loose, t.x, t.z)) continue;
+        const score = Math.hypot(dx, dz) + 0.1 * Math.hypot(t.x + 0.5 - a.x, t.z + 0.5 - a.z);
+        if (!best || score < best.score) best = { t, score };
+      }
+    }
+  }
+  return best
+    ? { x: best.t.x + 0.5, z: best.t.z + 0.5, coop }
+    : { x: coop.x + 0.5, z: coop.z + 0.5, coop };
+}
+
+/**
+ * The dog finishes the job: the animal is ushered through the gate into the
+ * pen around its Animal House (or simply calms down beside an unfenced house).
+ * Returns true when it was settled inside a pen.
+ */
+export function settleHerdedAnimal(state: FarmState, a: AnimalInstance): boolean {
+  herdGuides.delete(a);
+  const coop = findMatchingCoop(state, a.species, a.x, a.z);
+  let pen: FarmTile | null = null;
+  if (coop) {
+    const penIds = new Set<number>();
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const n = getTile(state, coop.x + dx, coop.z + dz);
+        if (n && n.enclosureId !== null && !isAnimalBarrier(n)) penIds.add(n.enclosureId);
+      }
+    }
+    if (penIds.size > 0) {
+      let bestD = Infinity;
+      for (const t of state.tiles) {
+        if (t.enclosureId === null || !penIds.has(t.enclosureId) || isAnimalBarrier(t)) continue;
+        if (!state.unlockedParcels.includes(t.parcelId)) continue;
+        const d = Math.hypot(t.x + 0.5 - a.x, t.z + 0.5 - a.z);
+        if (d < bestD) {
+          bestD = d;
+          pen = t;
+        }
+      }
+    }
+  }
+  if (pen) {
+    a.x = pen.x + 0.5;
+    a.z = pen.z + 0.5;
+    a.enclosureId = pen.enclosureId;
+    a.enclosed = true;
+  }
+  a.vx = 0;
+  a.vz = 0;
+  a.targetX = a.x;
+  a.targetZ = a.z;
+  a.escaped = false;
+  a.state = "grazing";
+  a.stateTimer = 3;
+  a.happiness = clamp(a.happiness + 3, 0, 100);
+  state.enclosure.escapedAnimalIds = state.animals.filter((o) => o.escaped).map((o) => o.id);
+  return pen !== null;
 }
