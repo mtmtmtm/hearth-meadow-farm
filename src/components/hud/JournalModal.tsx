@@ -10,7 +10,7 @@ import type {
   VillageOrder,
 } from "@/lib/types";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { X } from "lucide-react";
+import { BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Sparkles, Star, Truck, X, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 
 export interface JournalModalProps {
@@ -23,11 +23,32 @@ export interface JournalModalProps {
 
 type JournalTab = "orders" | "wishes" | "scrapbook";
 
-const TABS: Array<{ id: JournalTab; label: string }> = [
-  { id: "orders", label: "Orders & Merchant" },
-  { id: "wishes", label: "Pinned Wishes" },
-  { id: "scrapbook", label: "Pocket Scrapbook" },
+const TABS: Array<{ id: JournalTab; label: string; short: string; icon: LucideIcon }> = [
+  { id: "orders", label: "Orders & Merchant", short: "Orders", icon: ClipboardList },
+  { id: "wishes", label: "Pinned Wishes", short: "Wishes", icon: Star },
+  { id: "scrapbook", label: "Pocket Scrapbook", short: "Scrapbook", icon: BookOpen },
 ];
+
+const ctaBase =
+  "ink-btn touch-target inline-flex w-full items-center justify-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto";
+
+function ProgressBar({ pct, tone = "wheat" }: { pct: number; tone?: "wheat" | "forest" }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  return (
+    <div
+      className="h-2 overflow-hidden rounded-full border border-[var(--ink)]/20 bg-[var(--parchment-deep)]"
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(clamped)}
+    >
+      <div
+        className={`h-full rounded-full transition-[width] duration-300 ${tone === "forest" ? "bg-[var(--forest-soft)]" : "bg-[var(--wheat)]"}`}
+        style={{ width: `${clamped}%` }}
+      />
+    </div>
+  );
+}
 
 const BASKET_WASH = ["#f6e2cf", "#e7f0df", "#f8efd0"];
 
@@ -91,78 +112,134 @@ function OrdersTab({
     if ((cart.rewardFeed ?? 0) > 0) rewards.push(`${cart.rewardFeed} feed`);
   }
 
+  const cartPct = cart ? (Math.min(owned, cart.requestQty) / Math.max(1, cart.requestQty)) * 100 : 0;
+  const cartReady = cart ? owned >= cart.requestQty : false;
+
   return (
     <div className="flex flex-col gap-3">
       {cart && (
-        <article className="rounded-2xl border-2 border-[var(--ink)] bg-[#f6e2cf] px-3 py-3">
-          <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a4638]">Traveling Merchant at the Gate</p>
-          <h3 className="pt-0.5 text-base">{cart.traderName}</h3>
-          <div className="mt-2 flex items-center gap-2">
+        <article className="ink-card animate-pop-in relative overflow-hidden rounded-2xl border-2! border-[var(--ink)]! bg-[#f6e2cf]! p-3 sm:p-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="inline-flex items-center gap-1 text-[10px] uppercase tracking-[0.16em] text-[#8a4638]">
+                <Truck className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                Traveling Merchant at the Gate
+              </p>
+              <h3 className="font-serif-cozy pt-0.5 text-lg leading-tight">{cart.traderName}</h3>
+            </div>
+            <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums">
+              <Clock className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+              {formatRemain(cart.departsAt - now)}
+            </span>
+          </div>
+          <div className="mt-2.5 flex items-center gap-2.5">
             <HarvestThumb id={cart.requestItem} alt={HARVEST_ITEMS[cart.requestItem]?.name ?? "Goods"} />
-            <div className="min-w-0 text-sm">
-              <p>
-                {HARVEST_ITEMS[cart.requestItem]?.name ?? "Goods"} · {owned}/{cart.requestQty}
-              </p>
-              <p className="text-[11px] text-[var(--ink-soft)]">
-                {rewards.join(" · ")} · {formatRemain(cart.departsAt - now)}
-              </p>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-baseline justify-between gap-2 text-sm">
+                <span className="truncate">Wants {HARVEST_ITEMS[cart.requestItem]?.name ?? "Goods"}</span>
+                <span className={`tabular-nums font-semibold ${cartReady ? "text-[var(--forest)]" : ""}`}>
+                  {owned}/{cart.requestQty}
+                </span>
+              </div>
+              <div className="mt-1">
+                <ProgressBar pct={cartPct} tone={cartReady ? "forest" : "wheat"} />
+              </div>
             </div>
           </div>
-          {cart.tradeQueued && <p className="mt-2 text-[11px] text-[var(--forest)]">A farmhand is packing this trade.</p>}
+          <div className="mt-2 flex flex-wrap gap-1">
+            {rewards.map((reward) => (
+              <span
+                key={reward}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] tabular-nums"
+              >
+                <Gift className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                {reward}
+              </span>
+            ))}
+          </div>
+          {cart.tradeQueued && <p className="mt-2 text-[11px] font-semibold text-[var(--forest)]">A farmhand is packing this trade.</p>}
           <button
             type="button"
-            className="ink-btn mt-2 rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+            className={`${ctaBase} mt-3 bg-[var(--wheat)]`}
             disabled={isVisiting || cart.tradeQueued || owned < cart.requestQty}
             onClick={() => onAction({ type: "queue_merchant_trade" })}
           >
+            <Truck className="h-4 w-4" strokeWidth={2.25} aria-hidden />
             Send Farmer to Trade
           </button>
         </article>
       )}
 
+      <h3 className="font-serif-cozy pt-1 text-base">Village Orders</h3>
       {orders.length === 0 ? (
-        <p className="text-sm text-[var(--ink-soft)]">The village slate is quiet. New baskets will be chalked in soon.</p>
+        <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
+          The village slate is quiet. New baskets will be chalked in soon.
+        </p>
       ) : (
-        <ul className="flex flex-col gap-2">
+        <ul className="grid grid-cols-1 gap-2.5">
           {orders.map((order, index) => {
             const ready = orderCanDeliver(state, order, now);
             const expired = !order.completed && order.expiresAt <= now;
             return (
               <li
                 key={order.id}
-                className="rounded-2xl border border-[var(--ink)]/30 px-3 py-2.5"
+                className={`ink-card animate-pop-in rounded-2xl p-3 ${ready ? "ring-2 ring-[var(--forest-soft)]/60" : ""} ${
+                  expired || order.completed ? "opacity-70" : ""
+                }`}
                 style={{ background: BASKET_WASH[index % BASKET_WASH.length] }}
               >
-                <div className="flex items-baseline justify-between gap-2">
-                  <h3 className="text-sm">{order.title}</h3>
-                  <span className="text-[10px] text-[var(--ink-soft)]">{order.requester}</span>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="font-serif-cozy text-base leading-tight">{order.title}</h3>
+                    <p className="text-[11px] text-[var(--ink-soft)]">for {order.requester}</p>
+                  </div>
+                  <span className="shrink-0 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[10px] tabular-nums text-[var(--ink-soft)]">
+                    {expired ? "Expired" : order.completed ? "Delivered" : formatRemain(order.expiresAt - now)}
+                  </span>
                 </div>
-                <ul className="mt-2 flex flex-col gap-1.5">
+                <ul className="mt-2 flex flex-wrap gap-1.5">
                   {order.items.map((item) => {
                     const have = state.inventory.harvest[item.itemId] ?? 0;
                     const name = HARVEST_ITEMS[item.itemId]?.name ?? "Goods";
+                    const enough = have >= item.qty;
                     return (
-                      <li key={`${order.id}-${item.itemId}`} className="flex items-center gap-2 text-xs">
-                        <HarvestThumb id={item.itemId} alt={name} size={28} />
-                        <span>
-                          {name} · {have}/{item.qty}
+                      <li
+                        key={`${order.id}-${item.itemId}`}
+                        className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-xs ${
+                          enough
+                            ? "border-[var(--forest)] bg-[var(--forest)] text-[var(--cream)]"
+                            : "border-[var(--ink)]/25 bg-[var(--cream)] text-[var(--ink)]"
+                        }`}
+                      >
+                        <HarvestThumb id={item.itemId} alt={name} size={20} />
+                        <span>{name}</span>
+                        <span className="tabular-nums font-semibold">
+                          {have}/{item.qty}
                         </span>
+                        {enough && <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden />}
                       </li>
                     );
                   })}
                 </ul>
-                <p className="mt-2 text-[11px] text-[var(--ink-soft)]">
-                  {order.rewardCoins} coins · {order.rewardReputation} ★
-                  {expired ? " · expired" : order.completed ? " · delivered" : ` · ${formatRemain(order.expiresAt - now)}`}
-                </p>
-                <button
-                  type="button"
-                  className="ink-btn mt-2 rounded-full bg-[var(--forest)] px-3 py-1.5 text-xs text-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-40"
-                  disabled={isVisiting || !ready}
-                  onClick={() => onAction({ type: "complete_village_order", orderId: order.id })}
-                >
-                  Deliver Basket
-                </button>
+                <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap gap-1">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
+                      <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                      {order.rewardCoins} coins
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
+                      {order.rewardReputation} ★
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={`${ctaBase} bg-[var(--forest)] text-[var(--cream)]`}
+                    disabled={isVisiting || !ready}
+                    onClick={() => onAction({ type: "complete_village_order", orderId: order.id })}
+                  >
+                    Deliver Basket
+                  </button>
+                </div>
               </li>
             );
           })}
@@ -183,10 +260,14 @@ function WishesTab({
 }) {
   const wishes = state.wishes ?? [];
   if (wishes.length === 0) {
-    return <p className="text-sm text-[var(--ink-soft)]">The farmhouse slate is blank. Wishes will be chalked here.</p>;
+    return (
+      <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
+        The farmhouse slate is blank. Wishes will be chalked here.
+      </p>
+    );
   }
   return (
-    <ul className="flex flex-col gap-2">
+    <ul className="grid grid-cols-1 gap-2.5">
       {wishes.map((wish) => (
         <WishRow key={wish.id} wish={wish} isVisiting={isVisiting} onAction={onAction} />
       ))}
@@ -207,47 +288,59 @@ function WishRow({
   const pct = Math.max(0, Math.min(100, Math.round((wish.progress / target) * 100)));
   const claimable = wish.completed && !wish.claimed;
   return (
-    <li className="rounded-2xl border border-[var(--ink)]/25 bg-[#f7f0df] px-3 py-2.5">
+    <li
+      className={`ink-card animate-pop-in rounded-2xl p-3 ${
+        claimable ? "border-2! border-[var(--wheat)]! bg-[#fff4d6]!" : wish.pinned ? "bg-[#f7f0df]!" : ""
+      }`}
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-sm">{wish.title}</h3>
-          <p className="text-[11px] text-[var(--ink-soft)]">{wish.description}</p>
+          <h3 className="font-serif-cozy text-base leading-tight">{wish.title}</h3>
+          <p className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{wish.description}</p>
         </div>
         <button
           type="button"
           aria-pressed={wish.pinned}
           disabled={isVisiting}
-          className={`ink-btn shrink-0 rounded-full px-2 py-0.5 text-[10px] ${
+          className={`ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40 ${
             wish.pinned ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
           }`}
           onClick={() => onAction({ type: "pin_wish", wishId: wish.id })}
         >
+          <Pin className="h-3 w-3" strokeWidth={2.5} aria-hidden />
           {wish.pinned ? "Pinned" : "Pin"}
         </button>
       </div>
-      <div className="mt-2">
-        <div className="flex items-center justify-between text-[10px] text-[var(--ink-soft)]">
-          <span>
+      <div className="mt-2.5">
+        <div className="flex items-center justify-between gap-2 pb-1 text-[11px] text-[var(--ink-soft)]">
+          <span className="tabular-nums">
             {Math.min(wish.progress, wish.target)}/{wish.target}
             {wish.movedBy ? ` · moved by ${wish.movedBy}` : ""}
           </span>
-          <span>{wish.rewardCoins} coins</span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 font-semibold tabular-nums text-[var(--ink)]">
+            <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+            {wish.rewardCoins} coins
+          </span>
         </div>
-        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--parchment-deep)]">
-          <div className="h-full rounded-full bg-[var(--wheat)]" style={{ width: `${pct}%` }} />
-        </div>
+        <ProgressBar pct={pct} tone={wish.completed ? "forest" : "wheat"} />
       </div>
       {claimable && (
         <button
           type="button"
-          className="ink-btn mt-2 rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs disabled:opacity-40"
+          className={`${ctaBase} mt-3 bg-[var(--wheat)] shadow-[0_0_0_3px_rgba(230,168,58,0.25)]`}
           disabled={isVisiting}
           onClick={() => onAction({ type: "claim_wish", wishId: wish.id })}
         >
+          <Sparkles className="h-4 w-4" strokeWidth={2.25} aria-hidden />
           Claim Reward
         </button>
       )}
-      {wish.claimed && <p className="mt-2 text-[11px] text-[var(--forest)]">Reward claimed.</p>}
+      {wish.claimed && (
+        <p className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--forest)]">
+          <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden />
+          Reward claimed.
+        </p>
+      )}
     </li>
   );
 }
@@ -266,35 +359,63 @@ function ScrapbookTab({ state }: { state: FarmState }) {
   const unlocked = pages.filter((entry) => entry.unlockedAt != null);
   return (
     <div className="flex flex-col gap-3">
-      <div className="rounded-2xl bg-[#f8efd0] px-3 py-2">
-        <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Cozy passive bonuses</p>
+      <div className="ink-card rounded-2xl bg-[#f8efd0]! p-3">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Cozy passive bonuses</p>
+          <span className="rounded-full border border-[#c5963a] bg-[#fff8e8] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
+            {unlocked.length}/{pages.length} keepsakes
+          </span>
+        </div>
         {unlocked.length === 0 ? (
           <p className="pt-1 text-sm text-[var(--ink-soft)]">No keepsakes open yet. The meadow is still keeping its secrets.</p>
         ) : (
-          <ul className="mt-1 flex flex-col gap-0.5 text-sm text-[#6a4a12]">
+          <ul className="mt-2 flex flex-wrap gap-1.5">
             {unlocked.map((entry) => (
-              <li key={entry.id}>{entry.passiveLabel}</li>
+              <li
+                key={entry.id}
+                className="inline-flex items-center gap-1 rounded-full border border-[#c5963a] bg-[#f3d48a] px-2.5 py-0.5 text-[11px] font-semibold text-[#6a4a12]"
+              >
+                <Sparkles className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                {entry.passiveLabel}
+              </li>
             ))}
           </ul>
         )}
       </div>
-      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {pages.map((entry) => {
           const open = entry.unlockedAt != null;
-          return (
+          return open ? (
             <li
               key={entry.id}
-              className={`flex gap-2 rounded-2xl border px-3 py-2 ${
-                open ? "border-[#c5963a] bg-[#fff8e8] text-[#6a4a12]" : "border-[var(--ink)]/15 bg-[var(--parchment-deep)]/60 text-[var(--ink-soft)]"
-              }`}
+              className="ink-card animate-pop-in flex gap-2.5 rounded-2xl border-[#c5963a]! bg-[#fff8e8]! p-3 text-[#6a4a12]"
             >
               <span
-                className={`mt-0.5 h-8 w-8 shrink-0 rounded-full ${open ? "bg-[#e6a83a]" : "bg-[#49332b]/80"}`}
+                className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] shadow-[0_2px_0_rgba(73,51,43,0.25)]"
                 aria-hidden
-              />
+              >
+                <Sparkles className="h-4 w-4 text-[var(--ink)]" strokeWidth={2.25} />
+              </span>
               <span className="min-w-0">
-                <p className={`text-sm ${open ? "text-[#6a4a12]" : "opacity-70"}`}>{open ? entry.title : "Locked keepsake"}</p>
-                <p className={`pt-0.5 text-[11px] leading-snug ${open ? "" : "italic"}`}>{entry.description}</p>
+                <p className="font-serif-cozy text-sm font-semibold leading-tight">{entry.title}</p>
+                <p className="pt-0.5 text-[11px] leading-snug">{entry.description}</p>
+                <span className="mt-1.5 inline-flex rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] font-semibold">{entry.passiveLabel}</span>
+              </span>
+            </li>
+          ) : (
+            <li
+              key={entry.id}
+              className="flex gap-2.5 rounded-2xl border-2 border-dashed border-[var(--ink)]/25 bg-[var(--parchment-deep)]/50 p-3 text-[var(--ink-soft)]"
+            >
+              <span
+                className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-dashed border-[var(--ink)]/40 bg-[var(--parchment)]"
+                aria-hidden
+              >
+                <Lock className="h-4 w-4 opacity-60" strokeWidth={2.25} />
+              </span>
+              <span className="min-w-0">
+                <p className="text-sm opacity-75">Locked keepsake</p>
+                <p className="pt-0.5 text-[11px] italic leading-snug">{entry.description}</p>
               </span>
             </li>
           );
@@ -307,11 +428,33 @@ function ScrapbookTab({ state }: { state: FarmState }) {
 export function JournalModal({ open, state, isVisiting = false, onClose, onAction }: JournalModalProps) {
   const titleId = useId();
   const [tab, setTab] = useState<JournalTab>("orders");
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
+
+  const now = Date.now();
+  const readyOrders = (state.villageOrders ?? []).filter((order) => orderCanDeliver(state, order, now)).length;
+  const cart = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
+  const cartReady = cart && !cart.tradeQueued && (state.inventory.harvest[cart.requestItem] ?? 0) >= cart.requestQty ? 1 : 0;
+  const claimableWishes = (state.wishes ?? []).filter((wish) => wish.completed && !wish.claimed).length;
+  const unlockedKeepsakes = scrapbookPages(state).filter((entry) => entry.unlockedAt != null).length;
+  const badges: Record<JournalTab, { value: number; alert: boolean }> = {
+    orders: { value: readyOrders + cartReady, alert: true },
+    wishes: { value: claimableWishes, alert: true },
+    scrapbook: { value: unlockedKeepsakes, alert: false },
+  };
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[rgba(73,51,43,0.32)] p-4"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[rgba(73,51,43,0.34)] p-0 sm:items-center sm:p-4"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -320,44 +463,67 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="flex max-h-[min(36rem,calc(100vh-2rem))] w-full max-w-lg flex-col rounded-3xl border-2 border-[var(--ink)] bg-[#f4e7cc] px-4 py-4 text-[var(--ink)] shadow-[0_8px_0_rgba(73,51,43,0.18)]"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,46rem)] sm:rounded-3xl"
+        onPointerDown={(event) => event.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
+        <div className="flex justify-center pt-2 sm:hidden" aria-hidden>
+          <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
+        </div>
+        <header className="flex items-start justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
+          <div className="min-w-0">
             <p className="text-[10px] uppercase tracking-[0.18em] text-[#8a6230]">Farmhouse journal</p>
-            <h2 id={titleId} className="text-xl leading-tight">
+            <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
               Hearth notes
             </h2>
+            {isVisiting && <p className="pt-0.5 text-[11px] italic text-[var(--ink-soft)]">Reading a neighbor&apos;s journal — actions are paused.</p>}
           </div>
           <button
             type="button"
-            className="ink-btn flex h-8 w-8 items-center justify-center rounded-full bg-[var(--cream)]"
+            className="ink-btn touch-target flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
             aria-label="Close journal"
             onClick={onClose}
           >
-            <X className="h-4 w-4" strokeWidth={2.25} />
+            <X className="h-4.5 w-4.5" strokeWidth={2.5} />
           </button>
-        </div>
-        <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Journal sections">
+        </header>
+        <div
+          className="no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--ink)]/15 px-4 pb-2.5 pt-1 sm:px-5"
+          role="tablist"
+          aria-label="Journal sections"
+        >
           {TABS.map((item) => {
             const active = tab === item.id;
+            const Icon = item.icon;
+            const badge = badges[item.id];
             return (
               <button
                 key={item.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                className={`ink-btn rounded-full px-3 py-1 text-xs ${
+                className={`ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${
                   active ? "bg-[var(--ink)] text-[var(--parchment)]" : "bg-[var(--cream)]"
                 }`}
                 onClick={() => setTab(item.id)}
               >
-                {item.label}
+                <Icon className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                <span className="sm:hidden">{item.short}</span>
+                <span className="hidden sm:inline">{item.label}</span>
+                {badge.value > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 text-[10px] leading-4 tabular-nums ${
+                      badge.alert ? "bg-[var(--terracotta)] text-[var(--cream)]" : active ? "bg-[var(--parchment)]/25" : "bg-[var(--wheat-soft)]"
+                    }`}
+                    aria-label={badge.alert ? `${badge.value} ready` : `${badge.value} unlocked`}
+                  >
+                    {badge.value}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
-        <div className="cozy-scroll mt-3 min-h-0 flex-1 overflow-y-auto pr-1">
+        <div className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
           {tab === "orders" && <OrdersTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "wishes" && <WishesTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "scrapbook" && <ScrapbookTab state={state} />}

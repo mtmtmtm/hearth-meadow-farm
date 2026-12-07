@@ -29,6 +29,7 @@ import {
   type SelectedTarget,
   type StructureInstance,
 } from "@/lib/types";
+import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { computeCropEnvironment } from "@/sim/crops";
 import { X } from "lucide-react";
@@ -115,10 +116,10 @@ function CompanionCard({
   const accent = COMPANION_CATALOG[companion.species].accentColor;
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2 pr-6">
+      <div className="flex items-center gap-2">
         <CompanionPortrait species={companion.species} alt={title} />
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold">{companion.name}</p>
+          <p className="font-serif-cozy truncate text-base font-semibold">{companion.name}</p>
           <span
             className="mt-0.5 inline-flex rounded-full px-2 py-0.5 text-[10px] text-[var(--cream)]"
             style={{ background: accent }}
@@ -127,12 +128,14 @@ function CompanionCard({
           </span>
         </div>
       </div>
-      <p className="text-xs text-[var(--ink-soft)]">{companion.statusText}</p>
-      <Meter label="Happiness" value={companion.happiness} tone={accent} />
+      <CardSection>
+        <p className="text-xs text-[var(--ink-soft)]">{companion.statusText}</p>
+        <Meter label="Happiness" value={companion.happiness} tone={accent} />
+      </CardSection>
       {!isVisiting && (
         <button
           type="button"
-          className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
           onClick={() => onAction({ type: "pet_companion", companionId: companion.id })}
         >
           Pet {companion.name}
@@ -146,15 +149,19 @@ function Meter({ label, value, tone }: { label: string; value: number; tone: str
   const pct = Math.max(0, Math.min(100, Math.round(value)));
   return (
     <div>
-      <div className="flex items-center justify-between gap-2 text-[10px]">
+      <div className="flex items-center justify-between gap-2 text-[11px]">
         <span>{label}</span>
-        <span className="text-[var(--ink-soft)]">{pct}%</span>
+        <span className="tabular-nums text-[var(--ink-soft)]">{pct}%</span>
       </div>
-      <div className="mt-0.5 h-1.5 overflow-hidden rounded-full bg-[var(--parchment-deep)]">
+      <div className="mt-1 h-2 overflow-hidden rounded-full border border-[var(--ink)]/15 bg-[var(--parchment-deep)]">
         <div className="h-full rounded-full" style={{ width: `${pct}%`, background: tone }} />
       </div>
     </div>
   );
+}
+
+function CardSection({ children }: { children: ReactNode }) {
+  return <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">{children}</div>;
 }
 
 const LEANING_PILLS: Array<{ id: FarmerLeaning; label: string }> = [
@@ -223,14 +230,14 @@ function FarmerCard({
   const mood = Math.max(0, Math.min(100, Math.round(farmer.mood ?? 70)));
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2 pr-6">
+      <div className="flex items-center gap-2">
         <span
-          className="h-7 w-7 shrink-0 rounded-full border-2 border-[var(--ink)]"
+          className="h-8 w-8 shrink-0 rounded-full border-2 border-[var(--ink)]"
           style={{ background: farmer.accentColor }}
           aria-hidden
         />
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold">{farmer.name}</p>
+          <p className="font-serif-cozy truncate text-base font-semibold">{farmer.name}</p>
           <div className="mt-0.5 flex flex-wrap gap-1">
             <span className="inline-flex rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
               Farmhand
@@ -245,11 +252,13 @@ function FarmerCard({
       {farmer.ridingTractor && (
         <p className="text-xs font-semibold text-[var(--forest)]">Driving Vintage Tractor</p>
       )}
-      <span className="inline-flex w-fit max-w-full rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
-        {carryLabel(farmer)}
-      </span>
-      <Meter label="Mood" value={mood} tone="#e6a83a" />
-      <div className="flex flex-col gap-1">
+      <CardSection>
+        <span className="inline-flex w-fit max-w-full rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
+          {carryLabel(farmer)}
+        </span>
+        <Meter label="Mood" value={mood} tone="#e6a83a" />
+      </CardSection>
+      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
         <p className="text-[11px] font-semibold">Leaning</p>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Farmer leaning">
           {LEANING_PILLS.map((pill) => {
@@ -260,7 +269,7 @@ function FarmerCard({
                 type="button"
                 aria-pressed={on}
                 disabled={isVisiting}
-                className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+                className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
                   on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => onAction({ type: "set_farmer_leaning", farmerId: farmer.id, leaning: pill.id })}
@@ -296,8 +305,8 @@ function AnimalCard({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="pr-6">
-        <p className="text-sm font-semibold">{animal.name}</p>
+      <div>
+        <p className="font-serif-cozy text-base font-semibold">{animal.name}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">{def.name}</p>
         {animal.isBaby && (
           <div className="mt-1">
@@ -319,7 +328,7 @@ function AnimalCard({
         {inside ? "Inside Pen" : "Outside Pen — can escape!"}
       </span>
 
-      <div className="flex flex-col gap-1.5">
+      <CardSection>
         <Meter label="Happiness" value={animal.happiness} tone="#6ea45e" />
         <Meter label="Hunger / Fed" value={animal.hunger} tone="#e6a83a" />
         {!animal.isBaby && (
@@ -331,17 +340,18 @@ function AnimalCard({
             />
           </div>
         )}
-      </div>
+      </CardSection>
 
-      <p className="text-xs">{behaviorLabel(animal)}</p>
+      <p className="text-xs font-medium">{behaviorLabel(animal)}</p>
 
       {!isVisiting && (
         <div className="flex flex-col gap-1.5">
           <button
             type="button"
-            className={`ink-btn rounded-full px-3 py-1.5 text-xs ${
-              carryingThis ? "bg-[var(--wheat)] text-[var(--forest)]" : "bg-[var(--forest)] text-[var(--cream)]"
+            className={`ink-btn touch-target rounded-full px-3.5 py-2 text-xs font-semibold ${
+              carryingThis ? "text-[var(--forest)]" : "text-[var(--cream)]"
             }`}
+            style={{ background: carryingThis ? "var(--wheat)" : "var(--forest)", color: carryingThis ? "var(--forest)" : "var(--cream)" }}
             onClick={() => onStartCarryAnimal?.(animal.id)}
           >
             {carryingThis ? "Click inside a pen to drop… (Cancel)" : "Pick Up & Move"}
@@ -349,14 +359,14 @@ function AnimalCard({
           <div className="flex gap-1.5">
             <button
               type="button"
-              className="ink-btn flex-1 rounded-full bg-[var(--cream)] px-2 py-1 text-[11px]"
+              className="ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium"
               onClick={() => onAction({ type: "interact_animal", animalId: animal.id })}
             >
               Pet
             </button>
             <button
               type="button"
-              className="ink-btn flex-1 rounded-full bg-[var(--cream)] px-2 py-1 text-[11px]"
+              className="ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium"
               onClick={() => onAction({ type: "sell_animal", animalId: animal.id })}
             >
               Sell
@@ -429,7 +439,7 @@ function FieldCard({
     setTileOnly(false);
   }
 
-  if (!tile) return <p className="pr-6 text-sm">That field has slipped out of the meadow.</p>;
+  if (!tile) return <p className="text-sm">That field has slipped out of the meadow.</p>;
 
   const environment = computeCropEnvironment(state, tile, Date.now());
   const speed = Number.isFinite(environment.multiplier) ? environment.multiplier.toFixed(1) : "1.0";
@@ -444,16 +454,20 @@ function FieldCard({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="pr-6">
-        <p className="text-sm font-semibold">{fieldCropStatus(tile)}</p>
+      <div>
+        <p className="font-serif-cozy text-base font-semibold">{fieldCropStatus(tile)}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">
-          Field plot · {x}, {z}
+          Field plot · <span className="tabular-nums">{x}, {z}</span>
         </p>
       </div>
-      <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
-      <FieldSoil tile={tile} />
-      <div>
-        <p className="text-xs font-semibold">Growth Speed: {speed}×</p>
+      <CardSection>
+        <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
+        <FieldSoil tile={tile} />
+      </CardSection>
+      <div className="ink-card rounded-2xl p-2.5">
+        <p className="text-xs font-semibold">
+          Growth Speed: <span className="tabular-nums">{speed}×</span>
+        </p>
         {environment.factors.length > 0 && (
           <div className="mt-1 flex flex-wrap gap-1">
             {environment.factors.map((factor) => (
@@ -464,14 +478,14 @@ function FieldCard({
           </div>
         )}
       </div>
-      <div className="flex flex-col gap-1.5">
+      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
         <p className="text-[11px] font-semibold">Assigned Crop Plan</p>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Assigned Crop Plan">
           <button
             type="button"
             aria-pressed={assigned === "anything"}
             disabled={isVisiting}
-            className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+            className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
               assigned === "anything" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
             }`}
             onClick={() => assign("anything")}
@@ -488,7 +502,7 @@ function FieldCard({
                 aria-pressed={on}
                 disabled={isVisiting}
                 title={`${crop.name} · ${state.inventory.seeds[id] ?? 0} seeds`}
-                className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+                className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
                   on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => assign(id)}
@@ -592,7 +606,7 @@ function BuildingCard({
   const tile = getTile(state, x, z);
   const structure = tile?.structure;
   if (!tile || !structure) {
-    return <p className="pr-6 text-sm">Nothing built here.</p>;
+    return <p className="text-sm">Nothing built here.</p>;
   }
 
   if (structure.type === "coop") {
@@ -610,9 +624,9 @@ function BuildingCard({
       onAction({ type: "set_coop_species", x, z, species: ordered });
     };
     return (
-      <div className="flex flex-col gap-2">
-        <div className="pr-6">
-          <p className="text-sm font-semibold">Animal House</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <div>
+          <p className="font-serif-cozy text-base font-semibold">Animal House</p>
           <p className="text-[11px] text-[var(--ink-soft)]">
             {sheltered} {sheltered === 1 ? "animal" : "animals"} sheltered nearby
           </p>
@@ -633,7 +647,7 @@ function BuildingCard({
                 type="button"
                 aria-pressed={on}
                 disabled={isVisiting}
-                className={`ink-btn rounded-full px-2 py-0.5 text-[11px] ${
+                className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
                   on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => toggleSpecies(pill.id)}
@@ -658,9 +672,9 @@ function BuildingCard({
     const total = stored.reduce((sum, item) => sum + item.qty, 0);
     const top = stored.slice(0, 3);
     return (
-      <div className="flex flex-col gap-2">
-        <div className="pr-6">
-          <p className="text-sm font-semibold">Farm Warehouse</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <div>
+          <p className="font-serif-cozy text-base font-semibold">Farm Warehouse</p>
           <p className="text-[11px] text-[var(--ink-soft)]">{total} stored goods</p>
           <p className="text-[11px]">Feed sacks: {state.inventory.feed ?? 0}</p>
         </div>
@@ -678,7 +692,7 @@ function BuildingCard({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => onOpenMarketFeed?.()}
           >
             Open Market & Feed
@@ -701,9 +715,9 @@ function BuildingCard({
       }
     }
     return (
-      <div className="flex flex-col gap-2">
-        <div className="pr-6">
-          <p className="text-sm font-semibold">Fishing Booth</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <div>
+          <p className="font-serif-cozy text-base font-semibold">Fishing Booth</p>
           <p className="text-[11px] text-[var(--ink-soft)]">Nearby pond fish: {fishCount}</p>
         </div>
         <span
@@ -717,7 +731,7 @@ function BuildingCard({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Fish
@@ -730,13 +744,13 @@ function BuildingCard({
   if (structure.type === "trough") {
     const fill = Math.round((structure.feedLevel ?? 0) * 100);
     return (
-      <div className="flex flex-col gap-2">
-        <p className="pr-6 text-sm font-semibold">Hay & Water Trough</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">Hay & Water Trough</p>
         <Meter label={`${fill}% full`} value={fill} tone="#d69e52" />
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Refill
@@ -748,9 +762,9 @@ function BuildingCard({
 
   if (structure.type === "barn") {
     return (
-      <div className="flex flex-col gap-2">
-        <div className="pr-6">
-          <p className="text-sm font-semibold">Farmhouse</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <div>
+          <p className="font-serif-cozy text-base font-semibold">Farmhouse</p>
           <p className="text-[11px]">{state.name}</p>
           <p className="text-[11px] text-[var(--ink-soft)]">
             {state.farmers.length} {state.farmers.length === 1 ? "farmhand" : "farmhands"} · {state.unlockedParcels.length}{" "}
@@ -758,7 +772,7 @@ function BuildingCard({
           </p>
         </div>
         {!isVisiting && (
-          <button type="button" className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs" onClick={() => onOpenShop?.()}>
+          <button type="button" className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold" onClick={() => onOpenShop?.()}>
             Open Shop
           </button>
         )}
@@ -769,15 +783,15 @@ function BuildingCard({
   if (structure.type === "gate") {
     const open = structure.isOpen === true;
     return (
-      <div className="flex flex-col gap-2">
-        <p className="pr-6 text-sm font-semibold">Gate</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">Gate</p>
         <p className="text-[11px] text-[var(--ink-soft)]">
           {open ? "Open gate — this pen is unsealed and the herd can wander out." : "Closed gate — this pen stays sealed."}
         </p>
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => onAction({ type: "toggle_gate", x, z })}
           >
             {open ? "Close Gate" : "Open Gate"}
@@ -790,8 +804,8 @@ function BuildingCard({
   if (structure.type === "fence") {
     const damaged = structure.damaged === true;
     return (
-      <div className="flex flex-col gap-2">
-        <p className="pr-6 text-sm font-semibold">Fence</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">Fence</p>
         <span
           className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
             damaged ? "bg-[var(--terracotta)] text-[var(--cream)]" : "bg-[var(--forest)] text-[var(--cream)]"
@@ -802,7 +816,7 @@ function BuildingCard({
         {!isVisiting && damaged && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => onAction({ type: "add_plans", plans: [{ kind: "fence", x, z }] })}
           >
             Schedule Repair
@@ -820,8 +834,8 @@ function BuildingCard({
     const batch = structure.batchState ?? "idle";
     const progress = Math.round(Math.max(0, Math.min(1, structure.batchProgress ?? 0)) * 100);
     return (
-      <div className="flex flex-col gap-2">
-        <p className="pr-6 text-sm font-semibold">{def.name}</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">{def.name}</p>
         <span
           className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
             batch === "ready"
@@ -838,7 +852,7 @@ function BuildingCard({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Tend
@@ -850,8 +864,8 @@ function BuildingCard({
 
   if (structure.type === "farm_stand") {
     return (
-      <div className="flex flex-col gap-2 pr-6">
-        <p className="text-sm font-semibold">Roadside Farm Stand</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">Roadside Farm Stand</p>
         <p className="text-[11px] leading-snug">Roadside Farm Stand — Villagers browse & buy at +15%!</p>
       </div>
     );
@@ -859,8 +873,8 @@ function BuildingCard({
 
   if (structure.type === "bench") {
     return (
-      <div className="flex flex-col gap-2 pr-6">
-        <p className="text-sm font-semibold">Cozy Timber Bench</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">Cozy Timber Bench</p>
         <p className="text-[11px] leading-snug">Cozy Bench — Farmhands & pets gather here!</p>
       </div>
     );
@@ -869,8 +883,8 @@ function BuildingCard({
   if (OPERABLE_MACHINES.has(structure.type) && structure.type in MACHINERY_CATALOG) {
     const def = MACHINERY_CATALOG[structure.type as MachineryId];
     return (
-      <div className="flex flex-col gap-2">
-        <p className="pr-6 text-sm font-semibold">{def.name}</p>
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-base font-semibold">{def.name}</p>
         <MachineStatus structure={structure} description={def.description} />
         {structure.type === "tractor" && (
           <p className="text-[11px] font-semibold">Auto-used by farmers for open fields (stays outside fences)</p>
@@ -878,7 +892,7 @@ function BuildingCard({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Operate
@@ -888,7 +902,7 @@ function BuildingCard({
     );
   }
 
-  return <p className="pr-6 text-sm font-semibold capitalize">{structure.type.replace(/_/g, " ")}</p>;
+  return <p className="font-serif-cozy text-base font-semibold capitalize">{structure.type.replace(/_/g, " ")}</p>;
 }
 
 function formatRemain(ms: number): string {
@@ -910,7 +924,7 @@ function MerchantCard({
 }) {
   const cart = state.merchantCart;
   if (!cart || cart.fulfilled) {
-    return <p className="pr-6 text-sm">The merchant cart has rolled on.</p>;
+    return <p className="text-sm">The merchant cart has rolled on.</p>;
   }
   const item = HARVEST_ITEMS[cart.requestItem];
   const owned = state.inventory.harvest[cart.requestItem] ?? 0;
@@ -922,21 +936,24 @@ function MerchantCard({
   if ((cart.rewardFeed ?? 0) > 0) rewards.push(`${cart.rewardFeed} feed`);
   return (
     <div className="flex flex-col gap-2">
-      <div className="pr-6">
-        <p className="text-sm font-semibold">{cart.traderName}</p>
+      <div>
+        <p className="font-serif-cozy text-base font-semibold">{cart.traderName}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">Traveling Merchant at the Gate</p>
       </div>
-      <p className="text-xs">
-        Wants {cart.requestQty} {item?.name ?? "goods"} · {owned} in the Warehouse
-      </p>
-      <p className="text-[11px] text-[var(--ink-soft)]">
-        Reward {rewards.join(" · ")} · {formatRemain(cart.departsAt - Date.now())} left
-      </p>
+      <CardSection>
+        <p className="text-xs">
+          Wants <span className="tabular-nums">{cart.requestQty}</span> {item?.name ?? "goods"} ·{" "}
+          <span className="tabular-nums">{owned}</span> in the Warehouse
+        </p>
+        <p className="text-[11px] text-[var(--ink-soft)]">
+          Reward {rewards.join(" · ")} · {formatRemain(cart.departsAt - Date.now())} left
+        </p>
+      </CardSection>
       {cart.tradeQueued && <p className="text-[11px] text-[var(--forest)]">A farmhand is packing this trade.</p>}
       {!isVisiting && (
         <button
           type="button"
-          className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
           disabled={!canTrade}
           onClick={() => onAction({ type: "queue_merchant_trade" })}
         >
@@ -958,20 +975,22 @@ export function InspectorPanel({
   onOpenShop,
   onOpenMarketFeed,
 }: InspectorPanelProps) {
+  const layout = useDeviceLayout();
+  const mobile = layout.isMobile;
   let body: ReactNode = null;
   if (selectedTarget.kind === "farmer") {
     const farmer = state.farmers.find((candidate) => candidate.id === selectedTarget.id);
     body = farmer ? (
       <FarmerCard farmer={farmer} isVisiting={isVisiting} onAction={onAction} />
     ) : (
-      <p className="pr-6 text-sm">That farmhand has headed home.</p>
+      <p className="text-sm">That farmhand has headed home.</p>
     );
   } else if (selectedTarget.kind === "companion") {
     const companion = (state.companions ?? []).find((candidate) => candidate.id === selectedTarget.id);
     body = companion ? (
       <CompanionCard companion={companion} isVisiting={isVisiting} onAction={onAction} />
     ) : (
-      <p className="pr-6 text-sm">That companion has wandered off.</p>
+      <p className="text-sm">That companion has wandered off.</p>
     );
   } else if (selectedTarget.kind === "animal") {
     const animal = state.animals.find((candidate) => candidate.id === selectedTarget.id);
@@ -984,7 +1003,7 @@ export function InspectorPanel({
         onStartCarryAnimal={onStartCarryAnimal}
       />
     ) : (
-      <p className="pr-6 text-sm">That animal is no longer here.</p>
+      <p className="text-sm">That animal is no longer here.</p>
     );
   } else if (selectedTarget.kind === "field") {
     body = <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />;
@@ -1006,18 +1025,27 @@ export function InspectorPanel({
 
   return (
     <aside
-      className="pointer-events-auto ink-panel cozy-scroll absolute bottom-28 right-3 z-40 max-h-[min(28rem,calc(100vh-9rem))] w-[min(20rem,calc(100vw-1.5rem))] max-w-xs overflow-y-auto rounded-2xl p-3"
+      className={
+        mobile
+          ? "ink-sheet animate-sheet-in cozy-scroll pointer-events-auto fixed inset-x-2 bottom-2 z-40 flex max-h-[48dvh] flex-col overflow-y-auto rounded-3xl px-3.5 pt-2 pb-[max(0.75rem,var(--safe-bottom))]"
+          : "ink-sheet animate-pop-in cozy-scroll pointer-events-auto absolute bottom-24 right-14 z-40 w-80 max-h-[min(30rem,calc(100dvh-10.5rem))] overflow-y-auto rounded-3xl p-3.5"
+      }
       aria-label="Entity inspector"
     >
-      <button
-        type="button"
-        className="ink-btn absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--cream)]"
-        aria-label="Close inspector"
-        onClick={() => onSelectTarget(null)}
-      >
-        <X className="h-3.5 w-3.5" strokeWidth={2.25} />
-      </button>
-      {body}
+      <div className={`relative flex items-center ${mobile ? "mb-2 h-8" : "mb-2 h-8"}`}>
+        {mobile && <div className="mx-auto h-1 w-10 rounded-full bg-[var(--ink)]/25" aria-hidden />}
+        <button
+          type="button"
+          className={`ink-btn touch-target absolute right-0 top-1/2 flex -translate-y-1/2 items-center justify-center rounded-full bg-[var(--cream)] ${
+            mobile ? "h-10 w-10" : "h-8 w-8"
+          }`}
+          aria-label="Close inspector"
+          onClick={() => onSelectTarget(null)}
+        >
+          <X className={mobile ? "h-4 w-4" : "h-3.5 w-3.5"} strokeWidth={2.25} />
+        </button>
+      </div>
+      <div className="flex flex-col gap-2">{body}</div>
     </aside>
   );
 }

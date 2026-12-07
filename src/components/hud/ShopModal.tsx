@@ -37,19 +37,33 @@ import {
   type PlayerAction,
 } from "@/lib/types";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
-import { X } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import {
+  Check,
+  Coins,
+  Info,
+  Map as MapIcon,
+  PartyPopper,
+  PawPrint,
+  Sprout,
+  Store,
+  Tractor,
+  Users,
+  Warehouse,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 
 export type ShopTab = "market" | "seeds" | "animals" | "buildings" | "machinery" | "expand" | "farmers";
 
-const TABS: Array<{ id: ShopTab; label: string }> = [
-  { id: "market", label: "Market / Sell" },
-  { id: "seeds", label: "Seeds" },
-  { id: "animals", label: "Animals" },
-  { id: "buildings", label: "Buildings" },
-  { id: "machinery", label: "Machinery & Pest Control" },
-  { id: "expand", label: "Expand Farm" },
-  { id: "farmers", label: "Farmhands" },
+const TABS: Array<{ id: ShopTab; label: string; short: string; icon: LucideIcon }> = [
+  { id: "market", label: "Market / Sell", short: "Market", icon: Store },
+  { id: "seeds", label: "Seeds", short: "Seeds", icon: Sprout },
+  { id: "animals", label: "Animals", short: "Animals", icon: PawPrint },
+  { id: "buildings", label: "Buildings", short: "Buildings", icon: Warehouse },
+  { id: "machinery", label: "Machinery & Pest Control", short: "Machinery", icon: Tractor },
+  { id: "expand", label: "Expand Farm", short: "Expand", icon: MapIcon },
+  { id: "farmers", label: "Farmhands", short: "Farmhands", icon: Users },
 ];
 
 const EXPAND_ORDER: ParcelId[] = ["duck_creek", "sunny_orchard", "golden_valley", "whispering_pines"];
@@ -64,8 +78,13 @@ export interface ShopModalProps {
   initialTab?: ShopTab;
 }
 
+/** Shared Style B tactile button base. */
 const btn =
-  "ink-btn inline-flex items-center justify-center rounded-full bg-[var(--cream)] px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40";
+  "ink-btn touch-target inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] tabular-nums disabled:cursor-not-allowed disabled:opacity-40";
+const btnWheat = `${btn} bg-[var(--wheat)]`;
+const btnForest = `${btn} bg-[var(--forest)] text-[var(--cream)]`;
+
+const tag = "inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none";
 
 function formatGrow(seconds: number): string {
   if (seconds < 90) return `${Math.round(seconds)}s`;
@@ -122,7 +141,7 @@ function ItemPicture({ preview, alt, size = 44 }: { preview: ShopPreviewKey; alt
   }, [resolved]);
 
   return (
-    <span className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25 bg-[var(--parchment)]/80 p-1">
+    <span className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25 bg-[var(--parchment)] p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
       {url ? (
         <img
           src={url}
@@ -140,6 +159,104 @@ function ItemPicture({ preview, alt, size = 44 }: { preview: ShopPreviewKey; alt
   );
 }
 
+/** Coin price pill: wheat when affordable, terracotta when the purse is short. */
+function PricePill({ cost, coins, label }: { cost: number; coins: number; label?: string }) {
+  const affordable = coins >= cost;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+        affordable
+          ? "border-[var(--ink)]/30 bg-[var(--wheat-soft)] text-[var(--ink)]"
+          : "border-[var(--terracotta)]/45 bg-[var(--terracotta-soft)] text-[var(--terracotta)]"
+      }`}
+      title={affordable ? undefined : `Short ${(cost - coins).toLocaleString()}c`}
+    >
+      <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+      {label ? `${label} ` : ""}
+      {cost.toLocaleString()}c
+    </span>
+  );
+}
+
+function StatPill({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "jade" | "forest" }) {
+  const toneClass =
+    tone === "jade"
+      ? "border-[var(--jade)]/60 bg-[var(--jade)]/25 text-[var(--forest)]"
+      : tone === "forest"
+        ? "border-[var(--forest)] bg-[var(--forest)] text-[var(--cream)]"
+        : "border-[var(--ink)]/20 bg-[var(--parchment)] text-[var(--ink-soft)]";
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] tabular-nums ${toneClass}`}>
+      {children}
+    </span>
+  );
+}
+
+/** Uniform shop card: picture + text block on top, pills + actions below. */
+function ShopCard({
+  picture,
+  title,
+  badges,
+  description,
+  pills,
+  actions,
+  accent,
+  as: Tag = "li",
+}: {
+  picture?: ReactNode;
+  title: ReactNode;
+  badges?: ReactNode;
+  description?: ReactNode;
+  pills?: ReactNode;
+  actions?: ReactNode;
+  accent?: string;
+  as?: "li" | "article" | "div";
+}) {
+  return (
+    <Tag
+      className="ink-card animate-pop-in flex flex-col gap-2 rounded-2xl p-3"
+      style={accent ? { boxShadow: `inset 4px 0 0 ${accent}, inset 0 1px 0 rgba(255,255,255,0.72), 0 2px 0 rgba(73,51,43,0.14)` } : undefined}
+    >
+      <div className="flex items-start gap-2.5">
+        {picture}
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-1.5 text-sm font-semibold leading-tight">
+            <span>{title}</span>
+            {badges}
+          </p>
+          {description && <div className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{description}</div>}
+        </div>
+      </div>
+      {(pills || actions) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">{pills}</div>
+          {actions && <div className="ml-auto flex flex-wrap items-center gap-1.5">{actions}</div>}
+        </div>
+      )}
+    </Tag>
+  );
+}
+
+function SectionHeading({ children, hint }: { children: ReactNode; hint?: ReactNode }) {
+  return (
+    <div className="pt-1">
+      <h3 className="font-serif-cozy text-base leading-tight">{children}</h3>
+      {hint && <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">{hint}</p>}
+    </div>
+  );
+}
+
+function Notice({ children }: { children: ReactNode }) {
+  return (
+    <p className="flex items-start gap-2 rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/70 px-3 py-2 text-xs leading-snug text-[var(--ink)]">
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-soft)]" strokeWidth={2.25} aria-hidden />
+      <span>{children}</span>
+    </p>
+  );
+}
+
+const grid = "grid grid-cols-1 gap-2.5 sm:grid-cols-2";
+
 export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopModalProps) {
   const requested = initialTab ?? "market";
   const [tab, setTab] = useState<ShopTab>(requested);
@@ -149,14 +266,26 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
     setTab(requested);
   }
   const titleId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
+  const coins = state.coins;
   const featured = HARVEST_ITEMS[state.market.featuredItem];
   const harvestRows = HARVEST_ITEM_IDS.filter((id) => (state.inventory.harvest[id] ?? 0) > 0);
   const cropRows = harvestRows.filter((id) => HARVEST_ITEMS[id].kind === "crop");
   const goodsRows = harvestRows.filter((id) => HARVEST_ITEMS[id].kind === "animal");
   const fishRows = harvestRows.filter((id) => HARVEST_ITEMS[id].kind === "fish");
   const artisanRows = harvestRows.filter((id) => HARVEST_ITEMS[id].kind === "artisan");
+  const stockCount = harvestRows.reduce((sum, id) => sum + (state.inventory.harvest[id] ?? 0), 0);
   const feedOnHand = state.inventory.feed ?? 0;
   const feedPackCost = FEED_BUNDLE_COST * 4;
   const feedPackSize = FEED_BUNDLE_SIZE * 4;
@@ -166,9 +295,15 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
   const festival = marketFestivalOn(state);
   const sellAllTotal = harvestRows.reduce((sum, id) => sum + unitPrice(state, id, festival) * (state.inventory.harvest[id] ?? 0), 0);
 
+  const badgeFor = (id: ShopTab): string | null => {
+    if (id === "market") return stockCount > 0 ? stockCount.toLocaleString() : null;
+    if (id === "farmers") return `${state.farmers.length}/${MAX_FARMERS}`;
+    return null;
+  };
+
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[rgba(73,51,43,0.28)] p-4"
+      className="pointer-events-auto fixed inset-0 z-40 flex items-end justify-center bg-[rgba(73,51,43,0.32)] p-0 sm:items-center sm:p-4"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -177,90 +312,147 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-panel flex max-h-[78vh] w-full max-w-xl flex-col rounded-3xl"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <header className="flex items-start justify-between gap-3 border-b border-[rgba(73,51,43,0.15)] px-4 py-3">
-          <div>
-            <h2 id={titleId} className="text-lg leading-tight">
-              Market & Farm Supply
+        <div className="flex justify-center pt-2 sm:hidden" aria-hidden>
+          <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
+        </div>
+
+        <header className="flex items-start justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
+          <div className="min-w-0">
+            <p className="text-[10px] uppercase tracking-[0.18em] text-[var(--ink-muted)]">Village market</p>
+            <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
+              Market &amp; Farm Supply
             </h2>
-            <p className="text-xs text-[var(--ink-soft)]">Purse · {state.coins.toLocaleString()}c</p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--wheat-soft)] px-2.5 py-0.5 text-xs font-semibold tabular-nums">
+                <Coins className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                <span className="sr-only">Purse </span>
+                {coins.toLocaleString()}c
+              </span>
+              {festival && (
+                <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--terracotta)] px-2.5 py-0.5 text-xs font-semibold text-[var(--cream)]">
+                  <PartyPopper className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                  Festival +35%
+                </span>
+              )}
+            </div>
           </div>
-          <button type="button" className={btn} onClick={onClose} aria-label="Close shop">
-            <X className="h-3.5 w-3.5" strokeWidth={2.25} />
+          <button
+            type="button"
+            className="ink-btn touch-target flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
+            onClick={onClose}
+            aria-label="Close shop"
+          >
+            <X className="h-4.5 w-4.5" strokeWidth={2.5} />
           </button>
         </header>
 
-        <div className="cozy-scroll flex gap-1 overflow-x-auto px-3 py-2">
-          {TABS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`${btn} shrink-0 ${tab === item.id ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
-              onClick={() => setTab(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        <nav
+          className="no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--ink)]/15 px-4 pb-2.5 pt-1 sm:px-5"
+          role="tablist"
+          aria-label="Shop sections"
+        >
+          {TABS.map((item) => {
+            const active = tab === item.id;
+            const Icon = item.icon;
+            const badge = badgeFor(item.id);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                title={item.label}
+                className={`ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${
+                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                <span className="sm:hidden">{item.short}</span>
+                <span className="hidden sm:inline">{item.label}</span>
+                {badge && (
+                  <span
+                    className={`rounded-full px-1.5 text-[10px] leading-4 tabular-nums ${
+                      active ? "bg-[var(--cream)]/25 text-[var(--cream)]" : "bg-[var(--wheat-soft)] text-[var(--ink)]"
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
 
-        <div className="cozy-scroll flex-1 overflow-y-auto px-4 pb-4">
+        <div className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
           {tab === "market" && (
             <div className="flex flex-col gap-3">
-              {festival && (
-                <p className="inline-flex w-fit items-center rounded-full border-2 border-[var(--ink)] bg-[var(--terracotta)] px-3 py-1 text-xs text-[var(--cream)] shadow-[0_2px_0_rgba(73,51,43,0.3)]">
-                  Harvest Market Festival · +35% Sell Prices!
-                </p>
-              )}
-              <div className="flex items-center gap-2 rounded-2xl border-2 border-[var(--ink)] bg-[var(--parchment-deep)] px-3 py-2 text-sm">
-                <ItemPicture preview={{ kind: "harvest", id: state.market.featuredItem }} alt={featured.name} />
-                <div>
-                  Today the market is sweet on <strong>{featured.name}</strong>
-                  <span className="ml-2 inline-flex rounded-full bg-[var(--terracotta)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
-                    1.35×
-                  </span>
+              <section className="ink-card flex flex-col gap-3 rounded-2xl bg-[var(--wheat-soft)]/70! p-3 sm:flex-row sm:items-center">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <ItemPicture preview={{ kind: "harvest", id: state.market.featuredItem }} alt={featured.name} size={40} />
+                  <div className="min-w-0 text-sm leading-snug">
+                    <p className="text-[10px] uppercase tracking-[0.16em] text-[var(--ink-muted)]">Today&apos;s favorite</p>
+                    <p>
+                      The market is sweet on <strong>{featured.name}</strong>{" "}
+                      <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                className={`${btn} bg-[var(--wheat)] self-start`}
-                disabled={harvestRows.length === 0}
-                onClick={() => onAction({ type: "sell_all_harvest" })}
-              >
-                Sell All
-                {sellAllTotal > 0 ? ` · ${sellAllTotal.toLocaleString()}c` : ""}
-                {festival && sellAllTotal > 0 ? " · +35%" : ""}
-              </button>
+                <button
+                  type="button"
+                  className="ink-btn touch-target inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--wheat)] px-4 py-2.5 text-sm font-bold tabular-nums disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
+                  disabled={harvestRows.length === 0}
+                  onClick={() => onAction({ type: "sell_all_harvest" })}
+                >
+                  <Coins className="h-4 w-4" strokeWidth={2.25} aria-hidden />
+                  Sell All
+                  {sellAllTotal > 0 ? ` · ${sellAllTotal.toLocaleString()}c` : ""}
+                  {festival && sellAllTotal > 0 ? " · +35%" : ""}
+                </button>
+              </section>
+
               <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} onAction={onAction} />
               <SellGroup title="Milk, wool & eggs" rows={goodsRows} state={state} festival={festival} onAction={onAction} />
               <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} onAction={onAction} />
               <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} onAction={onAction} />
               {harvestRows.length === 0 && (
-                <p className="text-sm text-[var(--ink-soft)]">The larder is empty. Ripen a crop or collect from the herd.</p>
+                <Notice>The larder is empty. Ripen a crop or collect from the herd.</Notice>
               )}
-              <h3 className="pt-1 text-sm">Raised livestock</h3>
+
+              <SectionHeading>Raised livestock</SectionHeading>
               {state.animals.length === 0 && <p className="text-sm text-[var(--ink-soft)]">No animals in the meadow yet.</p>}
-              <ul className="flex flex-col gap-2">
+              <ul className={grid}>
                 {state.animals.map((animal) => {
                   const def = ANIMAL_CATALOG[animal.species];
                   const kind = animal.isBaby ? `Baby ${BABY_LABELS[animal.species]}` : def.name;
                   return (
-                    <li key={animal.id} className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-                      <ItemPicture preview={{ kind: "animal", species: animal.species }} alt={animal.name} />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm">
-                          {animal.name} · {kind}
-                        </p>
-                        <p className="text-[11px] text-[var(--ink-soft)]">
-                          Sells for {def.sellPrice}c
-                          {animal.isBaby ? " · still growing" : animal.productReady ? ` · ${def.productName} ready` : ""}
-                        </p>
-                      </div>
-                      <button type="button" className={btn} onClick={() => onAction({ type: "sell_animal", animalId: animal.id })}>
-                        Sell
-                      </button>
-                    </li>
+                    <ShopCard
+                      key={animal.id}
+                      picture={<ItemPicture preview={{ kind: "animal", species: animal.species }} alt={animal.name} />}
+                      title={animal.name}
+                      description={kind}
+                      pills={
+                        <>
+                          <StatPill>
+                            <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                            {def.sellPrice}c
+                          </StatPill>
+                          {animal.isBaby ? (
+                            <StatPill>still growing</StatPill>
+                          ) : animal.productReady ? (
+                            <StatPill tone="jade">{def.productName} ready</StatPill>
+                          ) : null}
+                        </>
+                      }
+                      actions={
+                        <button type="button" className={btn} onClick={() => onAction({ type: "sell_animal", animalId: animal.id })}>
+                          Sell
+                        </button>
+                      }
+                    />
                   );
                 })}
               </ul>
@@ -268,206 +460,220 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
           )}
 
           {tab === "seeds" && (
-            <ul className="flex flex-col gap-2">
+            <ul className={grid}>
               {CROP_IDS.map((id) => {
                 const crop = CROP_CATALOG[id];
                 const owned = state.inventory.seeds[id] ?? 0;
                 return (
-                  <li key={id} className="flex items-center gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2" style={{ boxShadow: `inset 3px 0 0 ${crop.accentColor}` }}>
-                    <ItemPicture preview={{ kind: "crop", id }} alt={crop.name} />
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-sm">
-                          {crop.name}
-                          {crop.regrows && (
-                            <span className="ml-2 rounded-full bg-[var(--jade)] px-1.5 py-0.5 text-[10px] text-[var(--ink)]">Regrows</span>
-                          )}
-                        </p>
-                        <p className="text-[11px] text-[var(--ink-soft)]">
-                          {formatGrow(crop.growSeconds)} · owned {owned} · {crop.seedCost}c
-                        </p>
-                      </div>
-                      <div className="flex gap-1">
+                  <ShopCard
+                    key={id}
+                    accent={crop.accentColor}
+                    picture={<ItemPicture preview={{ kind: "crop", id }} alt={crop.name} />}
+                    title={crop.name}
+                    badges={crop.regrows ? <span className={`${tag} bg-[var(--jade)] text-[var(--ink)]`}>Regrows</span> : null}
+                    description={`Grows in ${formatGrow(crop.growSeconds)}`}
+                    pills={
+                      <>
+                        <PricePill cost={crop.seedCost} coins={coins} />
+                        <StatPill>owned {owned}</StatPill>
+                      </>
+                    }
+                    actions={
+                      <>
                         <button
                           type="button"
                           className={btn}
-                          disabled={state.coins < crop.seedCost}
+                          disabled={coins < crop.seedCost}
                           onClick={() => onAction({ type: "buy_seed", cropId: id, quantity: 1 })}
                         >
                           Buy ×1
                         </button>
                         <button
                           type="button"
-                          className={btn}
-                          disabled={state.coins < crop.seedCost * 5}
+                          className={btnWheat}
+                          disabled={coins < crop.seedCost * 5}
                           onClick={() => onAction({ type: "buy_seed", cropId: id, quantity: 5 })}
                         >
                           Buy ×5
                         </button>
-                      </div>
-                    </div>
-                  </li>
+                      </>
+                    }
+                  />
                 );
               })}
             </ul>
           )}
 
           {tab === "animals" && (
-            <div className="flex flex-col gap-2">
-              <p className="rounded-2xl bg-[var(--parchment-deep)] px-3 py-2 text-sm text-[var(--ink)]">
-                Build a closed fence pen before the herd arrives. An open gap and they will wander off.
-              </p>
-              <p className="rounded-2xl bg-[var(--parchment-deep)] px-3 py-2 text-sm text-[var(--ink)]">
-                Keep 2+ happy adults of the same species in a closed pen—they can give birth to baby animals!
-              </p>
-              {ANIMAL_SPECIES_LIST.map((species: AnimalSpecies) => {
-                const animal = ANIMAL_CATALOG[species];
-                return (
-                  <article key={species} className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-                    <ItemPicture preview={{ kind: "animal", species }} alt={animal.name} />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm">{animal.name}</p>
-                      <p className="text-[11px] text-[var(--ink-soft)]">
-                        {animal.buyPrice}c · {animal.productName} · {animal.description}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className={`${btn} bg-[var(--wheat)]`}
-                      disabled={state.coins < animal.buyPrice}
-                      onClick={() =>
-                        onAction({
-                          type: "buy_animal",
-                          species,
-                          x: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.x))),
-                          z: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.z))),
-                        })
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Notice>Build a closed fence pen before the herd arrives. An open gap and they will wander off.</Notice>
+                <Notice>Keep 2+ happy adults of the same species in a closed pen—they can give birth to baby animals!</Notice>
+              </div>
+              <ul className={grid}>
+                {ANIMAL_SPECIES_LIST.map((species: AnimalSpecies) => {
+                  const animal = ANIMAL_CATALOG[species];
+                  return (
+                    <ShopCard
+                      key={species}
+                      picture={<ItemPicture preview={{ kind: "animal", species }} alt={animal.name} />}
+                      title={animal.name}
+                      description={animal.description}
+                      pills={
+                        <>
+                          <PricePill cost={animal.buyPrice} coins={coins} />
+                          <StatPill>{animal.productName}</StatPill>
+                        </>
                       }
-                    >
-                      Buy
-                    </button>
-                  </article>
-                );
-              })}
+                      actions={
+                        <button
+                          type="button"
+                          className={btnWheat}
+                          disabled={coins < animal.buyPrice}
+                          onClick={() =>
+                            onAction({
+                              type: "buy_animal",
+                              species,
+                              x: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.x))),
+                              z: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.z))),
+                            })
+                          }
+                        >
+                          Buy
+                        </button>
+                      }
+                    />
+                  );
+                })}
+              </ul>
 
-              <h3 className="pt-2 text-sm">Free-Roaming Farm Companions</h3>
-              <p className="text-[11px] text-[var(--ink-soft)]">
-                Dogs and cats roam the whole meadow. No pen needed — they shepherd strays, chase pests, and nap in the sun.
-              </p>
-              {COMPANION_SPECIES_LIST.map((species: CompanionSpecies) => {
-                const companion = COMPANION_CATALOG[species];
-                const adopted = (state.companions ?? []).filter((candidate) => candidate.species === species).length;
-                const full = adopted >= companion.maxCount;
-                return (
-                  <article
-                    key={species}
-                    className="flex items-center gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2"
-                    style={{ boxShadow: `inset 3px 0 0 ${companion.accentColor}` }}
-                  >
-                    <ItemPicture preview={{ kind: "companion", species }} alt={companion.name} />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm">{companion.name}</p>
-                      <p className="text-[11px] text-[var(--ink-soft)]">
-                        {adopted} / {companion.maxCount} adopted · {companion.adoptCost}c
-                      </p>
-                      <p className="text-[11px] text-[var(--ink-soft)]">{companion.description}</p>
-                    </div>
+              <SectionHeading hint="Dogs and cats roam the whole meadow. No pen needed — they shepherd strays, chase pests, and nap in the sun.">
+                Free-Roaming Farm Companions
+              </SectionHeading>
+              <ul className={grid}>
+                {COMPANION_SPECIES_LIST.map((species: CompanionSpecies) => {
+                  const companion = COMPANION_CATALOG[species];
+                  const adopted = (state.companions ?? []).filter((candidate) => candidate.species === species).length;
+                  const full = adopted >= companion.maxCount;
+                  return (
+                    <ShopCard
+                      key={species}
+                      accent={companion.accentColor}
+                      picture={<ItemPicture preview={{ kind: "companion", species }} alt={companion.name} />}
+                      title={companion.name}
+                      description={companion.description}
+                      pills={
+                        <>
+                          <PricePill cost={companion.adoptCost} coins={coins} />
+                          <StatPill tone={full ? "jade" : "neutral"}>
+                            {adopted} / {companion.maxCount} adopted
+                          </StatPill>
+                        </>
+                      }
+                      actions={
+                        <button
+                          type="button"
+                          className={btnWheat}
+                          disabled={full || coins < companion.adoptCost}
+                          onClick={() => onAction({ type: "adopt_companion", species })}
+                        >
+                          {full ? "Family full" : "Adopt"}
+                        </button>
+                      }
+                    />
+                  );
+                })}
+              </ul>
+
+              <SectionHeading hint="Stock calm water with the Fish tool. Farmers net them when they grow full size and haul the catch to the Warehouse.">
+                Pond Fish Fry
+              </SectionHeading>
+              <ul className={grid}>
+                {FISH_SPECIES_LIST.map((species: FishSpecies) => {
+                  const fish = FISH_CATALOG[species];
+                  const owned = state.inventory.fishFry?.[species] ?? 0;
+                  return (
+                    <ShopCard
+                      key={species}
+                      accent={fish.accentColor}
+                      picture={<ItemPicture preview={{ kind: "fish", species }} alt={fish.name} />}
+                      title={fish.name}
+                      description={`Grows in ${formatGrow(fish.growSeconds)} · sells ${fish.sellPrice}c`}
+                      pills={
+                        <>
+                          <PricePill cost={fish.fryCost} coins={coins} />
+                          <StatPill>{owned} fry owned</StatPill>
+                        </>
+                      }
+                      actions={
+                        <>
+                          <button
+                            type="button"
+                            className={btn}
+                            disabled={coins < fish.fryCost}
+                            onClick={() => onAction({ type: "buy_fish_fry", species, quantity: 1 })}
+                          >
+                            Buy ×1
+                          </button>
+                          <button
+                            type="button"
+                            className={btnWheat}
+                            disabled={coins < fish.fryCost * 3}
+                            onClick={() => onAction({ type: "buy_fish_fry", species, quantity: 3 })}
+                          >
+                            Buy ×3
+                          </button>
+                        </>
+                      }
+                    />
+                  );
+                })}
+              </ul>
+
+              <SectionHeading>Warehouse Animal &amp; Fish Feed</SectionHeading>
+              <ShopCard
+                as="div"
+                picture={<ItemPicture preview={{ kind: "feed" }} alt="Warehouse Feed" />}
+                title="Feed sacks"
+                badges={<StatPill tone="jade">{feedOnHand} in Warehouse</StatPill>}
+                description="Farmers haul sacks to troughs, hungry animals, and pond fish."
+                actions={
+                  <>
                     <button
                       type="button"
-                      className={`${btn} bg-[var(--wheat)] shrink-0`}
-                      disabled={full || state.coins < companion.adoptCost}
-                      onClick={() => onAction({ type: "adopt_companion", species })}
+                      className={btnWheat}
+                      disabled={coins < FEED_BUNDLE_COST}
+                      onClick={() => onAction({ type: "buy_feed", quantity: FEED_BUNDLE_SIZE })}
                     >
-                      Adopt
+                      Buy {FEED_BUNDLE_SIZE} Feed · {FEED_BUNDLE_COST}c
                     </button>
-                  </article>
-                );
-              })}
-
-              <h3 className="pt-2 text-sm">Pond Fish Fry</h3>
-              <p className="text-[11px] text-[var(--ink-soft)]">
-                Stock calm water with the Fish tool. Farmers net them when they grow full size and haul the catch to the Warehouse.
-              </p>
-              {FISH_SPECIES_LIST.map((species: FishSpecies) => {
-                const fish = FISH_CATALOG[species];
-                const owned = state.inventory.fishFry?.[species] ?? 0;
-                return (
-                  <article
-                    key={species}
-                    className="flex items-center gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2"
-                    style={{ boxShadow: `inset 3px 0 0 ${fish.accentColor}` }}
-                  >
-                    <ItemPicture preview={{ kind: "fish", species }} alt={fish.name} />
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-sm">{fish.name}</p>
-                        <p className="text-[11px] text-[var(--ink-soft)]">
-                          {formatGrow(fish.growSeconds)} · sells {fish.sellPrice}c · {owned} fry owned · {fish.fryCost}c
-                        </p>
-                      </div>
-                      <div className="flex gap-1">
-                        <button
-                          type="button"
-                          className={btn}
-                          disabled={state.coins < fish.fryCost}
-                          onClick={() => onAction({ type: "buy_fish_fry", species, quantity: 1 })}
-                        >
-                          Buy ×1
-                        </button>
-                        <button
-                          type="button"
-                          className={btn}
-                          disabled={state.coins < fish.fryCost * 3}
-                          onClick={() => onAction({ type: "buy_fish_fry", species, quantity: 3 })}
-                        >
-                          Buy ×3
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
-
-              <div className="flex items-start gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-                <ItemPicture preview={{ kind: "feed" }} alt="Warehouse Feed" />
-                <div className="min-w-0 flex-1">
-                  <h3 className="text-sm">Warehouse Animal & Fish Feed</h3>
-                  <p className="text-[11px] text-[var(--ink-soft)]">
-                    {feedOnHand} feed in the Warehouse. Farmers haul sacks to troughs, hungry animals, and pond fish.
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  className={`${btn} bg-[var(--wheat)]`}
-                  disabled={state.coins < FEED_BUNDLE_COST}
-                  onClick={() => onAction({ type: "buy_feed", quantity: FEED_BUNDLE_SIZE })}
-                >
-                  Buy {FEED_BUNDLE_SIZE} Feed ({FEED_BUNDLE_COST}c)
-                </button>
-                <button
-                  type="button"
-                  className={btn}
-                  disabled={state.coins < feedPackCost}
-                  onClick={() => onAction({ type: "buy_feed", quantity: feedPackSize })}
-                >
-                  Buy {feedPackSize} Feed ({feedPackCost}c)
-                </button>
-              </div>
-              <div className="flex flex-col gap-1">
+                    <button
+                      type="button"
+                      className={btn}
+                      disabled={coins < feedPackCost}
+                      onClick={() => onAction({ type: "buy_feed", quantity: feedPackSize })}
+                    >
+                      Buy {feedPackSize} Feed · {feedPackCost}c
+                    </button>
+                  </>
+                }
+              />
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 {FEED_CROPS.map((cropId) => {
                   const owned = state.inventory.harvest[cropId] ?? 0;
                   return (
                     <button
                       key={cropId}
                       type="button"
-                      className={btn}
+                      className={`${btn} justify-start rounded-2xl text-left`}
                       disabled={owned < 1}
                       onClick={() => onAction({ type: "craft_feed", cropId })}
                     >
-                      Craft 3 Feed from 1 {CROP_CATALOG[cropId].name}
-                      {owned > 0 ? ` · ${owned} owned` : ""}
+                      <ItemPicture preview={{ kind: "harvest", id: cropId }} alt="" size={22} />
+                      <span className="min-w-0 flex-1">
+                        Craft 3 Feed from 1 {CROP_CATALOG[cropId].name}
+                        {owned > 0 ? <span className="font-normal text-[var(--ink-soft)]"> · {owned} owned</span> : ""}
+                      </span>
                     </button>
                   );
                 })}
@@ -476,10 +682,8 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
           )}
 
           {tab === "buildings" && (
-            <div className="flex flex-col gap-2">
-              <p className="rounded-2xl bg-[var(--parchment-deep)] px-3 py-2 text-sm text-[var(--ink)]">
-                You can also build directly from the Build group in the bottom bar!
-              </p>
+            <div className="flex flex-col gap-3">
+              <Notice>You can also build directly from the Build group in the bottom bar!</Notice>
               <GearList ids={BUILDING_IDS} state={state} onAction={onAction} />
             </div>
           )}
@@ -487,35 +691,50 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
           {tab === "machinery" && <GearList ids={EQUIPMENT_IDS} state={state} onAction={onAction} />}
 
           {tab === "expand" && (
-            <ul className="flex flex-col gap-2">
+            <ul className={grid}>
               {EXPAND_ORDER.map((id) => {
                 const parcel = PARCEL_CATALOG[id];
                 const unlocked = state.unlockedParcels.includes(id);
                 const bonus = Math.round(parcel.growthBonus * 100);
                 return (
-                  <li key={id} className="rounded-2xl bg-[var(--cream)] px-3 py-2" style={{ boxShadow: `inset 3px 0 0 ${parcel.accentColor}` }}>
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <p className="text-sm">{parcel.name}</p>
-                        <p className="text-[11px] text-[var(--ink-soft)]">
-                          {parcel.description}
-                          {bonus > 0 ? ` Perk: +${bonus}% growth.` : ""}
-                        </p>
-                      </div>
-                      {unlocked ? (
-                        <span className="rounded-full bg-[var(--jade)] px-2 py-1 text-[11px]">Unlocked</span>
+                  <ShopCard
+                    key={id}
+                    accent={parcel.accentColor}
+                    picture={
+                      <span
+                        className="inline-flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25"
+                        style={{ background: parcel.accentColor }}
+                        aria-hidden
+                      >
+                        <MapIcon className="h-6 w-6 text-[var(--cream)]" strokeWidth={2} />
+                      </span>
+                    }
+                    title={parcel.name}
+                    description={parcel.description}
+                    pills={
+                      <>
+                        {!unlocked && <PricePill cost={parcel.cost} coins={coins} />}
+                        {bonus > 0 && <StatPill tone="jade">Perk: +{bonus}% growth</StatPill>}
+                      </>
+                    }
+                    actions={
+                      unlocked ? (
+                        <StatPill tone="forest">
+                          <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden />
+                          Unlocked
+                        </StatPill>
                       ) : (
                         <button
                           type="button"
-                          className={`${btn} bg-[var(--wheat)]`}
-                          disabled={state.coins < parcel.cost}
+                          className={btnWheat}
+                          disabled={coins < parcel.cost}
                           onClick={() => onAction({ type: "buy_parcel", parcelId: id })}
                         >
-                          Unlock · {parcel.cost}c
+                          Unlock · {parcel.cost.toLocaleString()}c
                         </button>
-                      )}
-                    </div>
-                  </li>
+                      )
+                    }
+                  />
                 );
               })}
             </ul>
@@ -523,55 +742,52 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
 
           {tab === "farmers" && (
             <div className="flex flex-col gap-3">
-              <div>
-                <h3 className="pb-1 text-sm">Your crew</h3>
-                {state.farmers.length === 0 ? (
-                  <p className="text-sm text-[var(--ink-soft)]">The meadow is waiting for its first farmhand.</p>
-                ) : (
-                  <ul className="flex flex-col gap-2">
-                    {state.farmers.map((farmer) => (
-                      <li key={farmer.id} className="flex items-center gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-                        <ItemPicture preview={{ kind: "farmer", accentColor: farmer.accentColor }} alt={farmer.name} />
-                        <div>
-                          <p className="text-sm">{farmer.name}</p>
-                          <p className="text-[11px] text-[var(--ink-soft)]">{farmer.status?.trim() || "Tending the farm"}</p>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+              <SectionHeading hint={`${state.farmers.length} of ${MAX_FARMERS} farmhands on the crew`}>Your crew</SectionHeading>
+              {state.farmers.length === 0 ? (
+                <p className="text-sm text-[var(--ink-soft)]">The meadow is waiting for its first farmhand.</p>
+              ) : (
+                <ul className={grid}>
+                  {state.farmers.map((farmer) => (
+                    <ShopCard
+                      key={farmer.id}
+                      accent={farmer.accentColor}
+                      picture={<ItemPicture preview={{ kind: "farmer", accentColor: farmer.accentColor }} alt={farmer.name} size={40} />}
+                      title={farmer.name}
+                      description={farmer.status?.trim() || "Tending the farm"}
+                    />
+                  ))}
+                </ul>
+              )}
 
               {crewFull ? (
-                <p className="rounded-2xl bg-[var(--forest)] px-3 py-2 text-sm text-[var(--cream)]">
+                <p className="ink-card flex items-center gap-2 rounded-2xl bg-[var(--forest)]! px-3 py-2.5 text-sm font-semibold text-[var(--cream)]">
+                  <Users className="h-4 w-4" strokeWidth={2.25} aria-hidden />
                   Full Crew ({MAX_FARMERS}/{MAX_FARMERS})
                 </p>
               ) : (
                 nextFarmer &&
                 hireCost !== null && (
-                  <article
-                    className="rounded-2xl bg-[var(--cream)] px-3 py-3"
-                    style={{ boxShadow: `inset 3px 0 0 ${nextFarmer.accentColor}` }}
-                  >
-                    <div className="flex items-start gap-2">
-                      <ItemPicture preview={{ kind: "farmer", accentColor: nextFarmer.accentColor }} alt={nextFarmer.name} />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm">{nextFarmer.name}</p>
-                        <p className="text-[11px] text-[var(--ink-soft)]">{nextFarmer.bio}</p>
-                        <p className="pt-1 text-[11px] text-[var(--ink-soft)]">
-                          {hireCost === 0 ? "Ready to start" : `${hireCost.toLocaleString()}c to hire`}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        className={`${btn} bg-[var(--wheat)] shrink-0`}
-                        disabled={state.coins < hireCost}
-                        onClick={() => onAction({ type: "hire_farmer" })}
-                      >
-                        Hire {nextFarmer.name}
-                      </button>
-                    </div>
-                  </article>
+                  <>
+                    <SectionHeading>Ready to hire</SectionHeading>
+                    <ShopCard
+                      as="article"
+                      accent={nextFarmer.accentColor}
+                      picture={<ItemPicture preview={{ kind: "farmer", accentColor: nextFarmer.accentColor }} alt={nextFarmer.name} />}
+                      title={nextFarmer.name}
+                      description={nextFarmer.bio}
+                      pills={hireCost === 0 ? <StatPill tone="jade">Ready to start</StatPill> : <PricePill cost={hireCost} coins={coins} />}
+                      actions={
+                        <button
+                          type="button"
+                          className={btnWheat}
+                          disabled={coins < hireCost}
+                          onClick={() => onAction({ type: "hire_farmer" })}
+                        >
+                          Hire {nextFarmer.name}
+                        </button>
+                      }
+                    />
+                  </>
                 )
               )}
             </div>
@@ -592,35 +808,38 @@ function GearList({
   onAction: (action: PlayerAction) => void;
 }) {
   return (
-    <ul className="flex flex-col gap-2">
+    <ul className={grid}>
       {ids.map((id) => {
         const item = MACHINERY_CATALOG[id];
         const owned = state.inventory.machinery[id] ?? 0;
         return (
-          <li key={id} className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-            <ItemPicture preview={{ kind: "machinery", id }} alt={item.name} />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm">
-                {item.name}
-                {id === "warehouse" && (
-                  <span className="ml-2 rounded-full bg-[var(--wheat)] px-1.5 py-0.5 text-[10px] text-[var(--ink)]">
-                    Harvest drop-off & feed hub
-                  </span>
-                )}
-              </p>
-              <p className="text-[11px] text-[var(--ink-soft)]">
-                {item.cost}c · owned {owned} · {item.description}
-              </p>
-            </div>
-            <button
-              type="button"
-              className={btn}
-              disabled={state.coins < item.cost}
-              onClick={() => onAction({ type: "buy_machinery", machineryId: id })}
-            >
-              Buy
-            </button>
-          </li>
+          <ShopCard
+            key={id}
+            picture={<ItemPicture preview={{ kind: "machinery", id }} alt={item.name} />}
+            title={item.name}
+            badges={
+              id === "warehouse" ? (
+                <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Harvest drop-off &amp; feed hub</span>
+              ) : null
+            }
+            description={item.description}
+            pills={
+              <>
+                <PricePill cost={item.cost} coins={state.coins} />
+                <StatPill tone={owned > 0 ? "jade" : "neutral"}>owned {owned}</StatPill>
+              </>
+            }
+            actions={
+              <button
+                type="button"
+                className={btnWheat}
+                disabled={state.coins < item.cost}
+                onClick={() => onAction({ type: "buy_machinery", machineryId: id })}
+              >
+                Buy
+              </button>
+            }
+          />
         );
       })}
     </ul>
@@ -642,9 +861,9 @@ function SellGroup({
 }) {
   if (rows.length === 0) return null;
   return (
-    <div>
-      <h3 className="pb-1 text-sm">{title}</h3>
-      <ul className="flex flex-col gap-2">
+    <section className="flex flex-col gap-2">
+      <SectionHeading>{title}</SectionHeading>
+      <ul className={grid}>
         {rows.map((id) => {
           const item = HARVEST_ITEMS[id];
           const count = state.inventory.harvest[id] ?? 0;
@@ -654,61 +873,64 @@ function SellGroup({
           const heirloom = Math.max(0, Math.min(count, storedQuality?.heirloom ?? 0));
           const fine = Math.max(0, Math.min(count - heirloom, storedQuality?.fine ?? 0));
           const common = Math.max(0, count - fine - heirloom);
-          const priceBits: string[] = [];
-          if (common > 0 || (fine === 0 && heirloom === 0)) priceBits.push(`${price}c`);
-          if (fine > 0) priceBits.push(`Fine ${qualityUnitPrice(price, "fine")}c`);
-          if (heirloom > 0) priceBits.push(`Heirloom ${qualityUnitPrice(price, "heirloom")}c`);
+          const showCommon = common > 0 || (fine === 0 && heirloom === 0);
           return (
-            <li key={id} className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2">
-              <ItemPicture preview={{ kind: "harvest", id }} alt={item.name} />
-              <div className="min-w-0 flex-1">
-                <p className="text-sm">
+            <ShopCard
+              key={id}
+              picture={<ItemPicture preview={{ kind: "harvest", id }} alt={item.name} />}
+              title={
+                <>
                   {item.name}
-                  <span className="text-[var(--ink-soft)]"> · {count}</span>
-                  {item.kind === "fish" && (
-                    <span className="ml-2 rounded-full bg-[#5E9FA3] px-1.5 py-0.5 text-[10px] text-[var(--cream)]">Fish</span>
-                  )}
-                  {item.kind === "artisan" && (
-                    <span className="ml-2 rounded-full bg-[var(--wheat)] px-1.5 py-0.5 text-[10px] text-[var(--ink)]">Artisan</span>
+                  <span className="font-normal tabular-nums text-[var(--ink-soft)]"> ×{count}</span>
+                </>
+              }
+              badges={
+                <>
+                  {item.kind === "fish" && <span className={`${tag} bg-[#5E9FA3] text-[var(--cream)]`}>Fish</span>}
+                  {item.kind === "artisan" && <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Artisan</span>}
+                  {featured && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>}
+                  {festival && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>+35%</span>}
+                </>
+              }
+              description={festival ? "Festival price" : undefined}
+              pills={
+                <>
+                  {showCommon && (
+                    <StatPill>
+                      <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                      {price}c{fine === 0 && heirloom === 0 ? " each" : ""}
+                    </StatPill>
                   )}
                   {fine > 0 && (
-                    <span className="ml-1.5 rounded-full border border-[#d4b56a] bg-[#f8e7b8] px-1.5 py-0.5 text-[10px] text-[#7a5a1e]">
-                      Fine
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[#d4b56a] bg-[#f8e7b8] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#7a5a1e]">
+                      Fine ×{fine} · {qualityUnitPrice(price, "fine")}c
                     </span>
                   )}
                   {heirloom > 0 && (
-                    <span className="ml-1.5 rounded-full border border-[#c5963a] bg-[#f3d48a] px-1.5 py-0.5 text-[10px] text-[#6a4a12]">
-                      Heirloom
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[#c5963a] bg-[#f3d48a] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
+                      Heirloom ×{heirloom} · {qualityUnitPrice(price, "heirloom")}c
                     </span>
                   )}
-                  {featured && (
-                    <span className="ml-2 rounded-full bg-[var(--terracotta)] px-1.5 py-0.5 text-[10px] text-[var(--cream)]">1.35×</span>
-                  )}
-                  {festival && (
-                    <span className="ml-2 rounded-full bg-[var(--terracotta)] px-1.5 py-0.5 text-[10px] text-[var(--cream)]">+35%</span>
-                  )}
-                </p>
-                <p className="text-[11px] text-[var(--ink-soft)]">
-                  {fine === 0 && heirloom === 0 ? `${price}c each` : priceBits.join(" · ")}
-                  {festival ? " · festival price" : ""}
-                </p>
-              </div>
-              <div className="flex gap-1">
-                <button type="button" className={btn} onClick={() => onAction({ type: "sell_harvest", itemId: id, quantity: 1 })}>
-                  Sell 1
-                </button>
-                <button
-                  type="button"
-                  className={btn}
-                  onClick={() => onAction({ type: "sell_harvest", itemId: id, quantity: count })}
-                >
-                  Sell stack
-                </button>
-              </div>
-            </li>
+                </>
+              }
+              actions={
+                <>
+                  <button type="button" className={btn} onClick={() => onAction({ type: "sell_harvest", itemId: id, quantity: 1 })}>
+                    Sell 1
+                  </button>
+                  <button
+                    type="button"
+                    className={btnForest}
+                    onClick={() => onAction({ type: "sell_harvest", itemId: id, quantity: count })}
+                  >
+                    Sell stack
+                  </button>
+                </>
+              }
+            />
           );
         })}
       </ul>
-    </div>
+    </section>
   );
 }

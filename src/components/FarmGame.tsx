@@ -131,6 +131,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const [visitingFarmLabel, setVisitingFarmLabel] = useState<string | undefined>(undefined);
   const [welcomeBack, setWelcomeBack] = useState<WelcomeBackSummary | null>(null);
   const [cameraResetSignal, setCameraResetSignal] = useState(0);
+  const [cameraZoomSignal, setCameraZoomSignal] = useState<{ factor: number; seq: number } | null>(null);
   const [focusTargetSignal, setFocusTargetSignal] = useState<{
     x: number;
     z: number;
@@ -170,13 +171,22 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     soundscapeRef.current?.unlock();
   }, []);
 
-  const handleToolModeChange = useCallback((mode: ToolMode) => {
-    setToolMode(mode);
-    if (mode !== "none") {
-      setCarryingAnimalId(null);
-      setSelectedTarget(null);
-    }
+  const playUiClick = useCallback((kind: "tap" | "open" | "close" = "tap") => {
+    soundscapeRef.current?.unlock();
+    soundscapeRef.current?.playUiClick(kind);
   }, []);
+
+  const handleToolModeChange = useCallback(
+    (mode: ToolMode) => {
+      playUiClick(mode === "none" ? "close" : "tap");
+      setToolMode(mode);
+      if (mode !== "none") {
+        setCarryingAnimalId(null);
+        setSelectedTarget(null);
+      }
+    },
+    [playUiClick]
+  );
 
   const handleAction = useCallback(
     (action: PlayerAction) => {
@@ -642,8 +652,19 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   }, []);
 
   const handleCenterCamera = useCallback(() => {
+    playUiClick("tap");
     setCameraResetSignal((n) => n + 1);
-  }, []);
+  }, [playUiClick]);
+
+  const handleZoomIn = useCallback(() => {
+    playUiClick("tap");
+    setCameraZoomSignal((prev) => ({ factor: 0.78, seq: (prev?.seq ?? 0) + 1 }));
+  }, [playUiClick]);
+
+  const handleZoomOut = useCallback(() => {
+    playUiClick("tap");
+    setCameraZoomSignal((prev) => ({ factor: 1.28, seq: (prev?.seq ?? 0) + 1 }));
+  }, [playUiClick]);
 
   const handleFocusCoord = useCallback((x: number, z: number) => {
     setFocusTargetSignal((prev) => ({ x, z, seq: (prev?.seq ?? 0) + 1 }));
@@ -800,17 +821,23 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
   if (!ready) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#d8c69e] text-[#49332b]">
-        <div className="ink-panel rounded-2xl px-6 py-4 text-center">
-          <div className="font-serif-cozy text-xl font-semibold">Hearth Meadow</div>
-          <div className="mt-1 text-sm text-[#6e5549]">Waking the meadow…</div>
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#d8c69e] px-4 text-[#49332b]">
+        <div className="ink-sheet animate-pop-in w-full max-w-xs rounded-3xl px-6 py-5 text-center">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-[var(--ink-soft)]">
+            Organic Isometric Farm
+          </p>
+          <div className="font-serif-cozy mt-1 text-2xl font-semibold tracking-tight">Hearth Meadow</div>
+          <div className="mx-auto mt-3 h-1.5 w-32 overflow-hidden rounded-full bg-[var(--parchment-deep)]">
+            <div className="h-full w-2/3 animate-pulse rounded-full bg-[var(--forest)]" />
+          </div>
+          <div className="mt-2.5 text-xs text-[var(--ink-soft)]">Waking the meadow…</div>
         </div>
       </div>
     );
   }
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-[#d8c69e]">
+    <main className="relative h-[100dvh] w-full overflow-hidden bg-[#d8c69e]">
       <FarmCanvas
         stateRef={activeStateRef}
         toolMode={toolMode}
@@ -827,6 +854,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onAnimalDrop={handleAnimalDrop}
         onTileDragPaint={handleTileDragPaint}
         cameraResetSignal={cameraResetSignal}
+        cameraZoomSignal={cameraZoomSignal}
         focusTargetSignal={focusTargetSignal}
       />
 
@@ -856,6 +884,9 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onReturnHome={handleReturnHome}
         onPublishFarm={handlePublishFarm}
         onCenterCamera={handleCenterCamera}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        onUiClick={playUiClick}
         onFocusCoord={handleFocusCoord}
         welcomeBack={welcomeBack}
         onDismissWelcomeBack={() => setWelcomeBack(null)}

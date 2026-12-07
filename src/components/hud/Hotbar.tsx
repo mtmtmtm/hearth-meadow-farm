@@ -44,10 +44,13 @@ import {
   SprayCan,
   Sprout,
   Tractor,
+  Users,
   Warehouse,
+  X,
 } from "lucide-react";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { useEffect, useState } from "react";
+import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   cow: "Cow",
@@ -365,12 +368,6 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
   }
 }
 
-function crewLine(state: FarmState): string {
-  return state.farmers
-    .map((farmer) => `${farmer.name}: ${farmer.status?.trim() || "Tending the farm"}`)
-    .join(" · ");
-}
-
 function ownedOrCost(state: FarmState, id: MachineryId): string {
   const owned = state.inventory.machinery[id] ?? 0;
   if (owned > 0) return String(owned);
@@ -400,6 +397,142 @@ function GearThumb({ id }: { id: MachineryId }) {
         <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: item.accentColor }} />
       )}
     </span>
+  );
+}
+
+function CropThumb({ id }: { id: CropId }) {
+  const crop = CROP_CATALOG[id];
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      setUrl(getStyleBPreviewUrl({ kind: "crop", id }));
+    } catch {
+      setUrl(null);
+    }
+  }, [id]);
+  return (
+    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--ink)]/20 bg-[var(--parchment)]">
+      {url ? (
+        <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
+      ) : (
+        <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: crop.accentColor }} />
+      )}
+    </span>
+  );
+}
+
+function FishThumb({ species }: { species: FishSpecies }) {
+  const fish = FISH_CATALOG[species];
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      setUrl(getStyleBPreviewUrl({ kind: "fish", species }));
+    } catch {
+      setUrl(null);
+    }
+  }, [species]);
+  return (
+    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--ink)]/20 bg-[var(--parchment)]">
+      {url ? (
+        <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
+      ) : (
+        <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: fish.accentColor }} />
+      )}
+    </span>
+  );
+}
+
+function PaletteRow({ children }: { children: ReactNode }) {
+  return (
+    <div className="ink-panel no-scrollbar flex w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl px-1.5 py-1">
+      {children}
+    </div>
+  );
+}
+
+function PaletteLabel({ children }: { children: ReactNode }) {
+  return (
+    <span className="sticky left-0 z-10 shrink-0 bg-[var(--parchment)] px-1.5 py-1 text-[10px] font-semibold text-[var(--ink)]">
+      {children}
+    </span>
+  );
+}
+
+function ShopChip({ title, onClick }: { title: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      className="ink-btn touch-target shrink-0 whitespace-nowrap rounded-xl bg-[var(--wheat)] px-2.5 py-1.5 text-[10px] font-semibold"
+    >
+      Shop
+    </button>
+  );
+}
+
+function CountBadge({ active, children }: { active: boolean; children: ReactNode }) {
+  return (
+    <span
+      className={`tabular-nums whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] ${
+        active ? "bg-white/25 text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink-soft)]"
+      }`}
+    >
+      {children}
+    </span>
+  );
+}
+
+interface DockTool {
+  mode: ToolMode;
+  label: string;
+  shortcut: string;
+  key: string;
+  cost?: string;
+  icon: typeof Shovel;
+}
+
+function ToolFace({
+  tool,
+  active,
+  showKeys,
+  sizeClass,
+  onChoose,
+}: {
+  tool: DockTool;
+  active: boolean;
+  showKeys: boolean;
+  sizeClass: string;
+  onChoose: (mode: ToolMode) => void;
+}) {
+  const Icon = tool.icon;
+  const demolishing = active && tool.mode === "demolish";
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      title={active ? `${tool.label} · Done returns to pan` : tool.cost ? `${tool.label} · ${tool.cost}` : tool.label}
+      onClick={() => onChoose(tool.mode)}
+      className={`ink-btn flex shrink-0 flex-col items-center justify-center rounded-xl leading-tight ${sizeClass} ${
+        active ? "text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+      }`}
+      style={
+        demolishing
+          ? { background: "var(--terracotta)", color: "var(--cream)" }
+          : active
+            ? { background: "var(--forest)", color: "var(--cream)" }
+            : undefined
+      }
+    >
+      <Icon className="h-4 w-4" strokeWidth={2.25} />
+      <span className="whitespace-nowrap">{tool.label}</span>
+      {showKeys && (
+        <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
+          {tool.shortcut}
+          {tool.cost ? ` · ${tool.cost}` : ""}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -480,64 +613,118 @@ export function Hotbar({
     toolMode,
   ]);
 
+  const layout = useDeviceLayout();
+  const [crewOpen, setCrewOpen] = useState(false);
+  const crewRef = useRef<HTMLDivElement>(null);
+  const showKeys = !layout.isTouch && !layout.isMobile;
+  const toolSize = layout.isShortLandscape
+    ? "min-h-[34px] min-w-[40px] px-1 py-0.5 text-[9px]"
+    : layout.isTouch || layout.isMobile
+      ? "min-h-[46px] min-w-[46px] px-1.5 py-1 text-[10px]"
+      : "min-w-[2.85rem] px-1.5 py-1 text-[10px]";
+
+  useEffect(() => {
+    if (!crewOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!crewRef.current?.contains(event.target as Node)) setCrewOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [crewOpen]);
+
   const hoverText = hoveredTile ? describeHover(state, hoveredTile) : null;
-  const hint = isVisiting
-    ? "Water a thirsty crop · Pet an animal · Or click nothing and watch the stroll · Right-drag or WASD to pan · Scroll to zoom"
-    : "Click/Drag to plan · Right-click or Esc to deselect · Right-drag or WASD to pan · Scroll to zoom";
   const selectedSeed = CROP_CATALOG[selectedCrop];
   const selectedFry = FISH_CATALOG[selectedFish];
   const openSupply = onOpenSupply ?? onOpenShop;
   const openBuildings = onOpenBuildings ?? onOpenShop;
   const openMachinery = onOpenMachinery ?? onOpenShop;
-  const crew = state.farmers.length > 0 ? crewLine(state) : "";
   const planCount = state.plans.length;
+  const crewCount = state.farmers.length;
+  const activeTool = (isVisiting ? VISITOR_TOOLS : HOME_TOOLS).find((tool) => tool.mode === toolMode);
+  const ActiveIcon = activeTool?.icon;
 
   return (
     <div
-      className="pointer-events-auto relative mx-auto flex w-fit max-w-[96vw] flex-col items-center gap-1 pb-3"
+      className="pointer-events-auto relative mx-auto flex w-full max-w-[min(52rem,calc(100vw-5.5rem))] flex-col items-center gap-1.5 pb-1"
       onWheel={(event) => event.stopPropagation()}
     >
-      {crew && (
-        <div
-          className="flex max-w-[min(52rem,94vw)] flex-wrap items-center justify-center gap-1.5 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1 text-center text-[11px] leading-snug text-[var(--ink)] shadow-[0_2px_0_rgba(73,51,43,0.3)]"
-          title={crew}
-        >
-          <span>{crew}</span>
-          {!isVisiting && planCount > 0 && (
-            <>
-              <span className="rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
-                {planCount === 1 ? "1 plan queued" : `${planCount} plans queued`}
-              </span>
-              <button
-                type="button"
-                className="ink-btn rounded-full bg-[var(--cream)] px-2 py-0.5 text-[10px] leading-none"
-                onClick={() => onAction({ type: "clear_all_plans" })}
-              >
-                Clear
-              </button>
-            </>
+      {crewCount > 0 && (
+        <div className="relative" ref={crewRef}>
+          <div className="ink-pill flex items-center gap-1.5 rounded-full bg-[var(--wheat)] px-1.5 py-1 text-xs text-[var(--ink)]">
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 font-semibold"
+              aria-expanded={crewOpen}
+              onClick={() => setCrewOpen((open) => !open)}
+            >
+              <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
+              <span className="tabular-nums">{crewCount === 1 ? "1 Farmer" : `${crewCount} Farmers`}</span>
+            </button>
+            {!isVisiting && planCount > 0 && (
+              <>
+                <span className="tabular-nums rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] font-semibold text-[var(--cream)]">
+                  {planCount === 1 ? "1 queued" : `${planCount} queued`}
+                </span>
+                <button
+                  type="button"
+                  className="ink-btn touch-target rounded-full bg-[var(--cream)] px-2.5 py-1 text-[10px] font-semibold leading-none"
+                  onClick={() => onAction({ type: "clear_all_plans" })}
+                >
+                  Clear
+                </button>
+              </>
+            )}
+          </div>
+          {crewOpen && (
+            <div className="ink-sheet cozy-scroll absolute bottom-[calc(100%+0.4rem)] left-1/2 z-50 flex max-h-[min(16rem,42dvh)] w-[min(18rem,calc(100vw-1.5rem))] -translate-x-1/2 flex-col gap-1 overflow-y-auto rounded-2xl p-2">
+              {state.farmers.map((farmer) => (
+                <div key={farmer.id} className="ink-card flex items-start gap-2 rounded-xl px-2 py-1.5">
+                  <span
+                    className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--ink)]"
+                    style={{ background: farmer.accentColor }}
+                    aria-hidden
+                  />
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold">{farmer.name}</p>
+                    <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+                      {farmer.status?.trim() || "Tending the farm"}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}
-      {hoverText && (
-        <div className="ink-panel max-w-[min(42rem,92vw)] rounded-2xl px-3 py-1 text-center text-xs leading-snug">
+
+      {!layout.isTouch && hoverText && (
+        <div className="ink-panel line-clamp-2 max-w-[min(32rem,calc(100vw-1.5rem))] rounded-2xl px-3 py-1 text-center text-[11px] leading-snug">
           {hoverText}
         </div>
       )}
-      <p className="max-w-[92vw] truncate text-center text-[11px] text-[var(--ink-soft)]">{hint}</p>
+
+      {showKeys && toolMode === "none" && (
+        <p className="max-w-[min(36rem,calc(100vw-2rem))] truncate text-center text-[11px] text-[var(--ink-soft)]">
+          {isVisiting
+            ? "Right-click cancels · WASD or right-drag pans · scroll to zoom"
+            : "Right-click or Esc cancels · WASD or right-drag pans · 1–9 shortcuts"}
+        </p>
+      )}
 
       {!isVisiting && toolMode === "till" && (
-        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
-          <span className="shrink-0 px-1 text-[10px] font-semibold text-[var(--ink)]">
-            Field Crop Plan (hold & drag a range):
-          </span>
+        <PaletteRow>
+          <PaletteLabel>Field plan</PaletteLabel>
+          <ShopChip title="Buy seeds in the Shop" onClick={onOpenShop} />
           <button
             type="button"
             aria-pressed={selectedFieldCrop === "anything"}
             onClick={() => onSelectedFieldCropChange?.("anything")}
-            className={`ink-btn shrink-0 rounded-xl px-2 py-1 text-[10px] ${
-              selectedFieldCrop === "anything" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-            }`}
+            className="ink-btn inline-flex h-10 shrink-0 items-center rounded-xl px-2.5 text-[11px] font-medium"
+            style={
+              selectedFieldCrop === "anything"
+                ? { background: "var(--forest)", color: "var(--cream)" }
+                : { background: "var(--cream)" }
+            }
           >
             Anything
           </button>
@@ -551,24 +738,30 @@ export function Hotbar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectedFieldCropChange?.(id)}
-                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
-                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-                }`}
-                title={crop.description}
+                title={`${crop.description} · hold and drag a range`}
+                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
-                <span className="flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: crop.accentColor }} />
-                  {crop.name}
-                </span>
-                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{owned} owned</span>
+                <CropThumb id={id} />
+                <span className="whitespace-nowrap">{crop.name}</span>
+                <CountBadge active={active}>{owned} owned</CountBadge>
               </button>
             );
           })}
-        </div>
+        </PaletteRow>
       )}
 
       {!isVisiting && toolMode === "plant" && (
-        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
+        <PaletteRow>
+          <PaletteLabel>Seeds</PaletteLabel>
+          <ShopChip
+            title={
+              state.inventory.seeds[selectedCrop] > 0
+                ? `${selectedSeed.name} selected`
+                : `Buy ${selectedSeed.name} in the Shop · ${selectedSeed.seedCost}c`
+            }
+            onClick={onOpenShop}
+          />
           {CROP_IDS.map((id) => {
             const crop = CROP_CATALOG[id];
             const owned = state.inventory.seeds[id] ?? 0;
@@ -577,32 +770,34 @@ export function Hotbar({
               <button
                 key={id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onSelectedCropChange(id)}
-                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
-                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-                }`}
                 title={crop.description}
+                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
-                <span className="flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: crop.accentColor }} />
-                  {crop.name}
-                </span>
-                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
-                  {owned} owned · {crop.seedCost}c
-                </span>
+                <CropThumb id={id} />
+                <span className="whitespace-nowrap">{crop.name}</span>
+                <CountBadge active={active}>
+                  {owned} · {crop.seedCost}c
+                </CountBadge>
               </button>
             );
           })}
-          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={onOpenShop}>
-            {state.inventory.seeds[selectedCrop] > 0
-              ? `${selectedSeed.name} selected`
-              : `Buy ${selectedSeed.name} in the Shop · ${selectedSeed.seedCost}c`}
-          </button>
-        </div>
+        </PaletteRow>
       )}
 
       {!isVisiting && toolMode === "fish" && (
-        <div className="ink-panel cozy-scroll flex max-w-[94vw] items-center gap-1 overflow-x-auto rounded-2xl px-2 py-1.5">
+        <PaletteRow>
+          <PaletteLabel>Fry</PaletteLabel>
+          <ShopChip
+            title={
+              (state.inventory.fishFry?.[selectedFish] ?? 0) > 0
+                ? `${selectedFry.name} selected`
+                : `Buy ${selectedFry.name} fry in the Shop · ${selectedFry.fryCost}c`
+            }
+            onClick={openSupply}
+          />
           {FISH_SPECIES_LIST.map((species) => {
             const fish = FISH_CATALOG[species];
             const owned = state.inventory.fishFry?.[species] ?? 0;
@@ -611,33 +806,27 @@ export function Hotbar({
               <button
                 key={species}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onSelectedFishChange(species)}
-                className={`ink-btn flex shrink-0 flex-col rounded-xl px-2 py-1 text-left text-[10px] ${
-                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-                }`}
                 title={fish.description}
+                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
-                <span className="flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full border border-[var(--ink)]" style={{ background: fish.accentColor }} />
-                  {fish.name}
-                </span>
-                <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
-                  {owned} fry · {fish.fryCost}c
-                </span>
+                <FishThumb species={species} />
+                <span className="whitespace-nowrap">{fish.name}</span>
+                <CountBadge active={active}>
+                  {owned} · {fish.fryCost}c
+                </CountBadge>
               </button>
             );
           })}
-          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={openSupply}>
-            {(state.inventory.fishFry?.[selectedFish] ?? 0) > 0
-              ? `${selectedFry.name} selected`
-              : `Buy ${selectedFry.name} fry in the Shop · ${selectedFry.fryCost}c`}
-          </button>
-        </div>
+        </PaletteRow>
       )}
 
       {!isVisiting && toolMode === "building" && (
-        <div className="ink-panel flex max-w-[min(48rem,94vw)] flex-wrap items-center gap-1 rounded-2xl px-2 py-1.5">
-          <span className="px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">Buildings</span>
+        <PaletteRow>
+          <PaletteLabel>Buildings</PaletteLabel>
+          <ShopChip title="Buy buildings in the Shop" onClick={openBuildings} />
           {BUILDING_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
@@ -650,29 +839,22 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "building") onToolModeChange("building");
                 }}
-                className={`ink-btn flex max-w-[11rem] items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[10px] leading-tight ${
-                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-                }`}
+                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
                 <GearThumb id={id} />
-                <span className="min-w-0">
-                  <span className="block truncate">{item.name}</span>
-                  <span className={`block ${active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}`}>
-                    {ownedOrCost(state, id)}
-                  </span>
-                </span>
+                <span className="whitespace-nowrap">{item.name}</span>
+                <CountBadge active={active}>{ownedOrCost(state, id)}</CountBadge>
               </button>
             );
           })}
-          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={openBuildings}>
-            Buy in Shop
-          </button>
-        </div>
+        </PaletteRow>
       )}
 
       {!isVisiting && toolMode === "machinery" && (
-        <div className="ink-panel flex max-w-[min(48rem,94vw)] flex-wrap items-center gap-1 rounded-2xl px-2 py-1.5">
-          <span className="px-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">Machinery</span>
+        <PaletteRow>
+          <PaletteLabel>Machinery</PaletteLabel>
+          <ShopChip title="Buy machinery in the Shop" onClick={openMachinery} />
           {EQUIPMENT_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
@@ -685,84 +867,76 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "machinery") onToolModeChange("machinery");
                 }}
-                className={`ink-btn flex max-w-[11rem] items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[10px] leading-tight ${
-                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)]"
-                }`}
+                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
                 <GearThumb id={id} />
-                <span className="min-w-0">
-                  <span className="block truncate">{item.name}</span>
-                  <span className={`block ${active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}`}>
-                    {ownedOrCost(state, id)}
-                  </span>
-                </span>
+                <span className="whitespace-nowrap">{item.name}</span>
+                <CountBadge active={active}>{ownedOrCost(state, id)}</CountBadge>
               </button>
             );
           })}
-          <button type="button" className="ink-btn shrink-0 rounded-xl bg-[var(--wheat)] px-2 py-1 text-[10px]" onClick={openMachinery}>
-            Buy in Shop
+        </PaletteRow>
+      )}
+
+      {toolMode !== "none" && (
+        <div
+          className="ink-panel flex w-full items-center gap-2 rounded-full px-2 py-1 text-xs"
+          style={toolMode === "demolish" ? { borderColor: "var(--terracotta)" } : undefined}
+          role="status"
+        >
+          {ActiveIcon && <ActiveIcon className="h-4 w-4 shrink-0" strokeWidth={2.25} />}
+          <span className="shrink-0 font-semibold">{activeTool?.label ?? "Tool"}</span>
+          <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--ink-soft)]">
+            {layout.isTouch || layout.isMobile ? "Tap or drag the meadow" : "Click or drag · right-click cancels"}
+          </span>
+          <button
+            type="button"
+            onClick={() => onToolModeChange("none")}
+            className="ink-btn touch-target ml-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-3 py-1 text-xs font-semibold"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={2.5} />
+            Done
           </button>
         </div>
       )}
 
-      <div className="ink-panel cozy-scroll flex max-w-full flex-nowrap items-stretch overflow-x-auto rounded-2xl px-1 py-1">
+      <div
+        className="ink-panel no-scrollbar flex w-full flex-nowrap items-stretch overflow-x-auto rounded-2xl px-1 py-1"
+        role="toolbar"
+        aria-label="Farm tools"
+      >
         {isVisiting
-          ? VISITOR_TOOLS.map((tool) => {
-              const Icon = tool.icon;
-              const active = toolMode === tool.mode;
-              return (
-                <button
-                  key={tool.mode}
-                  type="button"
-                  aria-pressed={active}
-                  title={active ? `${tool.label} · click to deselect` : tool.label}
-                  onClick={() => chooseTool(tool.mode)}
-                  className={`ink-btn flex min-w-[3rem] flex-col items-center rounded-xl px-2 py-1 text-[10px] leading-tight ${
-                    active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
-                  }`}
-                >
-                  <Icon className="h-4 w-4" strokeWidth={2.25} />
-                  <span>{tool.label}</span>
-                  <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>{tool.shortcut}</span>
-                </button>
-              );
-            })
+          ? VISITOR_TOOLS.map((tool) => (
+              <ToolFace
+                key={tool.mode}
+                tool={tool}
+                active={toolMode === tool.mode}
+                showKeys={showKeys}
+                sizeClass={toolSize}
+                onChoose={chooseTool}
+              />
+            ))
           : TOOL_GROUPS.map((group, index) => (
               <div key={group.id} className="flex shrink-0 items-stretch">
                 {index > 0 && <GroupRule />}
-                <div className="flex flex-col items-center px-0.5">
-                  <span className="pb-0.5 text-[8px] font-semibold uppercase leading-none tracking-[0.16em] text-[var(--ink-soft)]">
-                    {group.label}
-                  </span>
+                <div className="flex flex-col items-center justify-center px-0.5">
+                  {!layout.isMobile && !layout.isShortLandscape && (
+                    <span className="pb-0.5 text-[8px] font-semibold uppercase leading-none tracking-[0.16em] text-[var(--ink-soft)]">
+                      {group.label}
+                    </span>
+                  )}
                   <div className="flex gap-0.5">
-                    {group.tools.map((tool) => {
-                      const Icon = tool.icon;
-                      const active = toolMode === tool.mode;
-                      const demolishing = active && tool.mode === "demolish";
-                      return (
-                        <button
-                          key={tool.mode}
-                          type="button"
-                          aria-pressed={active}
-                          title={active ? `${tool.label} · click to deselect` : tool.label}
-                          onClick={() => chooseTool(tool.mode)}
-                          className={`ink-btn flex min-w-[2.85rem] flex-col items-center rounded-xl px-1.5 py-1 text-[10px] leading-tight ${
-                            demolishing
-                              ? "bg-[var(--terracotta)] text-[var(--cream)]"
-                              : active
-                                ? "bg-[var(--forest)] text-[var(--cream)]"
-                                : "bg-[var(--cream)] text-[var(--ink)]"
-                          }`}
-                        >
-                          <Icon className="h-4 w-4" strokeWidth={2.25} />
-                          <span>{tool.label}</span>
-                          <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
-                            {tool.shortcut}
-                            {tool.cost ? ` · ${tool.cost}` : ""}
-                          </span>
-                        </button>
-                      );
-                    })}
+                    {group.tools.map((tool) => (
+                      <ToolFace
+                        key={tool.mode}
+                        tool={tool}
+                        active={toolMode === tool.mode}
+                        showKeys={showKeys}
+                        sizeClass={toolSize}
+                        onChoose={chooseTool}
+                      />
+                    ))}
                   </div>
                 </div>
               </div>

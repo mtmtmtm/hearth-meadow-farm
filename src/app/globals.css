@@ -3,66 +3,229 @@
 :root {
   --ink: #49332b;
   --ink-soft: #6e5549;
+  --ink-muted: #8b7061;
   --parchment: #f6ecd7;
   --parchment-deep: #ead9b7;
+  --parchment-warm: #f2e1be;
   --wheat: #e6a83a;
+  --wheat-soft: #f5d88f;
   --forest: #355137;
+  --forest-soft: #4e7350;
   --terracotta: #b84b3d;
+  --terracotta-soft: #e9c9be;
   --jade: #6faaa0;
   --cream: #fff9eb;
+  --shadow-ink: rgba(73, 51, 43, 0.28);
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
 
-* {
-  box-sizing: border-box;
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: #d8c69e;
+    color: var(--ink);
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, -apple-system, sans-serif;
+    text-size-adjust: 100%;
+  }
 }
 
-html,
-body {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  background: #d8c69e;
-  color: var(--ink);
-  font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+@layer components {
+  .font-serif-cozy {
+    font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+  }
+
+  .font-ui {
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Safe-area spacing utilities for notched phones and tablets */
+  .safe-top {
+    padding-top: max(0.5rem, var(--safe-top));
+  }
+
+  .safe-bottom {
+    padding-bottom: max(0.5rem, var(--safe-bottom));
+  }
+
+  .safe-x {
+    padding-left: max(0.5rem, var(--safe-left));
+    padding-right: max(0.5rem, var(--safe-right));
+  }
+
+  /* Style B — Hand-Inked Cozy Indie Surfaces */
+  .ink-panel {
+    background: rgba(246, 236, 215, 0.94);
+    border: 2px solid var(--ink);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 252, 242, 0.8),
+      0 3px 0 rgba(73, 51, 43, 0.28),
+      0 10px 24px rgba(73, 51, 43, 0.16);
+    backdrop-filter: blur(8px);
+  }
+
+  .ink-card {
+    background: rgba(255, 249, 235, 0.92);
+    border: 1.5px solid rgba(73, 51, 43, 0.34);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.72),
+      0 2px 0 rgba(73, 51, 43, 0.14);
+  }
+
+  .ink-sheet {
+    background: linear-gradient(180deg, rgba(250, 242, 224, 0.98) 0%, rgba(244, 232, 206, 0.97) 100%);
+    border: 2px solid var(--ink);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 252, 242, 0.88),
+      0 4px 0 rgba(73, 51, 43, 0.3),
+      0 18px 42px rgba(73, 51, 43, 0.24);
+    backdrop-filter: blur(10px);
+  }
+
+  .ink-pill {
+    border: 1.75px solid var(--ink);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      0 2px 0 rgba(73, 51, 43, 0.26);
+  }
+
+  .ink-btn {
+    border: 1.8px solid var(--ink);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.48),
+      0 2px 0 rgba(73, 51, 43, 0.3);
+    transition:
+      transform 100ms ease,
+      background-color 120ms ease,
+      box-shadow 100ms ease,
+      opacity 120ms ease;
+    touch-action: manipulation;
+  }
+
+  .ink-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      0 3px 0 rgba(73, 51, 43, 0.34);
+  }
+
+  .ink-btn:active:not(:disabled) {
+    transform: translateY(1px);
+    box-shadow: 0 1px 0 rgba(73, 51, 43, 0.28);
+  }
+
+  .ink-btn:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2.5px solid var(--forest);
+    outline-offset: 2px;
+  }
+
+  /* Tactile touch target comfort on touch devices */
+  @media (pointer: coarse) {
+    .touch-target {
+      min-width: 42px;
+      min-height: 42px;
+    }
+  }
+
+  /* Custom subtle scrollbars for drawers */
+  .cozy-scroll {
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(73, 51, 43, 0.32) transparent;
+  }
+
+  .cozy-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .cozy-scroll::-webkit-scrollbar-thumb {
+    background: rgba(73, 51, 43, 0.32);
+    border-radius: 99px;
+  }
+
+  .cozy-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .animate-sheet-in {
+    animation: sheet-in 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .animate-pop-in {
+    animation: pop-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 }
 
-.font-serif-cozy {
-  font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+/* Subtle Style B storybook transitions */
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
-.ink-panel {
-  background: rgba(246, 236, 215, 0.92);
-  border: 2px solid var(--ink);
-  box-shadow: 0 3px 0 rgba(73, 51, 43, 0.28), 0 8px 20px rgba(73, 51, 43, 0.14);
-  backdrop-filter: blur(6px);
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
-.ink-btn {
-  border: 1.8px solid var(--ink);
-  box-shadow: 0 2px 0 rgba(73, 51, 43, 0.3);
-  transition: transform 100ms ease, background-color 120ms ease, box-shadow 100ms ease;
+@keyframes fence-gap-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(184, 75, 61, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(184, 75, 61, 0);
+  }
 }
 
-.ink-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 3px 0 rgba(73, 51, 43, 0.34);
-}
-
-.ink-btn:active:not(:disabled) {
-  transform: translateY(1px);
-  box-shadow: 0 1px 0 rgba(73, 51, 43, 0.28);
-}
-
-/* Custom subtle scrollbars for drawers */
-.cozy-scroll::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-.cozy-scroll::-webkit-scrollbar-thumb {
-  background: rgba(73, 51, 43, 0.32);
-  border-radius: 99px;
-}
-.cozy-scroll::-webkit-scrollbar-track {
-  background: transparent;
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-in,
+  .animate-pop-in {
+    animation: none !important;
+  }
+  .ink-btn {
+    transition: none !important;
+  }
 }

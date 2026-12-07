@@ -1,10 +1,24 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Hearth Meadow · Organic Isometric Farm",
   description:
-    "A cozy hand-inked 2D-in-3D isometric farm simulation with living weather, grazing herds, closed-fence pastures, offline crop growth, and neighbor visits.",
+    "A cozy hand-inked 2D-in-3D isometric farm simulation with living seasons, artisan workshops, grazing herds, offline crop growth, and neighbor visits.",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "Hearth Meadow",
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
+  userScalable: false,
+  viewportFit: "cover",
+  themeColor: "#d8c69e",
 };
 
 export default function RootLayout({

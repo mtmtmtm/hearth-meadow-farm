@@ -35,6 +35,9 @@ export interface FarmSceneOptions {
 
 const CENTER = WORLD_SIZE / 2;
 const DIAGONAL = new THREE.Vector3(1, 1.05, 1).normalize().multiplyScalar(90);
+const CAMERA_TILT = DIAGONAL.y / DIAGONAL.length();
+// Frame the farmhouse roof, starter pen and pond together.
+const HOME_CENTER = new THREE.Vector3(17.5, 0, 15.5);
 const DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 const PAINT_TOOLS = new Set<ToolMode>(["till", "plant", "water", "harvest", "fish", "fence", "spray", "demolish"]);
 const CARRY_ART: Record<(typeof HARVEST_ITEMS)[keyof typeof HARVEST_ITEMS]["kind"], CarryKind> = {
@@ -56,8 +59,8 @@ const DEFAULT_FISH: FishSpecies = "carp";
 const FISH_SURFACE_HEIGHT = .032;
 const CAMERA_KEYS = new Set(["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
 const RIGHT_DRAG_THRESHOLD = 6;
-const ANIMAL_DRAG_THRESHOLD = 8;
-const PAINT_DRAG_THRESHOLD_SQUARED = 28;
+const MOUSE_DRAG_THRESHOLD = 7;
+const TOUCH_DRAG_THRESHOLD = 9;
 const MAX_PAINT_SIDE = 12;
 const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
   barn: .023, warehouse: .021, coop: .020, fishing_booth: .020, windmill: .025,
@@ -772,7 +775,6 @@ interface Drag {
   tile: Pick | null;
   moved: boolean;
   paint?: PaintDrag;
-  animalId?: string;
 }
 
 function growthStage(growth: number): GrowthStage {
@@ -911,6 +913,8 @@ export class FarmScene {
   private readonly eventAmount = { rainbow_bloom: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0 };
   private readonly pondRipples: (TilePoint & { mesh: ArtMesh; phase: number })[] = [];
   private readonly pointerPositions = new Map<number, THREE.Vector2>();
+  private readonly touchPointers = new Set<number>();
+  private readonly panVelocity = new THREE.Vector2();
   private readonly cameraKeys = new Set<string>();
   private readonly paintTiles: TilePoint[] = [];
   private readonly paintMarks: ArtMesh[] = [];
@@ -950,6 +954,8 @@ export class FarmScene {
   private drag: Drag | null = null;
   private rightDrag: { id: number; start: THREE.Vector2 } | null = null;
   private panning = false;
+  private touchPan = false;
+  private lastPanTime = 0;
   private width = 1;
   private height = 1;
   private span = 18;
@@ -1028,11 +1034,21 @@ export class FarmScene {
   }
 
   resize() {
+    const previousHomeSpan = this.homeSpan();
+    const firstResize = this.width === 1 && this.height === 1;
     this.width = Math.max(1, this.container.clientWidth);
     this.height = Math.max(1, this.container.clientHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.renderer.getPixelRatio() !== pixelRatio) this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(this.width, this.height, false);
-    this.targetSpan = this.clampSpan(this.targetSpan);
+    if (firstResize) {
+      this.resetCamera();
+      this.center.copy(this.target);
+      this.span = this.targetSpan;
+    } else {
+      this.targetSpan = this.clampSpan(this.targetSpan * this.homeSpan() / previousHomeSpan);
+      this.span = this.clampSpan(this.span);
+    }
     this.placeCamera();
   }
 
@@ -1041,8 +1057,13 @@ export class FarmScene {
   }
 
   resetCamera() {
-    this.target.set(CENTER, 0, CENTER);
-    this.targetSpan = this.clampSpan(18);
+    this.panVelocity.set(0, 0);
+    this.target.copy(HOME_CENTER);
+    this.targetSpan = this.homeSpan();
+  }
+
+  zoomBy(factor: number) {
+    if (Number.isFinite(factor) && factor > 0) this.targetSpan = this.clampSpan(this.targetSpan * factor);
   }
 
   setHoveredTile(tile: TilePoint | null) {
@@ -1050,7 +1071,14 @@ export class FarmScene {
   }
 
   private clampSpan(span: number) {
-    return clamp(span, 6.5, Math.max(39, 55 * this.height / this.width));
+    const aspect = this.width / this.height;
+    const worldDiagonal = WORLD_SIZE * Math.SQRT2;
+    return clamp(span, Math.max(5.5, 5 / aspect),
+      Math.max(worldDiagonal * CAMERA_TILT + 8, (worldDiagonal + 6) / aspect));
+  }
+
+  private homeSpan() {
+    return this.clampSpan(Math.max(17, 16 * this.height / this.width));
   }
 
   private placeCamera() {
@@ -2853,9 +2881,14 @@ export class FarmScene {
       this.lastWorldUpdate = this.elapsed;
     }
 
-    this.span = damp(this.span, this.targetSpan, 12, dt);
+    const cameraResponse = this.panning ? 21 : 12;
+    this.span = damp(this.span, this.targetSpan, cameraResponse, dt);
+    if (!this.panning && this.panVelocity.lengthSq() > 4) {
+      this.pan(this.panVelocity.x * dt, this.panVelocity.y * dt);
+      this.panVelocity.multiplyScalar(Math.exp(-dt * 9));
+    }
     this.panWithKeys(dt);
-    this.center.lerp(this.target, 1 - Math.exp(-dt * (this.panning ? 21 : 7.4)));
+    this.center.lerp(this.target, 1 - Math.exp(-dt * cameraResponse));
     this.placeCamera();
     this.animateLight(state, dt, t);
     this.animateTiles(state, t, dt);
@@ -2901,7 +2934,7 @@ export class FarmScene {
     return false;
   }
 
-  private pick(clientX: number, clientY: number, actors = true): Pick | null {
+  private pick(clientX: number, clientY: number, actors = true, touch = false): Pick | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) return null;
     this.cursor.set(2 * (clientX - rect.left) / rect.width - 1, -2 * (clientY - rect.top) / rect.height + 1);
@@ -2918,7 +2951,7 @@ export class FarmScene {
       for (const hit of this.raycaster.intersectObjects(hitboxes, false)) {
         if (ground && hit.distance > ground.distance + .06) break;
         if (this.merchant && hit.object === this.merchant.mesh && state.merchantCart) {
-          if (this.hitAlpha(this.merchant.art, hit.uv, 3)) {
+          if (this.hitAlpha(this.merchant.art, hit.uv, touch ? 16 : 3)) {
             const { x, z } = state.merchantCart;
             return { tile: { x, z }, merchantClicked: true };
           }
@@ -2927,7 +2960,7 @@ export class FarmScene {
         const { farmerId, animalId, companionId } = hit.object.userData as ActorPick;
         const entry = farmerId ? this.farmers.get(farmerId)
           : companionId ? this.companionArt.get(companionId) : this.animalArt.get(animalId ?? "");
-        if (!entry || !this.hitAlpha(entry.figure.art, hit.uv, farmerId ? 6 : companionId ? 4 : 0)) continue;
+        if (!entry || !this.hitAlpha(entry.figure.art, hit.uv, touch ? 16 : farmerId ? 6 : companionId ? 4 : 0)) continue;
         const actor = farmerId ? state.farmers?.find(item => item.id === farmerId)
           : companionId ? state.companions?.find(item => item.id === companionId)
             : state.animals.find(item => item.id === animalId);
@@ -2942,18 +2975,14 @@ export class FarmScene {
     return inBounds(x, z) && getTile(state, x, z) ? { tile: { x, z } } : null;
   }
 
-  private canDragAnimal() {
-    return this.options.getTool() === "none" && !this.options.isVisiting();
-  }
-
   private carriedAnimalId() {
     if (this.options.isVisiting()) return null;
-    return this.options.carryingAnimalId ?? (this.drag?.moved && this.canDragAnimal() ? this.drag.animalId ?? null : null);
+    return this.options.carryingAnimalId ?? null;
   }
 
-  private updateDragDistance(drag: Drag, position: THREE.Vector2) {
-    const distance = drag.start.distanceToSquared(position);
-    drag.moved ||= drag.animalId ? distance >= ANIMAL_DRAG_THRESHOLD ** 2 : distance > PAINT_DRAG_THRESHOLD_SQUARED;
+  private updateDragDistance(drag: Drag, event: PointerEvent) {
+    const threshold = event.pointerType === "touch" ? TOUCH_DRAG_THRESHOLD : MOUSE_DRAG_THRESHOLD;
+    drag.moved ||= Math.hypot(event.clientX - drag.start.x, event.clientY - drag.start.y) >= threshold;
   }
 
   private notifyHover(tile: TilePoint | null) {
@@ -2964,11 +2993,26 @@ export class FarmScene {
     this.options.onHoverTile(tile);
   }
 
-  private pan(dx: number, dy: number) {
-    const scale = this.span / this.height / Math.SQRT2;
-    const tilt = DIAGONAL.y / DIAGONAL.length();
-    const vertical = dy * scale / tilt;
-    this.focusOn(this.target.x - dx * scale - vertical, this.target.z + dx * scale - vertical);
+  private pan(dx: number, dy: number, span = this.targetSpan) {
+    const scale = span / this.height / Math.SQRT2;
+    const vertical = dy * scale / CAMERA_TILT;
+    this.panTo(this.target.x - dx * scale - vertical, this.target.z + dx * scale - vertical);
+  }
+
+  private panTo(x: number, z: number) {
+    // Limit travel on each projected axis as more of the meadow comes into view.
+    const horizontalLimit = Math.max(CENTER / 4, CENTER - this.targetSpan * this.width / this.height * Math.SQRT1_2 / 4);
+    const depthLimit = Math.max(CENTER / 4, CENTER - this.targetSpan * Math.SQRT1_2 / CAMERA_TILT / 4);
+    const across = clamp((x - z) / 2, -horizontalLimit, horizontalLimit);
+    const depth = clamp((x + z) / 2 - CENTER, -depthLimit, depthLimit);
+    this.focusOn(CENTER + depth + across, CENTER + depth - across);
+  }
+
+  private zoomAt(clientX: number, clientY: number, factor: number) {
+    const previous = this.targetSpan;
+    this.zoomBy(factor);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pan(clientX - rect.left - rect.width / 2, clientY - rect.top - rect.height / 2, this.targetSpan - previous);
   }
 
   private panWithKeys(dt: number) {
@@ -2979,7 +3023,7 @@ export class FarmScene {
     const length = Math.hypot(horizontal, vertical);
     if (!length) return;
     const step = this.span * .64 * Math.SQRT1_2 * dt / length;
-    this.focusOn(this.target.x + (vertical + horizontal) * step, this.target.z + (vertical - horizontal) * step);
+    this.panTo(this.target.x + (vertical + horizontal) * step, this.target.z + (vertical - horizontal) * step);
   }
 
   private paintTo(paint: PaintDrag, tile: TilePoint | null) {
@@ -3034,8 +3078,15 @@ export class FarmScene {
     canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
     canvas.addEventListener("pointerdown", event => {
       if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
+      const touch = event.pointerType === "touch";
       const position = new THREE.Vector2(event.clientX, event.clientY);
       this.pointerPositions.set(event.pointerId, position);
+      if (touch) {
+        this.touchPointers.add(event.pointerId);
+        this.pointerOver = false;
+      }
+      this.panVelocity.set(0, 0);
+      this.touchPan = false;
       canvas.setPointerCapture(event.pointerId);
       if (event.button === 2 && this.pointerPositions.size === 1) {
         event.preventDefault();
@@ -3048,18 +3099,20 @@ export class FarmScene {
       } else {
         const carrying = this.carriedAnimalId();
         const tool = this.options.getTool();
-        const picked = this.pick(event.clientX, event.clientY, !carrying && tool !== "fish");
-        const animalId = !carrying && this.canDragAnimal() ? picked?.animalId : undefined;
+        const picked = this.pick(event.clientX, event.clientY, !carrying && tool !== "fish", touch);
         const anchor = !carrying && this.canPaint(tool) ? this.pick(event.clientX, event.clientY, false)?.tile : undefined;
         this.drag = { id: event.pointerId, start: position.clone(), moved: false, tile: picked,
-          paint: anchor ? { anchor, end: anchor, tool, crossedTile: false } : undefined,
-          animalId };
+          paint: anchor ? { anchor, end: anchor, tool, crossedTile: false } : undefined };
         if (carrying) this.notifyHover(picked?.tile ?? null);
       }
     }, { signal });
 
     canvas.addEventListener("pointermove", event => {
       const previous = this.pointerPositions.get(event.pointerId);
+      const touch = event.pointerType === "touch";
+      if (touch && !previous) return;
+      const drag = this.drag?.id === event.pointerId ? this.drag : null;
+      if (drag) this.updateDragDistance(drag, event);
       if (previous) {
         let panFrom = previous;
         const right = this.rightDrag;
@@ -3068,45 +3121,65 @@ export class FarmScene {
           panFrom = right.start;
           startPan();
         }
+        if (!this.panning && drag?.moved && this.options.getTool() === "none" && !this.carriedAnimalId()) {
+          panFrom = drag.start;
+          startPan();
+          this.touchPan = touch;
+          this.lastPanTime = event.timeStamp;
+        }
         if (this.panning) {
-          this.pan((event.clientX - panFrom.x) / this.pointerPositions.size, (event.clientY - panFrom.y) / this.pointerPositions.size);
-          if (event.pointerType === "touch" && this.pointerPositions.size === 2) {
-            const other = Array.from(this.pointerPositions.values()).find(point => point !== previous);
-            if (other) {
-              const before = previous.distanceTo(other);
-              const after = Math.hypot(event.clientX - other.x, event.clientY - other.y);
-              if (before > 16 && after > 16) this.targetSpan = this.clampSpan(this.targetSpan * before / after);
+          const dx = event.clientX - panFrom.x, dy = event.clientY - panFrom.y;
+          if (touch && this.touchPointers.size === 2) {
+            const otherId = [...this.touchPointers].find(id => id !== event.pointerId)!;
+            const other = this.pointerPositions.get(otherId)!;
+            const before = previous.distanceTo(other);
+            const after = Math.hypot(event.clientX - other.x, event.clientY - other.y);
+            if (before >= 16 && after >= 16) {
+              this.zoomAt((previous.x + other.x) / 2, (previous.y + other.y) / 2, before / after);
+            }
+            this.pan(dx / 2, dy / 2);
+          } else if (this.pointerPositions.size === 1) {
+            this.pan(dx, dy);
+            if (this.touchPan) {
+              const seconds = Math.max(.016, (event.timeStamp - this.lastPanTime) / 1000);
+              this.panVelocity.lerp(this.cursor.set(clamp(dx / seconds, -750, 750), clamp(dy / seconds, -750, 750)), .4);
+              this.lastPanTime = event.timeStamp;
             }
           }
         }
         previous.set(event.clientX, event.clientY);
       }
-      this.pointerOver = event.pointerType !== "touch";
+      this.pointerOver = !touch;
       this.pointer.set(event.clientX, event.clientY);
       if (this.panning) return;
-      const drag = this.drag?.id === event.pointerId ? this.drag : null;
-      if (drag) this.updateDragDistance(drag, this.pointer);
       const carrying = this.carriedAnimalId();
       const tool = this.options.getTool();
       const paint = drag?.paint;
       const isPaint = paint && !carrying && paint.tool === tool && this.canPaint(tool);
-      const picked = this.pick(event.clientX, event.clientY, !carrying && !isPaint && tool !== "fish");
+      const picked = this.pick(event.clientX, event.clientY, !carrying && !isPaint && tool !== "fish", touch);
       this.notifyHover(picked?.tile ?? null);
       canvas.style.cursor = picked ? (carrying ? "grabbing" : "crosshair") : "";
       const tile = picked?.tile;
-      if (isPaint && tile && (tile.x !== paint.end.x || tile.z !== paint.end.z)) this.paintTo(paint, tile);
+      if (isPaint && drag.moved && tile && (tile.x !== paint.end.x || tile.z !== paint.end.z)) this.paintTo(paint, tile);
     }, { signal });
 
     const end = (event: PointerEvent, commit: boolean) => {
       if (!this.pointerPositions.delete(event.pointerId)) return;
+      const touch = this.touchPointers.delete(event.pointerId);
+      if (touch) {
+        this.pointerOver = false;
+        this.notifyHover(null);
+      }
       if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
       const right = this.rightDrag?.id === event.pointerId ? this.rightDrag : null;
       if (right) this.rightDrag = null;
       if (this.panning) {
         if (this.pointerPositions.size === 0) {
+          if (!commit || !this.touchPan || this.reducedMotion || event.timeStamp - this.lastPanTime > 85) this.panVelocity.set(0, 0);
           this.panning = false;
+          this.touchPan = false;
           canvas.style.cursor = "";
-          if (event.pointerType !== "touch") {
+          if (!touch && commit) {
             this.notifyHover(this.pick(event.clientX, event.clientY, !this.carriedAnimalId())?.tile ?? null);
           }
         }
@@ -3124,34 +3197,34 @@ export class FarmScene {
       }
       if (this.drag?.id !== event.pointerId) return;
       const drag = this.drag;
-      this.updateDragDistance(drag, this.cursor.set(event.clientX, event.clientY));
-      const carrying = !this.options.isVisiting() && this.options.carryingAnimalId;
+      this.updateDragDistance(drag, event);
+      const carrying = this.carriedAnimalId();
       const tool = this.options.getTool();
       if (commit) {
-        if (carrying || (drag.animalId && drag.moved)) {
-          const dropId = carrying ? (!drag.moved ? carrying : null) : this.carriedAnimalId();
-          if (dropId) {
+        if (carrying) {
+          if (!drag.moved) {
             const tile = this.pick(event.clientX, event.clientY, false)?.tile ?? null;
-            this.notifyHover(tile);
-            if (tile) this.options.onAnimalDrop?.(dropId, tile.x, tile.z);
+            if (!touch) this.notifyHover(tile);
+            if (tile) this.options.onAnimalDrop?.(carrying, tile.x, tile.z);
           }
         } else if (drag.paint) {
           if (drag.paint.tool === tool && this.canPaint(tool)) {
-            this.paintTo(drag.paint, this.pick(event.clientX, event.clientY, false)?.tile ?? null);
+            if (drag.moved) this.paintTo(drag.paint, this.pick(event.clientX, event.clientY, false)?.tile ?? null);
             if (drag.paint.crossedTile) {
               this.options.onTileDragPaint(this.paintTiles.slice());
             } else {
-              const target = this.pick(event.clientX, event.clientY, tool !== "fish");
+              const target = this.pick(event.clientX, event.clientY, tool !== "fish", touch);
               if (target) this.options.onTileClick(target.tile.x, target.tile.z, target.animalId, target.farmerId, target.companionId, target.merchantClicked);
             }
           }
         } else if (!drag.moved && drag.tile) {
-          const target = drag.animalId || drag.tile.companionId ? drag.tile : this.pick(event.clientX, event.clientY, tool !== "fish");
+          const target = touch || drag.tile.animalId || drag.tile.companionId
+            ? drag.tile : this.pick(event.clientX, event.clientY, tool !== "fish");
           if (target) this.options.onTileClick(target.tile.x, target.tile.z, target.animalId, target.farmerId, target.companionId, target.merchantClicked);
         }
       }
       clearDrag();
-      if (event.pointerType === "touch" || !commit) this.notifyHover(null);
+      if (!commit) this.notifyHover(null);
       canvas.style.cursor = this.hoverTile ? (this.carriedAnimalId() ? "grabbing" : "crosshair") : "";
     };
     canvas.addEventListener("pointerup", event => end(event, true), { signal });
@@ -3165,7 +3238,8 @@ export class FarmScene {
       event.preventDefault();
       const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
       const delta = clamp(event.deltaY * multiplier, -330, 330);
-      this.targetSpan = this.clampSpan(this.targetSpan * Math.exp(delta * .0014));
+      this.panVelocity.set(0, 0);
+      this.zoomAt(event.clientX, event.clientY, Math.exp(delta * .0014));
     }, { signal, passive: false });
   }
 

@@ -21,6 +21,7 @@ export interface FarmCanvasProps {
   onTileDragPaint: (tiles: Array<{ x: number; z: number }>) => void;
   cameraResetSignal?: number;
   focusTargetSignal?: { x: number; z: number; seq: number } | null;
+  cameraZoomSignal?: { factor: number; seq: number } | null;
 }
 
 export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
@@ -83,6 +84,12 @@ export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
   React.useEffect(() => {
     if (focusX !== undefined && focusZ !== undefined) mountedScene.current?.focusOn(focusX, focusZ);
   }, [focusX, focusZ, focusSequence]);
+
+  const zoomSequence = props.cameraZoomSignal?.seq;
+  React.useEffect(() => {
+    const zoom = latest.current.cameraZoomSignal;
+    if (zoom) mountedScene.current?.zoomBy(zoom.factor);
+  }, [zoomSequence]);
 
   return (
     <div

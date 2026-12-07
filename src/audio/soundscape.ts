@@ -181,6 +181,29 @@ export class FarmSoundscape {
     }
   }
 
+  /**
+   * Soft wood-and-parchment UI tick. No-ops while muted, disposed, or before the
+   * meadow AudioContext has been unlocked by a user gesture.
+   */
+  playUiClick(kind: "tap" | "open" | "close" = "tap"): void {
+    if (this.muted || this.disposed || !this.unlocked) return;
+    const ctx = this.ctx;
+    if (!ctx || !this.master || ctx.state !== "running") return;
+    if (kind === "open") {
+      this.noiseBurst(0.11, 740, 0.01, "bandpass");
+      this.tone(220, 0.16, "triangle", 0.018, 0, 360);
+      this.tone(466, 0.1, "sine", 0.007, 0.045);
+      return;
+    }
+    if (kind === "close") {
+      this.noiseBurst(0.08, 420, 0.009, "lowpass");
+      this.tone(310, 0.14, "triangle", 0.015, 0, 150);
+      return;
+    }
+    this.noiseBurst(0.05, 480, 0.012, "bandpass");
+    this.tone(186, 0.09, "triangle", 0.016, 0, 124);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

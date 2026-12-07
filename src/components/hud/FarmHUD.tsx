@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { Locate, Minus, Plus, X } from "lucide-react";
 import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, SelectedTarget, ToolMode, WelcomeBackSummary } from "@/lib/types";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { InspectorPanel } from "@/components/hud/InspectorPanel";
@@ -9,6 +10,7 @@ import { NeighborsModal } from "@/components/hud/NeighborsModal";
 import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
 import { TopBar } from "@/components/hud/TopBar";
 import { WelcomeBackModal } from "@/components/hud/WelcomeBackModal";
+import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 
 export interface FarmHUDProps {
   state: FarmState;
@@ -33,6 +35,9 @@ export interface FarmHUDProps {
   onReturnHome: () => void;
   onPublishFarm: () => Promise<{ ok: boolean; shareUrl?: string; error?: string }>;
   onCenterCamera: () => void;
+  onZoomIn?: () => void;
+  onZoomOut?: () => void;
+  onUiClick?: (kind?: "tap" | "open" | "close") => void;
   onFocusCoord?: (x: number, z: number) => void;
   welcomeBack: WelcomeBackSummary | null;
   onDismissWelcomeBack: () => void;
@@ -64,6 +69,9 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onReturnHome,
     onPublishFarm,
     onCenterCamera,
+    onZoomIn,
+    onZoomOut,
+    onUiClick,
     onFocusCoord,
     welcomeBack,
     onDismissWelcomeBack,
@@ -72,6 +80,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     carryingAnimalId = null,
     onSetCarryingAnimal,
   } = props;
+
+  const layout = useDeviceLayout();
 
   const [fallbackFish, setFallbackFish] = useState<FishSpecies>(props.selectedFish ?? "carp");
   const selectedFish = props.selectedFish ?? fallbackFish;
@@ -99,6 +109,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   };
 
   const openShop = (tab: ShopTab) => {
+    onUiClick?.("open");
     setShopTab(tab);
     setShopOpen(true);
   };
@@ -186,12 +197,16 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onSetCarryingAnimal(carryingAnimalId === animalId ? null : animalId);
   };
 
+  const maxToasts = layout.isMobile || layout.isShortLandscape ? 1 : 3;
   const freshEvents = state.recentEvents
-    .filter((event) => !event.createdAt || Date.now() - event.createdAt < 7000)
-    .slice(-4);
+    .filter((event) => !event.createdAt || Date.now() - event.createdAt < 6500)
+    .slice(-maxToasts);
+
+  const hideBottomDockForMobileInspector = layout.isMobile && selectedTarget !== null;
+  const showCameraRail = !modalOpen && !(layout.isMobile && selectedTarget !== null);
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-30 font-serif-cozy text-[var(--ink)]">
+    <div className="pointer-events-none fixed inset-0 z-30 font-ui text-[var(--ink)]">
       <TopBar
         state={state}
         muted={muted}
@@ -200,59 +215,142 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onToggleMute={onToggleMute}
         onAction={onAction}
         onOpenShop={() => openShop("market")}
-        onOpenNeighbors={() => setNeighborsOpen(true)}
+        onOpenNeighbors={() => {
+          onUiClick?.("open");
+          setNeighborsOpen(true);
+        }}
         onCenterCamera={onCenterCamera}
         onFocusCoord={onFocusCoord}
         onReturnHome={onReturnHome}
-        onLeaveNote={() => setNoteOpen(true)}
+        onLeaveNote={() => {
+          onUiClick?.("open");
+          setNoteOpen(true);
+        }}
         onOpenFarmers={() => openShop("farmers")}
         onOpenFeed={() => openShop("animals")}
-        onOpenJournal={() => setJournalOpen(true)}
+        onOpenJournal={() => {
+          onUiClick?.("open");
+          setJournalOpen(true);
+        }}
       />
 
       {carriedAnimal && (
-        <div className="pointer-events-none absolute left-1/2 top-16 z-40 max-w-[min(40rem,calc(100vw-2rem))] -translate-x-1/2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-center text-xs shadow-[0_2px_0_rgba(73,51,43,0.3)]">
-          Holding {carriedAnimal.name} · Click inside a fenced pen to drop · Right-click or Esc to cancel
+        <div
+          className="pointer-events-auto animate-pop-in absolute left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-xs font-medium shadow-[0_3px_0_rgba(73,51,43,0.3)]"
+          style={{ top: layout.isMobile ? "calc(var(--safe-top) + 3.5rem)" : "4.25rem" }}
+        >
+          <span className="truncate">
+            Holding <strong>{carriedAnimal.name}</strong> ·{" "}
+            {layout.isTouch ? "Tap a fenced pen to drop" : "Click inside a fenced pen to drop"}
+          </span>
+          <button
+            type="button"
+            onClick={() => onSetCarryingAnimal?.(null)}
+            className="ink-btn inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-[11px] font-semibold"
+          >
+            <X className="h-3 w-3" strokeWidth={2.5} />
+            Cancel
+          </button>
         </div>
       )}
 
-      <div className="pointer-events-none absolute left-3 top-20 flex w-[min(18rem,80vw)] flex-col gap-1.5">
-        {freshEvents.map((event) => (
-          <div
-            key={event.id}
-            className="ink-panel rounded-2xl px-3 py-1.5 text-xs"
-            style={{
-              borderColor: event.tone === "warn" ? "var(--terracotta)" : event.tone === "success" ? "var(--forest)" : "var(--ink)",
-            }}
-          >
-            {event.text}
-          </div>
-        ))}
-      </div>
+      {!modalOpen && freshEvents.length > 0 && !(layout.isMobile && selectedTarget) && (
+        <div
+          className="pointer-events-none absolute left-2.5 z-20 flex max-w-[min(19rem,calc(100vw-4.5rem))] flex-col gap-1.5 sm:left-3"
+          style={{
+            top: carriedAnimal
+              ? layout.isMobile
+                ? "calc(var(--safe-top) + 6.5rem)"
+                : "7.25rem"
+              : layout.isMobile
+                ? "calc(var(--safe-top) + 3.75rem)"
+                : "4.75rem",
+          }}
+        >
+          {freshEvents.map((event) => (
+            <div
+              key={event.id}
+              className="ink-panel animate-pop-in rounded-2xl px-3 py-1.5 text-xs leading-snug"
+              style={{
+                borderColor:
+                  event.tone === "warn" ? "var(--terracotta)" : event.tone === "success" ? "var(--forest)" : "var(--ink)",
+              }}
+            >
+              {event.text}
+            </div>
+          ))}
+        </div>
+      )}
 
-      <div className="absolute inset-x-0 bottom-0 flex justify-center">
-        <Hotbar
-          state={state}
-          toolMode={toolMode}
-          onToolModeChange={onToolModeChange}
-          selectedCrop={selectedCrop}
-          onSelectedCropChange={onSelectedCropChange}
-          selectedFieldCrop={selectedFieldCrop}
-          onSelectedFieldCropChange={onSelectedFieldCropChange}
-          selectedFish={selectedFish}
-          onSelectedFishChange={onSelectedFishChange}
-          selectedMachinery={selectedMachinery}
-          onSelectedMachineryChange={onSelectedMachineryChange}
-          hoveredTile={hoveredTile}
-          isVisiting={isVisiting}
-          shortcutsEnabled={!modalOpen}
-          onOpenShop={() => openShop("market")}
-          onOpenSupply={() => openShop("animals")}
-          onOpenBuildings={() => openShop("buildings")}
-          onOpenMachinery={() => openShop("machinery")}
-          onAction={onAction}
-        />
-      </div>
+      {showCameraRail && (onZoomIn || onZoomOut) && (
+        <div
+          className="pointer-events-auto absolute right-2.5 z-20 flex flex-col gap-1.5 sm:right-3"
+          style={{
+            top: layout.isShortLandscape ? "48%" : layout.isMobile ? "42%" : "50%",
+            transform: "translateY(-50%)",
+          }}
+          role="group"
+          aria-label="Camera controls"
+        >
+          {onZoomIn && (
+            <button
+              type="button"
+              onClick={onZoomIn}
+              aria-label="Zoom in"
+              title="Zoom in"
+              className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+            >
+              <Plus className="h-4 w-4" strokeWidth={2.5} />
+            </button>
+          )}
+          {onZoomOut && (
+            <button
+              type="button"
+              onClick={onZoomOut}
+              aria-label="Zoom out"
+              title="Zoom out"
+              className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+            >
+              <Minus className="h-4 w-4" strokeWidth={2.5} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCenterCamera}
+            aria-label="Center camera"
+            title="Center camera"
+            className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--parchment)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+          >
+            <Locate className="h-4 w-4" strokeWidth={2.3} />
+          </button>
+        </div>
+      )}
+
+      {!hideBottomDockForMobileInspector && (
+        <div className="safe-bottom safe-x pointer-events-none absolute inset-x-0 bottom-0 z-30 flex justify-center">
+          <Hotbar
+            state={state}
+            toolMode={toolMode}
+            onToolModeChange={onToolModeChange}
+            selectedCrop={selectedCrop}
+            onSelectedCropChange={onSelectedCropChange}
+            selectedFieldCrop={selectedFieldCrop}
+            onSelectedFieldCropChange={onSelectedFieldCropChange}
+            selectedFish={selectedFish}
+            onSelectedFishChange={onSelectedFishChange}
+            selectedMachinery={selectedMachinery}
+            onSelectedMachineryChange={onSelectedMachineryChange}
+            hoveredTile={hoveredTile}
+            isVisiting={isVisiting}
+            shortcutsEnabled={!modalOpen}
+            onOpenShop={() => openShop("market")}
+            onOpenSupply={() => openShop("animals")}
+            onOpenBuildings={() => openShop("buildings")}
+            onOpenMachinery={() => openShop("machinery")}
+            onAction={onAction}
+          />
+        </div>
+      )}
 
       {selectedTarget && (
         <InspectorPanel
@@ -271,14 +369,20 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       <ShopModal
         open={shopOpen}
         state={state}
-        onClose={() => setShopOpen(false)}
+        onClose={() => {
+          onUiClick?.("close");
+          setShopOpen(false);
+        }}
         onAction={onAction}
         initialTab={shopTab}
       />
       <NeighborsModal
         open={neighborsOpen}
         state={state}
-        onClose={() => setNeighborsOpen(false)}
+        onClose={() => {
+          onUiClick?.("close");
+          setNeighborsOpen(false);
+        }}
         onVisitFarm={onVisitFarm}
         onPublishFarm={onPublishFarm}
       />
@@ -286,7 +390,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         open={journalOpen}
         state={state}
         isVisiting={isVisiting}
-        onClose={() => setJournalOpen(false)}
+        onClose={() => {
+          onUiClick?.("close");
+          setJournalOpen(false);
+        }}
         onAction={onAction}
       />
       {welcomeBack && (
@@ -295,7 +402,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
 
       {noteOpen && (
         <div
-          className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[rgba(73,51,43,0.28)] p-4"
+          className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[rgba(73,51,43,0.34)] p-0 sm:items-center sm:p-4"
           onPointerDown={(event) => {
             if (event.target === event.currentTarget) setNoteOpen(false);
           }}
@@ -304,7 +411,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
             role="dialog"
             aria-modal="true"
             aria-label="Leave a guestbook note"
-            className="ink-panel w-full max-w-md rounded-3xl px-4 py-4"
+            className="ink-sheet animate-sheet-in w-full max-w-md rounded-t-3xl px-5 pb-[max(1.25rem,var(--safe-bottom))] pt-3 sm:rounded-3xl sm:py-5"
             onSubmit={(event) => {
               event.preventDefault();
               const message = noteText.trim();
@@ -318,8 +425,19 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               setNoteOpen(false);
             }}
           >
-            <h2 className="text-lg">Leave Guestbook Note</h2>
-            <label className="mt-3 block text-xs text-[var(--ink-soft)]" htmlFor="guest-name">
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-[var(--ink)]/25 sm:hidden" aria-hidden />
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-serif-cozy text-lg font-semibold">Leave Guestbook Note</h2>
+              <button
+                type="button"
+                className="ink-btn touch-target flex h-8 w-8 items-center justify-center rounded-full bg-[var(--cream)]"
+                onClick={() => setNoteOpen(false)}
+                aria-label="Close guestbook dialog"
+              >
+                <X className="h-4 w-4" strokeWidth={2.25} />
+              </button>
+            </div>
+            <label className="mt-3 block text-xs font-medium text-[var(--ink-soft)]" htmlFor="guest-name">
               Your name
             </label>
             <input
@@ -328,9 +446,9 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               onChange={(event) => setNoteName(event.target.value)}
               placeholder="A friend"
               maxLength={32}
-              className="select-text mt-1 w-full rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2 text-sm outline-none"
+              className="select-text mt-1 w-full rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2.5 text-sm outline-none"
             />
-            <label className="mt-3 block text-xs text-[var(--ink-soft)]" htmlFor="guest-note">
+            <label className="mt-3 block text-xs font-medium text-[var(--ink-soft)]" htmlFor="guest-note">
               A note for this meadow
             </label>
             <textarea
@@ -338,15 +456,24 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               value={noteText}
               onChange={(event) => setNoteText(event.target.value)}
               maxLength={280}
-              rows={4}
+              rows={3}
               required
-              className="select-text mt-1 w-full resize-none rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2 text-sm outline-none"
+              placeholder="Lovely orchard and cozy ducks!"
+              className="select-text mt-1 w-full resize-none rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2.5 text-sm outline-none"
             />
-            <div className="mt-3 flex justify-end gap-2">
-              <button type="button" className="ink-btn rounded-full bg-[var(--cream)] px-3 py-1.5 text-xs" onClick={() => setNoteOpen(false)}>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                className="ink-btn touch-target rounded-full bg-[var(--cream)] px-4 py-2 text-xs font-medium"
+                onClick={() => setNoteOpen(false)}
+              >
                 Cancel
               </button>
-              <button type="submit" className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs" disabled={!noteText.trim()}>
+              <button
+                type="submit"
+                className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-5 py-2 text-xs font-semibold disabled:opacity-45"
+                disabled={!noteText.trim()}
+              >
                 Leave note
               </button>
             </div>
