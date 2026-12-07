@@ -1,0 +1,255 @@
+import type { ActivityToast, FarmState, WeatherType } from "../lib/types";
+import { getTile } from "../lib/types";
+
+/* ------------------------------------------------------------------ */
+/* Shared deterministic helpers (used across the sim modules)          */
+/* ------------------------------------------------------------------ */
+
+/** Stable 32-bit hash of a list of numbers (order sensitive). */
+export function hash32(...nums: number[]): number {
+  let h = 0x811c9dc5 ^ nums.length;
+  for (const raw of nums) {
+    // Fold the number (which may exceed 32 bits, e.g. epoch ms) into two 32-bit halves.
+    const n = Number.isFinite(raw) ? raw : 0;
+    const lo = n >>> 0;
+    const hi = Math.floor(n / 4294967296) >>> 0;
+    h = Math.imul(h ^ lo, 0x01000193);
+    h ^= h >>> 15;
+    h = Math.imul(h ^ hi, 0x85ebca6b);
+    h ^= h >>> 13;
+  }
+  h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
+  h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+/** Stable pseudo-random value in [0, 1) for a list of numbers. */
+export function hash01(...nums: number[]): number {
+  return hash32(...nums) / 4294967296;
+}
+
+/** Small fast seeded PRNG (mulberry32). */
+export function createRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+const MAX_EVENTS = 8;
+let eventCounter = 0;
+
+/** Push a cozy toast into `state.recentEvents` (capped to the last 8). */
+export function pushFarmEvent(
+  state: FarmState,
+  text: string,
+  tone: ActivityToast["tone"],
+  nowMs: number,
+  key = "evt"
+): void {
+  eventCounter = (eventCounter + 1) % 1_000_000;
+  state.recentEvents.push({
+    id: `${key}-${Math.floor(nowMs)}-${eventCounter}`,
+    text,
+    tone,
+    createdAt: nowMs,
+  });
+  if (state.recentEvents.length > MAX_EVENTS) {
+    state.recentEvents.splice(0, state.recentEvents.length - MAX_EVENTS);
+  }
+}
+
+/** True if a toast whose id starts with `key-` was pushed within `windowMs`. */
+export function hasRecentEvent(state: FarmState, key: string, windowMs: number, nowMs: number): boolean {
+  const prefix = `${key}-`;
+  return state.recentEvents.some(
+    (e) => e.id.startsWith(prefix) && nowMs - e.createdAt >= 0 && nowMs - e.createdAt < windowMs
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Clock & weather                                                     */
+/* ------------------------------------------------------------------ */
+
+/** One full in-game day lasts ~12 real minutes. */
+export const DAY_LENGTH_SECONDS = 720;
+
+const MIN_WEATHER_MS = 180_000; // 3 minutes
+const MAX_WEATHER_MS = 420_000; // 7 minutes
+
+const WEATHER_WEIGHTS: Array<[WeatherType, number]> = [
+  ["sunny", 0.45],
+  ["breezy", 0.22],
+  ["rain", 0.23],
+  ["storm", 0.1],
+];
+
+const WEATHER_TARGETS: Record<WeatherType, { wind: number; rain: number }> = {
+  sunny: { wind: 0.16, rain: 0 },
+  breezy: { wind: 0.6, rain: 0 },
+  rain: { wind: 0.4, rain: 0.72 },
+  storm: { wind: 0.94, rain: 1 },
+};
+
+/** Deterministically choose the weather for the epoch that starts at `epochMs`. */
+export function pickWeather(seed: number, epochMs: number, previous?: WeatherType): WeatherType {
+  const r = hash01(seed, Math.floor(epochMs / 1000), 0x5eed);
+  let acc = 0;
+  let pick: WeatherType = "sunny";
+  for (const [w, p] of WEATHER_WEIGHTS) {
+    acc += p;
+    if (r < acc) {
+      pick = w;
+      break;
+    }
+  }
+  // Two storms in a row feel punishing; soften the second into gentle rain.
+  if (pick === "storm" && previous === "storm") pick = "rain";
+  return pick;
+}
+
+/** Deterministic realistic weather duration (3–7 real minutes). */
+export function weatherDurationFor(seed: number, epochMs: number): number {
+  const r = hash01(seed, Math.floor(epochMs / 1000), 0xd0e5);
+  return Math.round(MIN_WEATHER_MS + r * (MAX_WEATHER_MS - MIN_WEATHER_MS));
+}
+
+export function isRainy(weather: WeatherType): boolean {
+  return weather === "rain" || weather === "storm";
+}
+
+export function isNightTime(timeOfDay: number): boolean {
+  return timeOfDay < 0.23 || timeOfDay > 0.86;
+}
+
+const WEATHER_ANNOUNCE: Record<WeatherType, { text: string; tone: ActivityToast["tone"] }> = {
+  sunny: { text: "The clouds part — warm sunshine over the meadow.", tone: "info" },
+  breezy: { text: "A soft breeze ripples through the fields.", tone: "info" },
+  rain: { text: "Gentle rain begins to water your crops.", tone: "info" },
+  storm: { text: "A storm rolls in! Animals are heading for shelter.", tone: "warn" },
+};
+
+/**
+ * Plan for a storm epoch: whether it loosens a single post, and when.
+ * At most ONE post per storm, so a storm never wrecks a whole pen.
+ */
+function stormDamagePlan(seed: number, changedAt: number, durationMs: number): number | null {
+  if (hash01(seed, Math.floor(changedAt / 1000), 0x57f0) >= 0.4) return null;
+  const frac = 0.25 + 0.5 * hash01(seed, Math.floor(changedAt / 1000), 0x57f1);
+  return changedAt + durationMs * frac;
+}
+
+function loosenOneFencePost(state: FarmState, nowMs: number): boolean {
+  const unlocked = new Set(state.unlockedParcels);
+  const pen: number[] = [];
+  const any: number[] = [];
+  for (let i = 0; i < state.tiles.length; i++) {
+    const t = state.tiles[i];
+    if (!unlocked.has(t.parcelId)) continue;
+    const s = t.structure;
+    if (!s || s.type !== "fence") continue;
+    // Cozy rule: never more than one loose post on the farm at a time.
+    if (s.damaged) return false;
+    any.push(i);
+    // Prefer posts that actually guard a pen so the storm is meaningful.
+    const bordersPen = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ].some(([dx, dz]) => {
+      const n = getTile(state, t.x + dx, t.z + dz);
+      return !!n && n.enclosureId !== null;
+    });
+    if (bordersPen) pen.push(i);
+  }
+  // Only a sizeable fence network gets loosened — a lone decorative post is left alone.
+  if (any.length < 4) return false;
+  const pool = pen.length > 0 ? pen : any;
+  const idx = pool[Math.floor(hash01(state.seed, Math.floor(nowMs / 1000), 0x57f2) * pool.length)];
+  const tile = state.tiles[idx];
+  if (!tile.structure) return false;
+  tile.structure.damaged = true;
+  pushFarmEvent(state, "A gust of wind loosened a fence post!", "warn", nowMs, "storm-fence");
+  return true;
+}
+
+/**
+ * Advances the day/night clock and the deterministic weather timeline.
+ * Weather epochs are keyed on `state.seed` + epoch start time, so offline
+ * catch-up replays the same sky the player would have seen live.
+ */
+export function advanceClockAndWeather(
+  state: FarmState,
+  dtSeconds: number,
+  nowMs: number
+): { rainOccurred: boolean; stormDamagedFence: boolean } {
+  const c = state.clock;
+  const dt = Math.max(0, dtSeconds);
+  let rainOccurred = false;
+  let stormDamagedFence = false;
+
+  // --- Day / night ---
+  let t = c.timeOfDay + dt / DAY_LENGTH_SECONDS;
+  if (!Number.isFinite(t)) t = 0.5;
+  while (t >= 1) {
+    t -= 1;
+    c.dayCount += 1;
+  }
+  c.timeOfDay = t;
+
+  // --- Weather transitions ---
+  let guard = 0;
+  while (nowMs - c.weatherChangedAt >= c.weatherDurationMs && guard++ < 128) {
+    const prevEnd = c.weatherChangedAt + c.weatherDurationMs;
+    // If we are hopelessly behind (e.g. a very long absence), jump to now.
+    const changedAt = nowMs - prevEnd > MAX_WEATHER_MS ? nowMs : prevEnd;
+    const previous = c.weather;
+    c.weather = c.nextWeather;
+    c.weatherChangedAt = changedAt;
+    c.weatherDurationMs = weatherDurationFor(state.seed, changedAt);
+    c.nextWeather = pickWeather(state.seed, changedAt + c.weatherDurationMs, c.weather);
+    if (c.weather !== previous) {
+      if (isRainy(c.weather)) rainOccurred = true;
+      const a = WEATHER_ANNOUNCE[c.weather];
+      pushFarmEvent(state, a.text, a.tone, nowMs, "weather");
+    }
+  }
+
+  // --- Organic storm damage (rare, at most one post per storm) ---
+  if (c.weather === "storm") {
+    const trigger = stormDamagePlan(state.seed, c.weatherChangedAt, c.weatherDurationMs);
+    const prevNow = nowMs - dt * 1000;
+    if (trigger !== null && prevNow < trigger && nowMs >= trigger) {
+      stormDamagedFence = loosenOneFencePost(state, nowMs);
+    }
+  }
+
+  // --- Smooth wind / rain ramps ---
+  const target = WEATHER_TARGETS[c.weather];
+  const k = 1 - Math.exp(-dt / 8);
+  const gust =
+    Math.sin(nowMs / 2300 + (state.seed % 97)) * 0.06 + Math.sin(nowMs / 5100 + 1.7) * 0.04;
+  const windTarget = clamp(target.wind + gust * (c.weather === "sunny" ? 0.6 : 1), 0, 1);
+  c.windStrength = clamp(c.windStrength + (windTarget - c.windStrength) * k, 0, 1);
+  c.rainIntensity = clamp(c.rainIntensity + (target.rain - c.rainIntensity) * k, 0, 1);
+  if (c.rainIntensity < 0.002) c.rainIntensity = 0;
+
+  // --- Lightning pulses during storms ---
+  c.lightningFlash = clamp(c.lightningFlash * Math.exp(-dt * 5), 0, 1);
+  if (c.lightningFlash < 0.01) c.lightningFlash = 0;
+  if (c.weather === "storm" && dt > 0 && dt < 5) {
+    const roll = hash01(state.seed, Math.floor(nowMs / 100), 0x11a5);
+    if (roll < 0.11 * dt) c.lightningFlash = 1;
+  }
+
+  return { rainOccurred, stormDamagedFence };
+}

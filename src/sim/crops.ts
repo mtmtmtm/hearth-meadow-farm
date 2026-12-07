@@ -1,0 +1,206 @@
+import type { CropId, FarmState, FarmTile, MachineryId, PestType, StructureType } from "../lib/types";
+import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG } from "../lib/catalog";
+import { clamp, createRng, hash32, isNightTime, isRainy } from "./weather";
+
+/** Moisture threshold above which soil counts as "watered". */
+export const WATERED_THRESHOLD = 0.35;
+
+const LEAFY_CROPS: ReadonlySet<CropId> = new Set<CropId>([
+  "turnip",
+  "carrot",
+  "cabbage",
+  "tomato",
+  "strawberry",
+]);
+
+type Point = readonly [number, number];
+
+/** Collect positions of each structure type within unlocked land. */
+export function collectStructures(state: FarmState): Map<StructureType, Point[]> {
+  const unlocked = new Set(state.unlockedParcels);
+  const out = new Map<StructureType, Point[]>();
+  for (const t of state.tiles) {
+    if (!t.structure || !unlocked.has(t.parcelId)) continue;
+    let list = out.get(t.structure.type);
+    if (!list) {
+      list = [];
+      out.set(t.structure.type, list);
+    }
+    list.push([t.x, t.z]);
+  }
+  return out;
+}
+
+/** Square (Chebyshev) radius check — a radius of 2 covers a 5×5 patch. */
+export function withinRadius(list: Point[] | undefined, x: number, z: number, r: number): boolean {
+  if (!list) return false;
+  for (const [sx, sz] of list) {
+    if (Math.abs(sx - x) <= r && Math.abs(sz - z) <= r) return true;
+  }
+  return false;
+}
+
+function radiusOf(id: MachineryId): number {
+  return MACHINERY_CATALOG[id].radius;
+}
+
+/** Is a pest of `type` at (x,z) kept away by eco-friendly pest control? */
+export function isPestGuarded(
+  structures: Map<StructureType, Point[]>,
+  type: PestType,
+  x: number,
+  z: number,
+  night: boolean
+): boolean {
+  const owlRadius = night ? radiusOf("owl_perch") : Math.ceil(radiusOf("owl_perch") * 0.6);
+  if (withinRadius(structures.get("owl_perch"), x, z, owlRadius)) return true;
+  if (type === "crow") return withinRadius(structures.get("scarecrow"), x, z, radiusOf("scarecrow"));
+  return withinRadius(structures.get("ladybug_box"), x, z, radiusOf("ladybug_box"));
+}
+
+function choosePest(tile: FarmTile, rng: () => number): PestType | null {
+  const crop = tile.crop;
+  if (!crop) return null;
+  const def = CROP_CATALOG[crop.id];
+  const options: PestType[] = [];
+  if (crop.growth >= 0.55 || def.isTree || def.category === "grain") options.push("crow");
+  if (LEAFY_CROPS.has(crop.id)) options.push("aphids");
+  if (tile.moisture > 0.6 && !def.isTree) options.push("slugs");
+  if (options.length === 0) return null;
+  return options[Math.floor(rng() * options.length)];
+}
+
+/**
+ * Living crops, soil moisture, machinery & organic pests.
+ * Crops never die — dry soil just slows growth so offline time stays cozy.
+ */
+export function tickCropsAndFlora(
+  state: FarmState,
+  dtSeconds: number,
+  nowMs: number
+): { cropsRipened: number; pestsArrived: number; wildflowersGrown: number; coinsFromWindmill: number } {
+  const dt = Math.max(0, dtSeconds);
+  const result = { cropsRipened: 0, pestsArrived: 0, wildflowersGrown: 0, coinsFromWindmill: 0 };
+  if (dt === 0) return result;
+
+  const clock = state.clock;
+  const unlocked = new Set(state.unlockedParcels);
+  const structures = collectStructures(state);
+  const sprinklers = structures.get("sprinkler");
+  const windmills = structures.get("windmill");
+  const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0xc0ffee));
+  const night = isNightTime(clock.timeOfDay);
+  const rainy = isRainy(clock.weather) || clock.rainIntensity > 0.15;
+
+  let dryRate = 0;
+  if (clock.weather === "sunny") dryRate = 0.0011;
+  else if (clock.weather === "breezy") dryRate = 0.0016;
+  dryRate *= (night ? 0.45 : 1) * (1 + clock.windStrength * 0.3);
+
+  let weatherMult = 1;
+  if (clock.weather === "sunny") weatherMult = 1.15;
+  else if (clock.weather === "rain") weatherMult = 1.1;
+
+  const sprinklerRadius = MACHINERY_CATALOG.sprinkler.radius;
+  const windmillRadius = MACHINERY_CATALOG.windmill.radius;
+
+  for (const tile of state.tiles) {
+    if (!unlocked.has(tile.parcelId)) continue;
+    if (tile.ground === "water") {
+      tile.moisture = 1;
+      continue;
+    }
+
+    // ---- Moisture ----
+    let m = tile.moisture;
+    if (clock.rainIntensity > 0.05) m += clock.rainIntensity * dt * 0.02;
+    else m -= dryRate * dt;
+    if (sprinklers && withinRadius(sprinklers, tile.x, tile.z, sprinklerRadius) && m < 0.92) {
+      m = Math.min(0.92, m + dt * 0.06);
+    }
+
+    // ---- Grass recovery & wildflowers ----
+    if (tile.grazed > 0) {
+      tile.grazed = clamp(tile.grazed - dt * 0.0018 * (rainy ? 1.6 : 1), 0, 1);
+    }
+    const meadow = tile.ground === "grass" || tile.ground === "meadow_flower";
+    if (meadow && !tile.structure && !tile.crop) {
+      if (tile.wildflower < 0.3) {
+        if (tile.grazed < 0.3) {
+          const chance =
+            (dt / 5400) * (tile.ground === "meadow_flower" ? 3 : 1) * (rainy ? 1.5 : 1);
+          if (rng() < chance) {
+            tile.wildflower = 0.35 + rng() * 0.1;
+            result.wildflowersGrown++;
+          }
+        }
+      } else if (tile.wildflower < 1 && tile.grazed < 0.5) {
+        tile.wildflower = Math.min(1, tile.wildflower + dt * 0.0006);
+      }
+      if (tile.grazed > 0.6) tile.wildflower = Math.max(0, tile.wildflower - dt * 0.002);
+    }
+
+    // ---- Crops ----
+    const crop = tile.crop;
+    if (crop) {
+      const def = CROP_CATALOG[crop.id];
+
+      // Pests: eco-control clears them, otherwise they linger and slow growth.
+      if (tile.pest) {
+        const p = tile.pest;
+        if (isPestGuarded(structures, p.type, tile.x, tile.z, night)) {
+          const owlBoost = withinRadius(structures.get("owl_perch"), tile.x, tile.z, radiusOf("owl_perch"));
+          p.severity -= dt * (owlBoost && night ? 0.25 : 0.12);
+          if (p.severity <= 0) {
+            tile.pest = null;
+            state.stats.pestsCleared++;
+          }
+        } else {
+          p.severity = Math.min(1, p.severity + dt * 0.003);
+        }
+      } else {
+        const chance = (dt / 5000) * (night ? 1.2 : 1);
+        if (rng() < chance) {
+          const type = choosePest(tile, rng);
+          if (type && !isPestGuarded(structures, type, tile.x, tile.z, night)) {
+            tile.pest = { type, spawnedAt: nowMs, severity: 0.25 };
+            result.pestsArrived++;
+          }
+        }
+      }
+
+      if (crop.growth < 1) {
+        const duration =
+          crop.regrowHarvests > 0 && def.regrowSeconds ? def.regrowSeconds : def.growSeconds;
+        let mult = m > WATERED_THRESHOLD ? 1.35 : 0.65;
+        mult *= weatherMult;
+        mult *= 1 + (PARCEL_CATALOG[tile.parcelId]?.growthBonus ?? 0);
+        if (windmills && withinRadius(windmills, tile.x, tile.z, windmillRadius)) mult *= 1.25;
+        if (tile.pest) mult *= 0.35;
+        const prev = crop.growth;
+        crop.growth = Math.min(1, prev + (dt / Math.max(1, duration)) * mult);
+        if (prev < 1 && crop.growth >= 1) result.cropsRipened++;
+        // Thirsty growing plants drink a little from the soil.
+        m -= dt * 0.0004;
+      }
+    }
+
+    tile.moisture = clamp(m, tile.ground === "soil" ? 0.08 : 0.12, 1);
+  }
+
+  // ---- Windmill artisan milling coins ----
+  if (windmills && windmills.length > 0) {
+    for (let i = 0; i < windmills.length; i++) {
+      const expected = (dt / 120) * (0.5 + clock.windStrength); // ~30 coins/hour
+      let coins = Math.floor(expected);
+      if (rng() < expected - coins) coins++;
+      result.coinsFromWindmill += coins;
+    }
+    if (result.coinsFromWindmill > 0) {
+      state.coins += result.coinsFromWindmill;
+      state.stats.totalCoinsEarned += result.coinsFromWindmill;
+    }
+  }
+
+  return result;
+}

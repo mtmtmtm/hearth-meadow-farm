@@ -1,0 +1,210 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import type { CropId, FarmState, MachineryId, PlayerAction, ToolMode, WelcomeBackSummary } from "@/lib/types";
+import { Hotbar } from "@/components/hud/Hotbar";
+import { NeighborsModal } from "@/components/hud/NeighborsModal";
+import { ShopModal } from "@/components/hud/ShopModal";
+import { TopBar } from "@/components/hud/TopBar";
+import { WelcomeBackModal } from "@/components/hud/WelcomeBackModal";
+
+export interface FarmHUDProps {
+  state: FarmState;
+  toolMode: ToolMode;
+  onToolModeChange: (mode: ToolMode) => void;
+  selectedCrop: CropId;
+  onSelectedCropChange: (crop: CropId) => void;
+  selectedMachinery: MachineryId;
+  onSelectedMachineryChange: (machinery: MachineryId) => void;
+  hoveredTile: { x: number; z: number } | null;
+  muted: boolean;
+  onToggleMute: () => void;
+  onAction: (action: PlayerAction) => void;
+  isVisiting: boolean;
+  visitingFarmLabel?: string;
+  onVisitFarm: (farmId: string) => Promise<void>;
+  onReturnHome: () => void;
+  onPublishFarm: () => Promise<{ ok: boolean; shareUrl?: string; error?: string }>;
+  onCenterCamera: () => void;
+  onFocusCoord?: (x: number, z: number) => void;
+  welcomeBack: WelcomeBackSummary | null;
+  onDismissWelcomeBack: () => void;
+}
+
+export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
+  const {
+    state,
+    toolMode,
+    onToolModeChange,
+    selectedCrop,
+    onSelectedCropChange,
+    selectedMachinery,
+    onSelectedMachineryChange,
+    hoveredTile,
+    muted,
+    onToggleMute,
+    onAction,
+    isVisiting,
+    visitingFarmLabel,
+    onVisitFarm,
+    onReturnHome,
+    onPublishFarm,
+    onCenterCamera,
+    onFocusCoord,
+    welcomeBack,
+    onDismissWelcomeBack,
+  } = props;
+
+  const [shopOpen, setShopOpen] = useState(false);
+  const [neighborsOpen, setNeighborsOpen] = useState(false);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteName, setNoteName] = useState("");
+  const [noteText, setNoteText] = useState("");
+
+  const modalOpen = shopOpen || neighborsOpen || noteOpen || welcomeBack !== null;
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (noteOpen) {
+        setNoteOpen(false);
+        return;
+      }
+      if (shopOpen) {
+        setShopOpen(false);
+        return;
+      }
+      if (neighborsOpen) {
+        setNeighborsOpen(false);
+        return;
+      }
+      if (welcomeBack) onDismissWelcomeBack();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [neighborsOpen, noteOpen, onDismissWelcomeBack, shopOpen, welcomeBack]);
+
+  const freshEvents = state.recentEvents
+    .filter((event) => !event.createdAt || Date.now() - event.createdAt < 7000)
+    .slice(-4);
+
+  return (
+    <div className="pointer-events-none fixed inset-0 z-30 font-serif-cozy text-[var(--ink)]">
+      <TopBar
+        state={state}
+        muted={muted}
+        isVisiting={isVisiting}
+        visitingFarmLabel={visitingFarmLabel}
+        onToggleMute={onToggleMute}
+        onAction={onAction}
+        onOpenShop={() => setShopOpen(true)}
+        onOpenNeighbors={() => setNeighborsOpen(true)}
+        onCenterCamera={onCenterCamera}
+        onFocusCoord={onFocusCoord}
+        onReturnHome={onReturnHome}
+        onLeaveNote={() => setNoteOpen(true)}
+      />
+
+      <div className="pointer-events-none absolute left-3 top-20 flex w-[min(18rem,80vw)] flex-col gap-1.5">
+        {freshEvents.map((event) => (
+          <div
+            key={event.id}
+            className="ink-panel rounded-2xl px-3 py-1.5 text-xs"
+            style={{
+              borderColor: event.tone === "warn" ? "var(--terracotta)" : event.tone === "success" ? "var(--forest)" : "var(--ink)",
+            }}
+          >
+            {event.text}
+          </div>
+        ))}
+      </div>
+
+      <div className="absolute inset-x-0 bottom-0 flex justify-center">
+        <Hotbar
+          state={state}
+          toolMode={toolMode}
+          onToolModeChange={onToolModeChange}
+          selectedCrop={selectedCrop}
+          onSelectedCropChange={onSelectedCropChange}
+          selectedMachinery={selectedMachinery}
+          onSelectedMachineryChange={onSelectedMachineryChange}
+          hoveredTile={hoveredTile}
+          isVisiting={isVisiting}
+          shortcutsEnabled={!modalOpen}
+          onOpenShop={() => setShopOpen(true)}
+        />
+      </div>
+
+      <ShopModal open={shopOpen} state={state} onClose={() => setShopOpen(false)} onAction={onAction} />
+      <NeighborsModal
+        open={neighborsOpen}
+        state={state}
+        onClose={() => setNeighborsOpen(false)}
+        onVisitFarm={onVisitFarm}
+        onPublishFarm={onPublishFarm}
+      />
+      {welcomeBack && <WelcomeBackModal summary={welcomeBack} onDismiss={onDismissWelcomeBack} />}
+
+      {noteOpen && (
+        <div
+          className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[rgba(73,51,43,0.28)] p-4"
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) setNoteOpen(false);
+          }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="Leave a guestbook note"
+            className="ink-panel w-full max-w-md rounded-3xl px-4 py-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const message = noteText.trim();
+              if (!message) return;
+              onAction({
+                type: "visitor_guestbook",
+                visitorName: noteName.trim() || "A friend",
+                message,
+              });
+              setNoteText("");
+              setNoteOpen(false);
+            }}
+          >
+            <h2 className="text-lg">Leave Guestbook Note</h2>
+            <label className="mt-3 block text-xs text-[var(--ink-soft)]" htmlFor="guest-name">
+              Your name
+            </label>
+            <input
+              id="guest-name"
+              value={noteName}
+              onChange={(event) => setNoteName(event.target.value)}
+              placeholder="A friend"
+              maxLength={32}
+              className="select-text mt-1 w-full rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2 text-sm outline-none"
+            />
+            <label className="mt-3 block text-xs text-[var(--ink-soft)]" htmlFor="guest-note">
+              A note for this meadow
+            </label>
+            <textarea
+              id="guest-note"
+              value={noteText}
+              onChange={(event) => setNoteText(event.target.value)}
+              maxLength={280}
+              rows={4}
+              required
+              className="select-text mt-1 w-full resize-none rounded-xl border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2 text-sm outline-none"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <button type="button" className="ink-btn rounded-full bg-[var(--cream)] px-3 py-1.5 text-xs" onClick={() => setNoteOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="ink-btn rounded-full bg-[var(--wheat)] px-3 py-1.5 text-xs" disabled={!noteText.trim()}>
+                Leave note
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

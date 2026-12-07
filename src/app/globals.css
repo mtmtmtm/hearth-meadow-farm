@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+:root {
+  --ink: #49332b;
+  --ink-soft: #6e5549;
+  --parchment: #f6ecd7;
+  --parchment-deep: #ead9b7;
+  --wheat: #e6a83a;
+  --forest: #355137;
+  --terracotta: #b84b3d;
+  --jade: #6faaa0;
+  --cream: #fff9eb;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #d8c69e;
+  color: var(--ink);
+  font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+}
+
+.font-serif-cozy {
+  font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+}
+
+.ink-panel {
+  background: rgba(246, 236, 215, 0.92);
+  border: 2px solid var(--ink);
+  box-shadow: 0 3px 0 rgba(73, 51, 43, 0.28), 0 8px 20px rgba(73, 51, 43, 0.14);
+  backdrop-filter: blur(6px);
+}
+
+.ink-btn {
+  border: 1.8px solid var(--ink);
+  box-shadow: 0 2px 0 rgba(73, 51, 43, 0.3);
+  transition: transform 100ms ease, background-color 120ms ease, box-shadow 100ms ease;
+}
+
+.ink-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 0 rgba(73, 51, 43, 0.34);
+}
+
+.ink-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: 0 1px 0 rgba(73, 51, 43, 0.28);
+}
+
+/* Custom subtle scrollbars for drawers */
+.cozy-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+.cozy-scroll::-webkit-scrollbar-thumb {
+  background: rgba(73, 51, 43, 0.32);
+  border-radius: 99px;
+}
+.cozy-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}

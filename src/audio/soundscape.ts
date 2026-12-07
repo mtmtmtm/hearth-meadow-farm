@@ -1,0 +1,354 @@
+import type { ActionResult, WeatherType } from "@/lib/types";
+
+type EffectName = NonNullable<ActionResult["sound"]>;
+
+const PENTATONIC = [523.25, 587.33, 659.25, 783.99, 880, 1046.5];
+
+function audioCtor(): (new () => AudioContext) | null {
+  if (typeof window === "undefined") return null;
+  const legacy = window as Window & { webkitAudioContext?: new () => AudioContext };
+  return window.AudioContext ?? legacy.webkitAudioContext ?? null;
+}
+
+function fillPink(data: Float32Array): void {
+  let b0 = 0;
+  let b1 = 0;
+  let b2 = 0;
+  let b3 = 0;
+  let b4 = 0;
+  let b5 = 0;
+  let b6 = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    const white = Math.random() * 2 - 1;
+    b0 = 0.99886 * b0 + white * 0.0555179;
+    b1 = 0.99332 * b1 + white * 0.0750759;
+    b2 = 0.969 * b2 + white * 0.153852;
+    b3 = 0.8665 * b3 + white * 0.3104856;
+    b4 = 0.55 * b4 + white * 0.5329522;
+    b5 = -0.7616 * b5 - white * 0.016898;
+    const pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+    b6 = white * 0.115926;
+    data[i] = Math.max(-1, Math.min(1, pink * 0.11));
+  }
+}
+
+function dayAmount(timeOfDay: number): number {
+  const t = ((timeOfDay % 1) + 1) % 1;
+  if (t < 0.18 || t > 0.9) return 0;
+  if (t < 0.28) return (t - 0.18) / 0.1;
+  if (t > 0.78) return Math.max(0, (0.9 - t) / 0.12);
+  return 1;
+}
+
+/**
+ * Procedural meadow bed and tiny farm effects.
+ * Silent during SSR and when the browser has no AudioContext.
+ */
+export class FarmSoundscape {
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private breezeGain: GainNode | null = null;
+  private rainGain: GainNode | null = null;
+  private breezeSrc: AudioBufferSourceNode | null = null;
+  private rainSrc: AudioBufferSourceNode | null = null;
+  private burstBuffer: AudioBuffer | null = null;
+  private muted = false;
+  private disposed = false;
+  private unlocked = false;
+  private scheduled = false;
+  private nextBird = 0;
+  private nextCricket = 0;
+  private nextThunder = 0;
+  private nextDrip = 0;
+  private lastWeather: WeatherType | null = null;
+  private pending: { weather: WeatherType; timeOfDay: number; windStrength: number } | null = null;
+
+  unlock(): void {
+    if (this.disposed) return;
+    const ctx = this.ensure();
+    if (!ctx) return;
+    this.unlocked = true;
+    if (ctx.state !== "running") void ctx.resume().catch(() => undefined);
+    if (this.pending) this.applyAmbient(this.pending.weather, this.pending.timeOfDay, this.pending.windStrength);
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (!this.ctx || !this.master) return;
+    this.master.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.08);
+    if (this.pending) this.applyAmbient(this.pending.weather, this.pending.timeOfDay, this.pending.windStrength);
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  updateAmbient(weather: WeatherType, timeOfDay: number, windStrength: number): void {
+    this.pending = { weather, timeOfDay, windStrength };
+    if (!this.ctx || !this.unlocked) return;
+    this.applyAmbient(weather, timeOfDay, windStrength);
+  }
+
+  playEffect(sound: EffectName): void {
+    if (!this.canPlay()) return;
+    switch (sound) {
+      case "till":
+        this.noiseBurst(0.14, 180, 0.045, "lowpass");
+        this.tone(96, 0.18, "sine", 0.04, 0, 58);
+        break;
+      case "plant":
+        this.tone(640, 0.09, "sine", 0.035, 0, 920);
+        this.tone(780, 0.07, "triangle", 0.018, 0.045);
+        break;
+      case "water":
+        this.noiseBurst(0.2, 1600, 0.02, "bandpass");
+        for (let i = 0; i < 4; i += 1) {
+          this.tone(540 + Math.random() * 360, 0.07, "sine", 0.022, i * 0.042, 760);
+        }
+        break;
+      case "harvest":
+        [392, 493.88, 587.33].forEach((freq, i) => {
+          this.tone(freq, 0.24, "triangle", 0.03, i * 0.028, freq * 0.72);
+        });
+        break;
+      case "coin":
+        this.tone(880, 0.42, "sine", 0.035);
+        this.tone(1318.5, 0.32, "triangle", 0.016, 0.012);
+        this.tone(1760, 0.22, "sine", 0.01, 0.02);
+        break;
+      case "fence":
+        this.noiseBurst(0.07, 420, 0.04, "bandpass");
+        this.tone(186, 0.09, "triangle", 0.03, 0, 140);
+        break;
+      case "gate":
+        this.noiseBurst(0.16, 360, 0.028, "bandpass");
+        this.tone(240, 0.28, "triangle", 0.03, 0, 150);
+        break;
+      case "spray":
+        this.noiseBurst(0.28, 2400, 0.018, "highpass");
+        this.noiseBurst(0.22, 1800, 0.016, "bandpass");
+        break;
+      case "bell":
+        this.tone(784, 0.7, "sine", 0.04);
+        this.tone(1175, 0.48, "sine", 0.016, 0.01);
+        break;
+      case "cow":
+        this.tone(196, 0.48, "sine", 0.04, 0, 128);
+        this.tone(98, 0.4, "triangle", 0.018, 0.02, 70);
+        break;
+      case "sheep":
+        this.tone(360, 0.16, "sine", 0.03, 0, 280);
+        this.tone(410, 0.14, "triangle", 0.02, 0.12, 320);
+        break;
+      case "chicken":
+        this.tone(880, 0.06, "sine", 0.02, 0);
+        this.tone(660, 0.07, "sine", 0.022, 0.07);
+        this.tone(940, 0.05, "sine", 0.014, 0.14);
+        break;
+      case "duck":
+        this.tone(520, 0.12, "triangle", 0.03, 0, 300);
+        this.tone(480, 0.1, "sine", 0.02, 0.13, 280);
+        break;
+      case "expand":
+        [261.63, 329.63, 392, 523.25].forEach((freq, i) => {
+          this.tone(freq, 0.48, "triangle", 0.028, i * 0.07);
+        });
+        break;
+      case "error":
+        this.tone(148, 0.12, "sine", 0.03, 0, 110);
+        this.noiseBurst(0.08, 280, 0.02, "lowpass");
+        break;
+      default:
+        break;
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    try {
+      this.breezeSrc?.stop();
+    } catch {
+      // Source may already have stopped.
+    }
+    try {
+      this.rainSrc?.stop();
+    } catch {
+      // Source may already have stopped.
+    }
+    const ctx = this.ctx;
+    this.ctx = null;
+    this.master = null;
+    this.breezeGain = null;
+    this.rainGain = null;
+    this.breezeSrc = null;
+    this.rainSrc = null;
+    if (ctx && ctx.state !== "closed") void ctx.close().catch(() => undefined);
+  }
+
+  private ensure(): AudioContext | null {
+    if (this.disposed) return null;
+    if (this.ctx) return this.ctx;
+    const Ctor = audioCtor();
+    if (!Ctor) return null;
+    try {
+      const ctx = new Ctor();
+      const master = ctx.createGain();
+      master.gain.value = this.muted ? 0 : 1;
+      master.connect(ctx.destination);
+
+      const pink = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      fillPink(pink.getChannelData(0));
+      const white = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      const whiteData = white.getChannelData(0);
+      for (let i = 0; i < whiteData.length; i += 1) whiteData[i] = Math.random() * 2 - 1;
+      this.burstBuffer = white;
+
+      const breezeFilter = ctx.createBiquadFilter();
+      breezeFilter.type = "lowpass";
+      breezeFilter.frequency.value = 780;
+      breezeFilter.Q.value = 0.4;
+      const breezeGain = ctx.createGain();
+      breezeGain.gain.value = 0;
+      const breezeSrc = ctx.createBufferSource();
+      breezeSrc.buffer = pink;
+      breezeSrc.loop = true;
+      breezeSrc.connect(breezeFilter).connect(breezeGain).connect(master);
+      breezeSrc.start();
+
+      const rainFilter = ctx.createBiquadFilter();
+      rainFilter.type = "bandpass";
+      rainFilter.frequency.value = 1900;
+      rainFilter.Q.value = 0.7;
+      const rainGain = ctx.createGain();
+      rainGain.gain.value = 0;
+      const rainSrc = ctx.createBufferSource();
+      rainSrc.buffer = white;
+      rainSrc.loop = true;
+      rainSrc.connect(rainFilter).connect(rainGain).connect(master);
+      rainSrc.start();
+
+      this.ctx = ctx;
+      this.master = master;
+      this.breezeGain = breezeGain;
+      this.rainGain = rainGain;
+      this.breezeSrc = breezeSrc;
+      this.rainSrc = rainSrc;
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  private canPlay(): boolean {
+    return Boolean(this.ctx && this.master && this.unlocked && !this.muted && !this.disposed && this.ctx.state === "running");
+  }
+
+  private applyAmbient(weather: WeatherType, timeOfDay: number, windStrength: number): void {
+    const ctx = this.ctx;
+    const breezeGain = this.breezeGain;
+    const rainGain = this.rainGain;
+    if (!ctx || !breezeGain || !rainGain) return;
+
+    const wind = Math.min(1, Math.max(0, windStrength));
+    const day = dayAmount(timeOfDay);
+    const storm = weather === "storm";
+    const raining = weather === "rain" || storm;
+    const breeze =
+      0.012 + wind * 0.038 + (storm ? 0.018 : weather === "breezy" ? 0.012 : 0);
+    const rain = storm ? 0.04 : weather === "rain" ? 0.026 : 0;
+    const now = ctx.currentTime;
+    breezeGain.gain.setTargetAtTime(this.muted ? 0 : Math.min(0.07, breeze), now, 0.45);
+    rainGain.gain.setTargetAtTime(this.muted ? 0 : rain, now, 0.4);
+
+    if (!this.scheduled) {
+      this.nextBird = now + 1.5;
+      this.nextCricket = now + 1;
+      this.nextThunder = now + 4;
+      this.nextDrip = now + 0.4;
+      this.scheduled = true;
+    }
+    if (storm && this.lastWeather !== "storm") this.nextThunder = Math.min(this.nextThunder, now + 2.2);
+    this.lastWeather = weather;
+
+    if (!this.canPlay()) return;
+
+    if (day > 0.35 && now >= this.nextBird) {
+      this.chirp(0.02 + day * 0.012);
+      const gap = storm ? 10 : weather === "rain" ? 6.5 : 3.4;
+      this.nextBird = now + gap + Math.random() * 5;
+    }
+    if (day < 0.55 && now >= this.nextCricket) {
+      this.cricket((1 - day) * 0.012);
+      this.nextCricket = now + 1.1 + Math.random() * 2.4;
+    }
+    if (raining && now >= this.nextDrip) {
+      this.tone(860 + Math.random() * 520, 0.035, "sine", storm ? 0.012 : 0.008);
+      this.nextDrip = now + (storm ? 0.08 : 0.16) + Math.random() * 0.22;
+    }
+    if (storm && now >= this.nextThunder) {
+      this.tone(54, 1.5, "sine", 0.03, 0, 34);
+      this.noiseBurst(1.3, 110, 0.02, "lowpass");
+      this.nextThunder = now + 9 + Math.random() * 11;
+    }
+  }
+
+  private chirp(gain: number): void {
+    const a = PENTATONIC[Math.floor(Math.random() * (PENTATONIC.length - 1))] ?? 523;
+    const b = PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)] ?? 659;
+    this.tone(a, 0.11, "sine", gain, 0, b);
+    this.tone(b, 0.16, "sine", gain * 0.8, 0.1);
+  }
+
+  private cricket(gain: number): void {
+    for (let i = 0; i < 5; i += 1) {
+      this.tone(3380 + (i % 2) * 160, 0.03, "sine", gain, i * 0.046);
+    }
+  }
+
+  private tone(
+    freq: number,
+    dur: number,
+    type: OscillatorType,
+    gain: number,
+    delay = 0,
+    slideTo?: number
+  ): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || !this.canPlay()) return;
+    const start = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const amp = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(40, freq), start);
+    if (slideTo && slideTo > 0) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), start + dur);
+    }
+    amp.gain.setValueAtTime(0.0001, start);
+    amp.gain.exponentialRampToValueAtTime(Math.max(0.0001, gain), start + Math.min(0.02, dur * 0.4));
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + Math.max(0.03, dur));
+    osc.connect(amp).connect(master);
+    osc.start(start);
+    osc.stop(start + dur + 0.03);
+  }
+
+  private noiseBurst(dur: number, filterFreq: number, gain: number, type: BiquadFilterType): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    const buffer = this.burstBuffer;
+    if (!ctx || !master || !buffer || !this.canPlay()) return;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = filterFreq;
+    const amp = ctx.createGain();
+    const start = ctx.currentTime;
+    amp.gain.setValueAtTime(Math.max(0.0001, gain), start);
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + Math.max(0.04, dur));
+    src.connect(filter).connect(amp).connect(master);
+    src.start(start);
+    src.stop(start + dur + 0.02);
+  }
+}

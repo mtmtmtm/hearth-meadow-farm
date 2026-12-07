@@ -1,0 +1,306 @@
+"use client";
+
+import type { FarmState, PlayerAction, WeatherType } from "@/lib/types";
+import {
+  CloudLightning,
+  CloudRain,
+  Coins,
+  House,
+  Locate,
+  PenLine,
+  Store,
+  Sun,
+  Tractor,
+  Users,
+  Volume2,
+  VolumeX,
+  Wind,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+const TIME_PRESETS = [
+  { label: "Morning", time: 0.32 },
+  { label: "Golden", time: 0.72 },
+  { label: "Night", time: 0.9 },
+] as const;
+
+const WEATHER_PRESETS: Array<{ id: WeatherType; label: string }> = [
+  { id: "sunny", label: "Sunny" },
+  { id: "rain", label: "Rain" },
+  { id: "storm", label: "Storm" },
+];
+
+export interface TopBarProps {
+  state: FarmState;
+  muted: boolean;
+  isVisiting: boolean;
+  visitingFarmLabel?: string;
+  onToggleMute: () => void;
+  onAction: (action: PlayerAction) => void;
+  onOpenShop: () => void;
+  onOpenNeighbors: () => void;
+  onCenterCamera: () => void;
+  onFocusCoord?: (x: number, z: number) => void;
+  onReturnHome: () => void;
+  onLeaveNote: () => void;
+}
+
+function clockParts(timeOfDay: number): { name: string; clock: string } {
+  const t = ((timeOfDay % 1) + 1) % 1;
+  const hours = t * 24;
+  const hour = Math.floor(hours);
+  const minute = Math.floor((hours - hour) * 60);
+  const suffix = hour >= 12 ? "pm" : "am";
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  const clock = `${hour12}:${minute.toString().padStart(2, "0")} ${suffix}`;
+  let name = "Night";
+  if (t >= 0.22 && t < 0.3) name = "Dawn";
+  else if (t >= 0.3 && t < 0.46) name = "Morning";
+  else if (t >= 0.46 && t < 0.66) name = "Midday";
+  else if (t >= 0.66 && t < 0.82) name = "Golden";
+  else if (t >= 0.82 && t < 0.9) name = "Dusk";
+  return { name, clock };
+}
+
+function weatherWord(weather: WeatherType): string {
+  if (weather === "sunny") return "Sunny";
+  if (weather === "breezy") return "Breezy";
+  if (weather === "rain") return "Rain";
+  return "Storm";
+}
+
+function WeatherGlyph({ weather }: { weather: WeatherType }) {
+  const className = "h-3.5 w-3.5";
+  if (weather === "rain") return <CloudRain className={className} strokeWidth={2.25} />;
+  if (weather === "storm") return <CloudLightning className={className} strokeWidth={2.25} />;
+  if (weather === "breezy") return <Wind className={className} strokeWidth={2.25} />;
+  return <Sun className={className} strokeWidth={2.25} />;
+}
+
+function ownsTractor(state: FarmState): boolean {
+  if (state.inventory.machinery.tractor > 0) return true;
+  return state.tiles.some((tile) => tile.structure?.type === "tractor");
+}
+
+const chip =
+  "ink-btn inline-flex items-center gap-1.5 rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs text-[var(--ink)]";
+
+export function TopBar({
+  state,
+  muted,
+  isVisiting,
+  visitingFarmLabel,
+  onToggleMute,
+  onAction,
+  onOpenShop,
+  onOpenNeighbors,
+  onCenterCamera,
+  onFocusCoord,
+  onReturnHome,
+  onLeaveNote,
+}: TopBarProps) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(state.name);
+  const [peekOpen, setPeekOpen] = useState(false);
+  const peekRef = useRef<HTMLDivElement>(null);
+  const clock = clockParts(state.clock.timeOfDay);
+  const escaped = state.enclosure.escapedAnimalIds.length;
+  const gaps = state.enclosure.openGaps.length;
+  const damaged = state.enclosure.damagedFences.length;
+  const alarm = escaped > 0 || gaps > 0;
+  const secure = !alarm && state.enclosure.closedPenCount > 0 && damaged === 0;
+  const ownerLabel = visitingFarmLabel?.trim() || "a neighbor";
+
+  useEffect(() => {
+    if (!editing) setDraft(state.name);
+  }, [editing, state.name]);
+
+  useEffect(() => {
+    if (!peekOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!peekRef.current?.contains(event.target as Node)) setPeekOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [peekOpen]);
+
+  const commitName = () => {
+    const name = draft.trim();
+    if (name && name !== state.name) onAction({ type: "set_farm_name", name, ownerName: state.ownerName });
+    setEditing(false);
+  };
+
+  const focusAlarm = () => {
+    const animal = state.animals.find((candidate) => state.enclosure.escapedAnimalIds.includes(candidate.id));
+    if (animal) {
+      onFocusCoord?.(animal.x, animal.z);
+      return;
+    }
+    const spot = state.enclosure.openGaps[0] ?? state.enclosure.damagedFences[0];
+    if (spot) onFocusCoord?.(spot.x + 0.5, spot.z + 0.5);
+  };
+
+  let penLabel = "Open Meadow";
+  if (escaped > 0 && (gaps > 0 || damaged > 0)) penLabel = `Fence Gap / ${escaped} Escaped!`;
+  else if (escaped > 0) penLabel = `${escaped} Escaped!`;
+  else if (gaps > 0) penLabel = "Fence Gap";
+  else if (damaged > 0) penLabel = "Damaged Fence";
+  else if (secure) penLabel = "Pens Secure";
+
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-30 p-3">
+      <style>{`@keyframes fence-gap-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(184, 75, 61, 0.45); } 70% { box-shadow: 0 0 0 8px rgba(184, 75, 61, 0); } }`}</style>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5">
+          {editing && !isVisiting ? (
+            <input
+              autoFocus
+              value={draft}
+              maxLength={32}
+              aria-label="Farm name"
+              onChange={(event) => setDraft(event.target.value)}
+              onBlur={commitName}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") commitName();
+                if (event.key === "Escape") setEditing(false);
+              }}
+              className="ink-panel select-text w-40 rounded-full bg-[var(--cream)] px-3 py-1 text-sm outline-none"
+            />
+          ) : isVisiting ? (
+            <span className={`${chip} max-w-[12rem]`}>
+              <span className="truncate text-sm">{state.name}</span>
+            </span>
+          ) : (
+            <button type="button" className={chip} onClick={() => setEditing(true)} title="Rename the farm">
+              <span className="max-w-[10rem] truncate text-sm">{state.name}</span>
+              <PenLine className="h-3 w-3 opacity-70" strokeWidth={2.25} />
+            </button>
+          )}
+
+          <span className="inline-flex items-center gap-1 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-2.5 py-1 text-sm shadow-[0_2px_0_rgba(73,51,43,0.3)]">
+            <Coins className="h-3.5 w-3.5" strokeWidth={2.25} />
+            {state.coins.toLocaleString()}
+          </span>
+
+          <div className="relative" ref={peekRef}>
+            <button
+              type="button"
+              className={chip}
+              aria-expanded={peekOpen}
+              onClick={() => setPeekOpen((open) => !open)}
+              title="Peek at the time and weather"
+            >
+              <WeatherGlyph weather={state.clock.weather} />
+              <span>
+                Day {state.clock.dayCount} · {clock.name} {clock.clock}
+              </span>
+              <span className="text-[var(--ink-soft)]">{weatherWord(state.clock.weather)}</span>
+            </button>
+            {peekOpen && (
+              <div className="ink-panel absolute left-0 top-[calc(100%+0.4rem)] z-40 w-52 rounded-2xl p-2.5">
+                <p className="px-1 pb-1 text-[10px] uppercase tracking-wide text-[var(--ink-soft)]">Time of day</p>
+                <div className="flex flex-wrap gap-1">
+                  {TIME_PRESETS.map((preset) => {
+                    const active = Math.abs(state.clock.timeOfDay - preset.time) < 0.045;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        className={`${chip} ${active ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
+                        onClick={() => onAction({ type: "set_time_debug", timeOfDay: preset.time })}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="px-1 pb-1 pt-2 text-[10px] uppercase tracking-wide text-[var(--ink-soft)]">Weather</p>
+                <div className="flex flex-wrap gap-1">
+                  {WEATHER_PRESETS.map((preset) => {
+                    const active = state.clock.weather === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`${chip} ${active ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
+                        onClick={() => onAction({ type: "set_weather_debug", weather: preset.id })}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={focusAlarm}
+            className={`ink-btn inline-flex items-center rounded-full px-2.5 py-1 text-xs ${
+              alarm || damaged > 0
+                ? "bg-[var(--terracotta)] text-[var(--cream)]"
+                : secure
+                  ? "bg-[var(--forest)] text-[var(--cream)]"
+                  : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            style={alarm || damaged > 0 ? { animation: "fence-gap-pulse 1.6s ease-out infinite" } : undefined}
+            title={alarm ? "Center on the gap or escaped animal" : "Enclosure"}
+          >
+            {penLabel}
+          </button>
+        </div>
+
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
+          {!isVisiting && (
+            <button type="button" className={chip} onClick={onOpenShop}>
+              <Store className="h-3.5 w-3.5" strokeWidth={2.25} />
+              Shop & Market
+            </button>
+          )}
+          <button type="button" className={chip} onClick={onOpenNeighbors}>
+            <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
+            Neighbors / Visit
+          </button>
+          <button
+            type="button"
+            className={chip}
+            onClick={onToggleMute}
+            aria-pressed={muted}
+            aria-label={muted ? "Unmute meadow sounds" : "Audio Mute"}
+            title={muted ? "Unmute" : "Audio Mute"}
+          >
+            {muted ? <VolumeX className="h-3.5 w-3.5" strokeWidth={2.25} /> : <Volume2 className="h-3.5 w-3.5" strokeWidth={2.25} />}
+          </button>
+          <button type="button" className={chip} onClick={onCenterCamera} aria-label="Center Camera" title="Center Camera">
+            <Locate className="h-3.5 w-3.5" strokeWidth={2.25} />
+          </button>
+          {!isVisiting && ownsTractor(state) && (
+            <button
+              type="button"
+              className={`${chip} ${state.player.ridingTractor ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
+              aria-pressed={state.player.ridingTractor}
+              onClick={() => onAction({ type: "toggle_tractor" })}
+            >
+              <Tractor className="h-3.5 w-3.5" strokeWidth={2.25} />
+              {state.player.ridingTractor ? "Riding Tractor" : "Ride Tractor"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isVisiting && (
+        <div className="pointer-events-auto ink-panel mx-auto mt-2 flex w-fit max-w-full flex-wrap items-center justify-center gap-2 rounded-full px-3 py-1.5 text-sm">
+          <span>Visiting {ownerLabel}&apos;s Farm</span>
+          <button type="button" className={chip} onClick={onLeaveNote}>
+            Leave Guestbook Note
+          </button>
+          <button type="button" className={`${chip} bg-[var(--wheat)]`} onClick={onReturnHome}>
+            <House className="h-3.5 w-3.5" strokeWidth={2.25} />
+            Return Home
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1493 @@
+import * as THREE from "three";
+import { ANIMAL_CATALOG, CROP_CATALOG, PARCEL_CATALOG } from "@/lib/catalog";
+import {
+  WORLD_SIZE, getTile, inBounds, tileIndex,
+  type AnimalInstance, type CropId, type FarmState, type FarmTile, type MachineryId, type ToolMode,
+} from "@/lib/types";
+import { StyleBAtlas, STYLE_B, TAU, seededInk, type FarmerPose, type GrowthStage, type StyleBSprite } from "./styleBAtlas";
+
+type TilePoint = { x: number; z: number };
+type Pick = { tile: TilePoint; animalId?: string };
+type ArtMesh = THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+
+export interface FarmSceneOptions {
+  getState: () => FarmState;
+  getTool: () => ToolMode;
+  getCrop: () => CropId;
+  getMachinery: () => MachineryId;
+  isVisiting: () => boolean;
+  onHoverTile: (tile: TilePoint | null) => void;
+  onTileClick: (x: number, z: number, animalId?: string) => void;
+  onTileDragPaint: (tiles: TilePoint[]) => void;
+}
+
+const CENTER = WORLD_SIZE / 2;
+const DIAGONAL = new THREE.Vector3(1, 1.05, 1).normalize().multiplyScalar(90);
+const DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+const PAINT_TOOLS = new Set<ToolMode>(["till", "plant", "water", "harvest", "fence", "spray", "remove"]);
+const P = STYLE_B;
+const GRID = WORLD_SIZE * 2;
+const GROUND_RESOLUTION = 2048;
+const clamp = THREE.MathUtils.clamp;
+const lerp = THREE.MathUtils.lerp;
+const damp = THREE.MathUtils.damp;
+
+function tileVariant(seed: number) {
+  return Math.abs(Math.floor(seed * 997)) % 3;
+}
+
+function makeCanvas(width: number, height = width) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Unable to create the farm terrain canvas.");
+  context.lineCap = "round";
+  context.lineJoin = "round";
+  return { canvas, context };
+}
+
+function canvasTexture(canvas: HTMLCanvasElement) {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  return texture;
+}
+
+function wash(g: CanvasRenderingContext2D, x: number, z: number, radius: number, color: string, alpha: string) {
+  const gradient = g.createRadialGradient(x, z, 0, x, z, radius);
+  gradient.addColorStop(0, color + alpha);
+  gradient.addColorStop(.58, color + alpha);
+  gradient.addColorStop(1, color + "00");
+  g.fillStyle = gradient;
+  g.fillRect(x - radius, z - radius, radius * 2, radius * 2);
+}
+
+function inkStroke(g: CanvasRenderingContext2D, color: string, width: number, x: number, z: number, dx: number, dz: number) {
+  g.strokeStyle = color;
+  g.lineWidth = width;
+  g.beginPath();
+  g.moveTo(x, z);
+  g.quadraticCurveTo(x + dx * .43, z + dz * .69, x + dx, z + dz);
+  g.stroke();
+}
+
+class GroundPaint {
+  private readonly surface = makeCanvas(GROUND_RESOLUTION);
+  private readonly meadow = makeCanvas(GROUND_RESOLUTION);
+  readonly texture = canvasTexture(this.surface.canvas);
+  private seed = Number.NaN;
+  private readonly keys = new Map<number, string>();
+
+  private paintMeadow(seed: number) {
+    this.seed = seed;
+    this.keys.clear();
+    const { context: g, canvas } = this.meadow;
+    const scale = canvas.width / WORLD_SIZE;
+    const rand = seededInk(seed);
+    g.setTransform(scale, 0, 0, scale, 0, 0);
+    g.fillStyle = P.meadow;
+    g.fillRect(0, 0, WORLD_SIZE, WORLD_SIZE);
+    for (let i = 0; i < 330; i++) {
+      wash(g, rand() * WORLD_SIZE, rand() * WORLD_SIZE, .28 + rand() * 3.2, i % 3 ? P.meadowLight : P.meadowDark, i % 4 ? "38" : "60");
+    }
+    for (let i = 0; i < 4900; i++) {
+      const x = rand() * WORLD_SIZE, z = rand() * WORLD_SIZE, r = rand();
+      inkStroke(g, i % 3 ? "#3d55242d" : "#f5d78b55", .008 + r * .008, x, z, .026 + r * .081, -.018 - r * .053);
+      if (i % 9 === 0) inkStroke(g, "#53603151", .013, x + .033, z + .031, .047, -.11);
+    }
+  }
+
+  update(state: FarmState) {
+    if (this.seed !== state.seed) this.paintMeadow(state.seed);
+    const unlocked = new Set(state.unlockedParcels);
+    let changed = false;
+    for (const tile of state.tiles) {
+      const { x, z, ground, parcelId } = tile;
+      const id = tileIndex(x, z);
+      const moisture = Math.round(tile.moisture * 7);
+      const wet = tile.moisture > .5;
+      const graze = Math.round(tile.grazed * 5);
+      const locked = !unlocked.has(parcelId);
+      const edges = DIRECTIONS.map(([dx, dz]) => getTile(state, x + dx, z + dz));
+      const joins = edges.map(neighbor => neighbor?.ground === ground);
+      const borders = edges.map(neighbor => Boolean(neighbor && !unlocked.has(neighbor.parcelId) !== locked));
+      const key = [ground, ground === "soil" && moisture, ground === "soil" && wet, graze, locked, tile.enclosureId,
+        ...joins, ...borders].join("/");
+      if (this.keys.get(id) === key) continue;
+      this.keys.set(id, key);
+      this.paintTile(tile, moisture / 7, wet, graze / 5, locked, joins, borders);
+      changed = true;
+    }
+    if (changed) this.texture.needsUpdate = true;
+  }
+
+  private paintTile(tile: FarmTile, moisture: number, wet: boolean, graze: number, locked: boolean, joins: boolean[], borders: boolean[]) {
+    const { context: g, canvas } = this.surface;
+    const { x, z, ground } = tile;
+    const scale = canvas.width / WORLD_SIZE;
+    const sx = Math.round(x * scale), sz = Math.round(z * scale);
+    const sw = Math.round((x + 1) * scale) - sx, sh = Math.round((z + 1) * scale) - sz;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.drawImage(this.meadow.canvas, sx, sz, sw, sh, sx, sz, sw, sh);
+    g.save();
+    g.beginPath();
+    g.rect(sx, sz, sw, sh);
+    g.clip();
+    g.setTransform(scale, 0, 0, scale, x * scale, z * scale);
+    const rand = seededInk(x * 7221 + z * 3167 + this.seed);
+    if (ground === "path" || ground === "soil" || ground === "water") {
+      const [right, left, bottom, top] = joins;
+      const horizontal = ground === "path" && (left || right) && !top && !bottom;
+      const vertical = ground === "path" && (top || bottom) && !left && !right;
+      const inset = ground === "water" ? .018 : .06;
+      const shape = new Path2D();
+      const x0 = left ? -.22 : inset + (vertical ? .1 : 0) + rand() * .047;
+      const x1 = right ? 1.22 : 1 - inset - (vertical ? .1 : 0) - rand() * .047;
+      const z0 = top ? -.22 : inset + (horizontal ? .11 : 0) + rand() * .048;
+      const z1 = bottom ? 1.22 : 1 - inset - (horizontal ? .11 : 0) - rand() * .048;
+      const radius = ground === "soil" ? .16 : .28;
+      shape.roundRect(x0, z0, x1 - x0, z1 - z0, [
+        top && left ? 0 : radius, top && right ? 0 : radius,
+        bottom && right ? 0 : radius, bottom && left ? 0 : radius,
+      ]);
+      const fill = ground === "water" ? P.pond : ground === "path" ? P.path : wet ? "#745043" : "#a66e49";
+      // Feather the outside before placing the smaller ink contours and furrows.
+      g.strokeStyle = ground === "water" ? "#53674779" : fill + "48";
+      g.lineWidth = .14;
+      g.stroke(shape);
+      g.strokeStyle = ground === "water" ? "#3b6e69c5" : fill + "80";
+      g.lineWidth = .073;
+      g.stroke(shape);
+      g.fillStyle = fill;
+      g.fill(shape);
+      g.save();
+      g.clip(shape);
+      wash(g, .17, .2, .94, ground === "water" ? "#b3c49b" : P.pathLight, ground === "soil" ? (wet ? "28" : "51") : "57");
+      wash(g, .82, .91, .77, ground === "water" ? P.deep : P.furrow, ground === "soil" ? "92" : "45");
+      if (ground === "soil") {
+        for (let i = 0; i < 4; i++) {
+          const row = .18 + i * .197 + rand() * .039;
+          const start = x0 + .025 + rand() * .12, end = x1 - start + x0;
+          inkStroke(g, wet ? "#3b2b28ad" : "#5e4031a3", .021 + rand() * .031, start, row, end - start, .09);
+          inkStroke(g, wet ? "#bd92716b" : "#efb178a5", .014 + rand() * .021, start + .031, row - .05, end - start - .041, .095);
+        }
+      }
+      for (let i = 0; i < (ground === "water" ? 13 : 30); i++) {
+        const x1 = rand(), z1 = rand(), r = rand();
+        if (ground === "water") {
+          inkStroke(g, i % 3 ? "#d6e4b95c" : "#2b665a50", .009 + r * .014, x1, z1, .09 + r * .17, (r - .5) * .055);
+        } else {
+          inkStroke(g, i % 2 ? "#49332b46" : "#ffda9a71", .008 + r * .012, x1, z1, .041 + r * .053, -.029 - r * .044);
+          if (i % 4 === 0) inkStroke(g, "#49332b53", .012, x1 - .01, z1 - .035, .076, .032);
+        }
+      }
+      if (ground === "soil" && wet) wash(g, .55, .61, .61, "#3e3334", moisture > .75 ? "41" : "24");
+      g.restore();
+      if (ground === "water") {
+        g.strokeStyle = "#d4d5a198";
+        g.lineWidth = .018;
+        g.stroke(shape);
+      }
+    } else if (graze > 0) {
+      for (let i = 0; i < 5; i++) {
+        wash(g, .27 + rand() * .5, .22 + rand() * .55, .17 + rand() * .23, i % 2 ? P.pathLight : P.grassEdge, graze > .5 ? "90" : "48");
+      }
+    }
+    if (locked) {
+      g.fillStyle = "#e4d6a34e";
+      g.fillRect(0, 0, 1, 1);
+      g.globalAlpha = .23;
+      g.fillStyle = PARCEL_CATALOG[tile.parcelId].accentColor;
+      g.fillRect(0, 0, 1, 1);
+      g.globalAlpha = 1;
+    }
+    for (const [i, border] of borders.entries()) {
+      if (!border) continue;
+      const [dx, dz] = DIRECTIONS[i];
+      const edge = [dx > 0 ? 1 : 0, dz > 0 ? 1 : 0];
+      const mist = g.createLinearGradient(edge[0], edge[1], edge[0] - dx * .33, edge[1] - dz * .33);
+      mist.addColorStop(0, locked ? "#f5dca88a" : "#fff2b649");
+      mist.addColorStop(1, "#f5dca800");
+      g.fillStyle = mist;
+      g.fillRect(0, 0, 1, 1);
+      inkStroke(g, "#594a3758", .019, edge[0] - dx * .018, edge[1] - dz * .018, Math.abs(dz), Math.abs(dx));
+    }
+    g.restore();
+  }
+}
+
+class Terrain {
+  readonly ground = new GroundPaint();
+  readonly surface: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  private readonly side: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  private readonly heights = new Float32Array((GRID + 1) ** 2);
+  private readonly elevations = new Float32Array(WORLD_SIZE ** 2).fill(Number.NaN);
+
+  constructor(scene: THREE.Scene) {
+    const geometry = new THREE.BufferGeometry();
+    const uv: number[] = [], index: number[] = [];
+    for (let z = 0; z <= GRID; z++) for (let x = 0; x <= GRID; x++) {
+      uv.push(x / GRID, 1 - z / GRID);
+      if (x < GRID && z < GRID) {
+        const v = z * (GRID + 1) + x;
+        index.push(v, v + GRID + 1, v + 1, v + 1, v + GRID + 1, v + GRID + 2);
+      }
+    }
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array((GRID + 1) ** 2 * 3), 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geometry.setIndex(index);
+    this.surface = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ map: this.ground.texture }));
+    this.side = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
+      map: this.paintEdges(), vertexColors: true, side: THREE.DoubleSide,
+    }));
+    scene.add(this.surface, this.side);
+  }
+
+  private paintEdges() {
+    const { canvas, context: g } = makeCanvas(1024, 128);
+    const rand = seededInk(7320);
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < 1400; i++) {
+      const x = rand() * 1024, z = rand() * 128, r = rand();
+      inkStroke(g, i % 3 ? "#4b302532" : "#553f0663", .4 + r * .8, x, z, 1 + r * 9, -1 - r * 5);
+      if (i % 7 !== 0) continue;
+      g.fillStyle = "#ffdf96b3";
+      g.strokeStyle = "#5e4031aa";
+      g.beginPath();
+      g.ellipse(x, z, 1 + r * 5.8, 1 + r * 2.6, -.31, 0, TAU);
+      g.fill();
+      g.stroke();
+    }
+    const texture = canvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    return texture;
+  }
+
+  update(state: FarmState) {
+    let reshaped = false;
+    for (const tile of state.tiles) {
+      const index = tileIndex(tile.x, tile.z), y = Math.fround(tile.elevation);
+      if (this.elevations[index] === y) continue;
+      this.elevations[index] = y;
+      reshaped = true;
+    }
+    if (reshaped) this.reshape();
+    this.ground.update(state);
+    return reshaped;
+  }
+
+  private elevation(x: number, z: number) {
+    return this.elevations[tileIndex(clamp(x, 0, WORLD_SIZE - 1), clamp(z, 0, WORLD_SIZE - 1))] || 0;
+  }
+
+  private reshape() {
+    const positions = this.surface.geometry.getAttribute("position");
+    for (let z = 0; z <= GRID; z++) for (let x = 0; x <= GRID; x++) {
+      const tx = x / 2 - .5, tz = z / 2 - .5;
+      const x0 = Math.floor(tx), z0 = Math.floor(tz);
+      const y = lerp(
+        lerp(this.elevation(x0, z0), this.elevation(x0 + 1, z0), tx - x0),
+        lerp(this.elevation(x0, z0 + 1), this.elevation(x0 + 1, z0 + 1), tx - x0),
+        tz - z0,
+      );
+      const vertex = z * (GRID + 1) + x;
+      this.heights[vertex] = y;
+      positions.setXYZ(vertex, x * .5, y, z * .5);
+    }
+    positions.needsUpdate = true;
+    this.surface.geometry.computeBoundingSphere();
+    this.surface.geometry.computeBoundingBox();
+    this.reshapeSides();
+  }
+
+  private reshapeSides() {
+    const outline: TilePoint[] = [];
+    for (let i = 0; i < GRID; i++) outline.push({ x: i * .5, z: 0 });
+    for (let i = 0; i < GRID; i++) outline.push({ x: WORLD_SIZE, z: i * .5 });
+    for (let i = GRID; i > 0; i--) outline.push({ x: i * .5, z: WORLD_SIZE });
+    for (let i = GRID; i > 0; i--) outline.push({ x: 0, z: i * .5 });
+    const positions: number[] = [], colors: number[] = [], uv: number[] = [];
+    const strata = [
+      { inset: 0, y: 0, color: P.ink },
+      { inset: .11, y: .13, color: "#927353" },
+      { inset: .17, y: .29, color: P.earth },
+      { inset: .2, y: .69, color: P.clay },
+      { inset: .13, y: 1.13, color: "#9c6047" },
+      { inset: .06, y: 1.41, color: P.base },
+    ];
+    const vertex = (index: number, layer: number) => {
+      const { x, z } = outline[index % outline.length], stratum = strata[layer];
+      const rough = .045 * Math.sin(index * .45 + layer) + .021 * Math.cos(index * 2.1 + layer * .8);
+      const bevelX = x + Math.sign(x - CENTER) * stratum.inset * Math.pow(Math.abs(x - CENTER) / CENTER, 18);
+      const bevelZ = z + Math.sign(z - CENTER) * stratum.inset * Math.pow(Math.abs(z - CENTER) / CENTER, 18);
+      positions.push(bevelX, this.height(x, z) - stratum.y + (layer ? rough : 0), bevelZ);
+      const color = new THREE.Color(stratum.color).multiplyScalar(.84 + .16 * ((index % (GRID * 2)) < GRID ? 1 : .42));
+      colors.push(color.r, color.g, color.b);
+      uv.push(index / 27, 1 - layer / (strata.length - 1));
+    };
+    for (let i = 0; i < outline.length; i++) for (let layer = 0; layer < strata.length - 1; layer++) {
+      vertex(i, layer); vertex(i + 1, layer + 1); vertex(i + 1, layer);
+      vertex(i, layer); vertex(i, layer + 1); vertex(i + 1, layer + 1);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    this.side.geometry.dispose();
+    this.side.geometry = geometry;
+  }
+
+  height(x: number, z: number) {
+    const sx = clamp(x * 2, 0, GRID), sz = clamp(z * 2, 0, GRID);
+    const col = Math.min(Math.floor(sx), GRID - 1), row = Math.min(Math.floor(sz), GRID - 1);
+    const fx = sx - col, fz = sz - row, i = row * (GRID + 1) + col;
+    const a = this.heights[i], b = this.heights[i + 1];
+    const c = this.heights[i + GRID + 1], d = this.heights[i + GRID + 2];
+    return fx + fz <= 1 ? a + (b - a) * fx + (c - a) * fz : d + (c - d) * (1 - fx) + (b - d) * (1 - fz);
+  }
+
+  tint(color: THREE.Color) {
+    this.surface.material.color.copy(color);
+    this.side.material.color.copy(color);
+  }
+
+  dispose() {
+    this.ground.texture.dispose();
+    this.side.material.map?.dispose();
+    for (const mesh of [this.surface, this.side]) {
+      mesh.geometry.dispose();
+      mesh.material.dispose();
+    }
+  }
+}
+
+
+const LIGHT = [
+  { at: 0, sky: "#1d283d", horizon: "#49516b", tint: "#8393b6", night: 1 },
+  { at: .20, sky: "#44445e", horizon: "#a6747b", tint: "#ac95b0", night: .73 },
+  { at: .27, sky: "#d88e7d", horizon: "#f3ca91", tint: "#ffceb0", night: .12 },
+  { at: .40, sky: "#cdd69b", horizon: "#f4ddab", tint: "#fff7df", night: 0 },
+  { at: .55, sky: "#ced6ab", horizon: "#f5dda9", tint: "#fff8e8", night: 0 },
+  { at: .72, sky: "#d8ad70", horizon: "#fadd98", tint: "#ffdb9c", night: .04 },
+  { at: .80, sky: "#9f7786", horizon: "#e5a371", tint: "#e5a794", night: .23 },
+  { at: .89, sky: "#3e415a", horizon: "#796479", tint: "#a393b1", night: .79 },
+  { at: 1, sky: "#1d283d", horizon: "#49516b", tint: "#8393b6", night: 1 },
+].map(frame => ({ ...frame, sky: new THREE.Color(frame.sky), horizon: new THREE.Color(frame.horizon), tint: new THREE.Color(frame.tint) }));
+
+interface Figure {
+  mesh: ArtMesh;
+  art: StyleBSprite;
+  shadow: ArtMesh | null;
+  castsSilhouette: boolean;
+  scale: number;
+}
+
+interface AnimatedFigure {
+  figure: Figure;
+  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow";
+  x: number;
+  z: number;
+  phase: number;
+  detail?: ArtMesh;
+  droplets?: ArtMesh[];
+}
+
+interface TileArt {
+  key: string;
+  group: THREE.Group;
+  animated: AnimatedFigure[];
+  figures: Figure[];
+}
+
+interface AnimalArt {
+  figure: Figure;
+  product: ArtMesh;
+  alert: ArtMesh;
+  heart: ArtMesh;
+  ripple: ArtMesh;
+}
+
+interface FlyingDot {
+  mesh: ArtMesh;
+  phase: number;
+  x: number;
+  z: number;
+  altitude: number;
+}
+
+interface Drag {
+  id: number;
+  start: THREE.Vector2;
+  tile: Pick | null;
+  moved: boolean;
+  lastTile: TilePoint | null;
+}
+
+function growthStage(growth: number): GrowthStage {
+  if (growth >= 1) return 3;
+  if (growth >= .53) return 2;
+  return growth >= .23 ? 1 : 0;
+}
+
+function isFence(tile: FarmTile | null) {
+  return tile?.structure?.type === "fence" || tile?.structure?.type === "gate";
+}
+
+function gateAxis(state: FarmState, x: number, z: number) {
+  const [east, west, south, north] = DIRECTIONS.map(([dx, dz]) => Number(isFence(getTile(state, x + dx, z + dz))));
+  return east + west >= south + north ? 0 : 1;
+}
+
+function markerArt(base: string, kind: "tile" | "step" | "target") {
+  const { canvas, context: g } = makeCanvas(128);
+  g.scale(128, 128);
+  g.strokeStyle = base;
+  g.fillStyle = base;
+  if (kind === "tile") {
+    const outline = new Path2D("M.07 .15 Q.08 .06 .17 .07 L.84 .06 Q.94 .07 .94 .17 L.93 .85 Q.9 .94 .82 .94 L.16 .92 Q.065 .91 .06 .83Z");
+    g.globalAlpha = .24;
+    g.fill(outline);
+    g.globalAlpha = 1;
+    g.lineWidth = .032;
+    g.strokeStyle = "#49332bdd";
+    g.stroke(outline);
+    g.strokeStyle = base;
+    g.lineWidth = .015;
+    g.stroke(outline);
+    inkStroke(g, base, .016, .11, .31, .007, -.15);
+    inkStroke(g, base, .02, .87, .69, 0, .17);
+  } else if (kind === "step") {
+    for (const [x, z] of [[.37, .67], [.63, .38]]) {
+      g.beginPath();
+      g.ellipse(x, z, .105, .17, -.24, 0, TAU);
+      g.fill();
+      g.beginPath();
+      g.ellipse(x - .02, z + .2, .067, .07, -.24, 0, TAU);
+      g.fill();
+    }
+  } else {
+    g.lineWidth = .028;
+    for (const radius of [.24, .42]) {
+      g.beginPath();
+      g.ellipse(.5, .5, radius, radius * .89, -.17, .27, TAU - .14);
+      g.stroke();
+    }
+    g.beginPath();
+    g.ellipse(.5, .5, .06, .052, -.17, 0, TAU);
+    g.fill();
+  }
+  return { texture: canvasTexture(canvas), pixelWidth: 128, pixelHeight: 128, pivotY: .5 };
+}
+
+export class FarmScene {
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, .1, 220);
+  private readonly center = new THREE.Vector3(CENTER, 0, CENTER);
+  private readonly target = this.center.clone();
+  private readonly screenShift = new THREE.Vector3();
+  private readonly slopeAxisX = new THREE.Vector3(1, 0, 0);
+  private readonly slopeAxisZ = new THREE.Vector3(0, 0, 1);
+  private readonly terrain: Terrain;
+  private readonly atlas = new StyleBAtlas();
+  private readonly tileArt = new Map<number, TileArt>();
+  private readonly animalArt = new Map<string, AnimalArt>();
+  private readonly figureRoot = new THREE.Group();
+  private readonly overlayRoot = new THREE.Group();
+  private readonly solidMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
+  private readonly effectMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
+  private readonly castMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
+  private readonly geometries = new Map<number, THREE.PlaneGeometry>();
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly cursor = new THREE.Vector2();
+  private readonly pointer = new THREE.Vector2();
+  private readonly shadowMaterial: THREE.MeshBasicMaterial;
+  private readonly farmer: Figure;
+  private readonly sky: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly tint = new THREE.Color(0xffffff);
+  private readonly tintedWeather = new THREE.Color("#8695a0");
+  private readonly skyWeather = new THREE.Color("#58697a");
+  private readonly flashColor = new THREE.Color("#f6e5ff");
+  private readonly rain: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+  private readonly rainSeeds: { x: number; z: number; age: number; speed: number }[] = [];
+  private readonly rainSplashes: ArtMesh[] = [];
+  private readonly flies: FlyingDot[] = [];
+  private readonly pondRipples: (TilePoint & { mesh: ArtMesh; phase: number })[] = [];
+  private readonly pointerPositions = new Map<number, THREE.Vector2>();
+  private readonly paintTiles = new Map<number, TilePoint>();
+  private readonly paintMarks: ArtMesh[] = [];
+  private readonly taskMarks: ArtMesh[] = [];
+  private readonly gapMarks: ArtMesh[] = [];
+  private readonly hoverMark: ArtMesh;
+  private readonly ghost: ArtMesh;
+  private readonly pathArt = markerArt("#fff2c2d9", "step");
+  private readonly activeArt = markerArt("#ffeaa6f7", "target");
+  private readonly hoverArt = markerArt("#fff0ad", "tile");
+  private readonly dragArt = markerArt("#f8c962", "tile");
+  private readonly gapArt = markerArt("#e9704d", "target");
+  private readonly penTint = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
+    color: "#f6e38b", transparent: true, opacity: .19, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+  }));
+  private readonly reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  private readonly lifecycle = new AbortController();
+  private avatar = { x: 0, z: 0 };
+  private avatarId = "";
+  private hoverTile: TilePoint | null = null;
+  private lastHoverId: number | null = null;
+  private pointerOver = false;
+  private lastHoverRefresh = 0;
+  private drag: Drag | null = null;
+  private panning = false;
+  private width = 1;
+  private height = 1;
+  private span = 18;
+  private targetSpan = 18;
+  private rainAmount = 0;
+  private stormAmount = 0;
+  private nightAmount = 0;
+  private windmillAngle = 0;
+  private shadowBearing = .35;
+  private shadowLength = 1;
+  private castOpacity = .28;
+  private elapsed = 0;
+  private worldKey = "";
+  private penKey = "";
+  private previousTiles = new Set<number>();
+  private previousTime = 0;
+  private lastWorldUpdate = -1;
+  private raf = 0;
+
+  constructor(private readonly container: HTMLElement, private readonly options: FarmSceneOptions) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    const canvas = this.renderer.domElement;
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.display = "block";
+    canvas.style.touchAction = "none";
+    canvas.setAttribute("aria-hidden", "true");
+    container.appendChild(canvas);
+
+    this.sky = this.createSky();
+    this.terrain = new Terrain(this.scene);
+    this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
+    this.shadowMaterial = this.effectMaterial(this.atlas.decoration("shadow"));
+    this.shadowMaterial.opacity = .54;
+    this.farmer = this.makeFigure(this.atlas.farmer("idle"), .0225, this.figureRoot, true);
+    this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
+    this.hoverMark.renderOrder = 5;
+    this.ghost = this.effect(this.atlas.crop("turnip", 0, 0), this.overlayRoot);
+    this.ghost.material = new THREE.MeshBasicMaterial({
+      map: this.ghost.material.map, transparent: true, opacity: .68, alphaTest: .13, depthWrite: false, side: THREE.DoubleSide,
+    });
+    this.ghost.renderOrder = 6;
+
+    const stormGeometry = new THREE.BufferGeometry();
+    const count = 160;
+    const stormPositions = new THREE.BufferAttribute(new Float32Array(count * 6), 3);
+    stormPositions.setUsage(THREE.DynamicDrawUsage);
+    stormGeometry.setAttribute("position", stormPositions);
+    this.rain = new THREE.LineSegments(stormGeometry, new THREE.LineBasicMaterial({
+      color: "#c2d5d3", opacity: .44, transparent: true, depthWrite: false,
+    }));
+    this.rain.frustumCulled = false;
+    this.rain.renderOrder = 7;
+    this.scene.add(this.rain);
+    const rand = seededInk(402);
+    for (let i = 0; i < count; i++) {
+      this.rainSeeds.push({ x: rand(), z: rand(), age: rand(), speed: .8 + rand() * .45 });
+      if (i % 8 === 0) this.rainSplashes.push(this.effect(this.atlas.decoration("ripple"), this.overlayRoot));
+    }
+    for (let i = 0; i < 35; i++) {
+      const mesh = this.effect(this.atlas.decoration(i < 11 ? "butterfly" : "firefly"), this.figureRoot);
+      mesh.renderOrder = 4;
+      this.flies.push({ mesh, x: 9 + rand() * 17, z: 9 + rand() * 17, phase: rand() * TAU, altitude: .25 + rand() * 1.1 });
+    }
+
+    this.resize();
+    this.bindControls();
+    this.previousTime = performance.now();
+    this.render(this.previousTime);
+  }
+
+  resize() {
+    this.width = Math.max(1, this.container.clientWidth);
+    this.height = Math.max(1, this.container.clientHeight);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(this.width, this.height, false);
+    this.targetSpan = this.clampSpan(this.targetSpan);
+    this.placeCamera();
+  }
+
+  focusOn(x: number, z: number) {
+    this.target.set(clamp(x, 0, WORLD_SIZE), 0, clamp(z, 0, WORLD_SIZE));
+  }
+
+  resetCamera() {
+    this.target.set(CENTER, 0, CENTER);
+    this.targetSpan = this.clampSpan(18);
+  }
+
+  setHoveredTile(tile: TilePoint | null) {
+    this.hoverTile = tile;
+  }
+
+  private clampSpan(span: number) {
+    return clamp(span, 6.5, Math.max(39, 55 * this.height / this.width));
+  }
+
+  private placeCamera() {
+    const horizontal = this.span * this.width / this.height / 2;
+    this.camera.left = -horizontal;
+    this.camera.right = horizontal;
+    this.camera.top = this.span / 2;
+    this.camera.bottom = -this.span / 2;
+    this.camera.position.copy(this.center).add(DIAGONAL);
+    this.camera.lookAt(this.center);
+    this.camera.updateProjectionMatrix();
+    this.camera.updateMatrixWorld();
+  }
+
+  private createSky() {
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        top: { value: new THREE.Color() }, horizon: { value: new THREE.Color() },
+        stars: { value: 0 }, aspect: { value: 1 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 skyUv;
+        void main() { skyUv = uv; gl_Position = vec4(position.xy, .9999, 1.0); }
+      `,
+      fragmentShader: /* glsl */`
+        uniform vec3 top;
+        uniform vec3 horizon;
+        uniform float stars;
+        uniform float aspect;
+        varying vec2 skyUv;
+        float hash(vec2 p) { return fract(sin(dot(p, vec2(91.41, 37.19))) * 759.612); }
+        void main() {
+          vec3 color = mix(horizon, top, smoothstep(0., 1., skyUv.y));
+          vec2 p = skyUv * vec2(30. * aspect, 30.);
+          vec2 cell = floor(p);
+          float seed = hash(cell);
+          vec2 point = fract(p) - vec2(.2 + hash(cell + 3.) * .6, .2 + hash(cell - 9.) * .6);
+          float star = (1. - smoothstep(.019, .054, length(point))) * step(.966, seed);
+          color += vec3(.88, .76, .59) * star * stars * smoothstep(.37, .86, skyUv.y);
+          color += (hash(gl_FragCoord.xy) - .5) * .011;
+          gl_FragColor = vec4(color, 1.);
+          #include <colorspace_fragment>
+        }
+      `,
+      depthTest: false, depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -100;
+    this.scene.add(mesh);
+    return mesh;
+  }
+
+  private geometry(pivotY: number) {
+    let geometry = this.geometries.get(pivotY);
+    if (!geometry) {
+      geometry = new THREE.PlaneGeometry(1, 1);
+      geometry.translate(0, .5 - pivotY, 0);
+      this.geometries.set(pivotY, geometry);
+    }
+    return geometry;
+  }
+
+  private solidMaterial(art: StyleBSprite) {
+    let material = this.solidMaterials.get(art.texture);
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({ map: art.texture, alphaTest: .34, side: THREE.DoubleSide, color: this.tint });
+      this.solidMaterials.set(art.texture, material);
+    }
+    return material;
+  }
+
+  private effectMaterial(art: StyleBSprite) {
+    let material = this.effectMaterials.get(art.texture);
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({
+        map: art.texture, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      });
+      this.effectMaterials.set(art.texture, material);
+    }
+    return material;
+  }
+
+  private effect(art: StyleBSprite, parent: THREE.Object3D) {
+    const mesh = new THREE.Mesh(this.geometry(art.pivotY), this.effectMaterial(art));
+    mesh.visible = false;
+    parent.add(mesh);
+    return mesh;
+  }
+
+  private makeFigure(art: StyleBSprite, scale: number, parent: THREE.Object3D, shadow: boolean): Figure {
+    const mesh = new THREE.Mesh(this.geometry(art.pivotY), this.solidMaterial(art));
+    mesh.scale.set(art.pixelWidth * scale, art.pixelHeight * scale, 1);
+    mesh.quaternion.copy(this.camera.quaternion);
+    parent.add(mesh);
+    const castsSilhouette = shadow && art.pixelHeight * scale > 1.95;
+    let contact: ArtMesh | null = null;
+    if (castsSilhouette) {
+      let material = this.castMaterials.get(art.texture);
+      if (!material) {
+        material = new THREE.MeshBasicMaterial({
+          map: art.texture, color: "#3c3027", opacity: this.castOpacity, alphaTest: .035,
+          transparent: true, depthWrite: false, side: THREE.DoubleSide,
+        });
+        this.castMaterials.set(art.texture, material);
+      }
+      contact = new THREE.Mesh(this.geometry(art.pivotY), material);
+      parent.add(contact);
+    } else if (shadow) {
+      contact = this.effect(this.atlas.decoration("shadow"), parent);
+    }
+    return { mesh, art, shadow: contact, castsSilhouette, scale };
+  }
+
+  private setArt(figure: Figure, art: StyleBSprite) {
+    if (figure.art === art) return;
+    figure.art = art;
+    figure.mesh.material = this.solidMaterial(art);
+    figure.mesh.geometry = this.geometry(art.pivotY);
+  }
+
+  private layFlat(mesh: ArtMesh, x: number, z: number, width: number, depth: number, height = .022, rotation = 0) {
+    const y = this.terrain.height(x, z);
+    mesh.position.set(x, y + height, z);
+    mesh.rotation.set(-Math.PI / 2, 0, rotation);
+    // Match the local slope where the decal meets the ground.
+    const dx = this.terrain.height(x + .17, z) - this.terrain.height(x - .17, z);
+    const dz = this.terrain.height(x, z + .17) - this.terrain.height(x, z - .17);
+    mesh.rotateOnWorldAxis(this.slopeAxisZ, Math.atan2(dx, .34));
+    mesh.rotateOnWorldAxis(this.slopeAxisX, -Math.atan2(dz, .34));
+    mesh.scale.set(width, depth, 1);
+    mesh.visible = true;
+  }
+
+  private placeFigure(figure: Figure, x: number, z: number, bob = 0, roll = 0, facing = 1, stretch = 1) {
+    const { mesh, art, scale, shadow } = figure;
+    mesh.position.set(x, this.terrain.height(x, z) + .037 + bob, z);
+    mesh.quaternion.copy(this.camera.quaternion);
+    mesh.rotateZ(roll);
+    mesh.scale.set(art.pixelWidth * scale * facing, art.pixelHeight * scale * stretch, 1);
+    if (shadow) {
+      const width = art.pixelWidth * scale;
+      const height = art.pixelHeight * scale;
+      if (figure.castsSilhouette) {
+        this.layFlat(shadow, x, z, width * .82, height * .48 * this.shadowLength, .034, this.shadowBearing + Math.PI);
+      } else {
+        const offset = Math.min(.6, height * .16 * this.shadowLength);
+        this.layFlat(shadow, x + Math.sin(this.shadowBearing) * offset, z + Math.cos(this.shadowBearing) * offset,
+          width * .75, height * .37 * this.shadowLength + .16, .015, this.shadowBearing);
+      }
+    }
+  }
+
+  private placeBillboard(mesh: ArtMesh, x: number, y: number, z: number, width: number, height: number, roll = 0) {
+    mesh.position.set(x, y, z);
+    mesh.quaternion.copy(this.camera.quaternion);
+    mesh.rotateZ(roll);
+    mesh.scale.set(width, height, 1);
+    mesh.visible = true;
+  }
+
+
+  private tileSignature(state: FarmState, tile: FarmTile) {
+    const { x, z, crop, structure, pest } = tile;
+    const connections = isFence(tile) ? DIRECTIONS.map(([dx, dz]) => {
+      const neighbor = getTile(state, x + dx, z + dz);
+      if (!isFence(neighbor)) return "-";
+      return neighbor?.structure?.type === "gate" ? "g" + gateAxis(state, x + dx, z + dz) : "f";
+    }).join("") : "";
+    return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52,
+      crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed,
+      structure?.type, structure?.isOpen, structure?.damaged, structure?.variantSeed,
+      connections, pest?.type].join("/");
+  }
+
+  private makeRail(parent: THREE.Group, x: number, z: number, dx: number, dz: number, gate: boolean, broken: boolean) {
+    const art = this.atlas.rails(gate, broken);
+    const mesh = this.makeFigure(art, 1, parent, false).mesh;
+    const start = this.terrain.height(x, z);
+    const end = this.terrain.height(x + dx, z + dz);
+    const distance = Math.hypot(dx, dz);
+    mesh.position.set(x + dx / 2, (start + end) / 2 + .024, z + dz / 2);
+    mesh.rotation.set(0, -Math.atan2(dz, dx), 0);
+    mesh.rotateZ(Math.atan2(end - start, distance));
+    mesh.scale.set(distance * 1.045, .70, 1);
+  }
+
+  private drawFence(state: FarmState, tile: FarmTile, group: THREE.Group) {
+    const structure = tile.structure;
+    if (!structure) return;
+    const x = tile.x + .5, z = tile.z + .5;
+    const damaged = Boolean(structure.damaged);
+    const post = this.atlas.structure(structure.type, damaged);
+    if (structure.type === "gate") {
+      const axis = gateAxis(state, tile.x, tile.z);
+      const dx = axis === 0 ? 1 : 0, dz = 1 - dx;
+      const hx = x - dx * .48, hz = z - dz * .48;
+      for (const [px, pz] of [[hx, hz], [x + dx * .48, z + dz * .48]]) {
+        this.placeFigure(this.makeFigure(post, .014, group, false), px, pz);
+      }
+      this.makeRail(group, hx, hz,
+        structure.isOpen ? -dz * .96 : dx * .96,
+        structure.isOpen ? dx * .96 : dz * .96, true, damaged);
+      return;
+    }
+    this.placeFigure(this.makeFigure(post, .014, group, false), x, z, 0, damaged ? -.21 : 0);
+    for (const [dx, dz] of DIRECTIONS) {
+      const neighbor = getTile(state, tile.x + dx, tile.z + dz);
+      if (!isFence(neighbor)) continue;
+      if (neighbor?.structure?.type === "gate" && gateAxis(state, neighbor.x, neighbor.z) !== (dx ? 0 : 1)) continue;
+      this.makeRail(group, x, z, dx * .5, dz * .5, false, damaged);
+    }
+  }
+
+  private drawTile(state: FarmState, tile: FarmTile, key: string): TileArt {
+    const group = new THREE.Group(), animated: AnimatedFigure[] = [], figures: Figure[] = [];
+    const { crop, structure, pest } = tile;
+    const x = tile.x + .5, z = tile.z + .5;
+    const rand = seededInk(state.seed + tileIndex(tile.x, tile.z) * 8819);
+    const phase = rand() * TAU;
+    const add = (art: StyleBSprite, scale: number, shadow: boolean, px = x, pz = z, rise = 0) => {
+      const figure = this.makeFigure(art, scale, group, shadow);
+      this.placeFigure(figure, px, pz, rise);
+      figures.push(figure);
+      return figure;
+    };
+    if (crop) {
+      const stage = growthStage(crop.growth);
+      const tree = CROP_CATALOG[crop.id].isTree;
+      const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed));
+      const scale = (tree ? (stage === 2 ? .0165 : .020) : crop.id === "wheat" ? .0192 : .021) * (crop.nibbled ? .87 : 1);
+      const figure = add(art, scale, stage >= 1);
+      animated.push({ figure, type: "foliage", x, z, phase });
+    }
+    if (structure) {
+      if (isFence(tile)) {
+        this.drawFence(state, tile, group);
+      } else {
+        const sizes = { barn: .027, coop: .020, wild_tree: .019, rock: .018, tractor: .021, windmill: .025 };
+        const type = structure.type;
+        const scale = sizes[type as keyof typeof sizes] ?? .019;
+        const figure = add(this.atlas.structure(type), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1), true);
+        if (type === "wild_tree") animated.push({ figure, type: "foliage", x, z, phase });
+        if (type === "windmill") {
+          const detail = this.effect(this.atlas.decoration("windmill_sails"), group);
+          detail.material = this.solidMaterial(this.atlas.decoration("windmill_sails"));
+          animated.push({ figure, type, x, z, phase, detail });
+        }
+        if (type === "lantern") {
+          const detail = this.effect(this.atlas.decoration("glow"), group);
+          detail.material = this.effectMaterial(this.atlas.decoration("glow"));
+          detail.material.blending = THREE.AdditiveBlending;
+          animated.push({ figure, type, x, z, phase, detail, droplets: [this.effect(this.atlas.decoration("glow"), group)] });
+        }
+        if (type === "sprinkler") {
+          const droplets = Array.from({ length: 12 }, () => this.effect(this.atlas.decoration("mist"), group));
+          animated.push({ figure, type, x, z, phase, droplets });
+        }
+      }
+    }
+    if (!crop && !structure && tile.grazed <= .52 && (tile.ground === "grass" || tile.ground === "meadow_flower")) {
+      const flowers = tile.ground === "meadow_flower" || tile.wildflower > .49;
+      if ((flowers && rand() < .58) || (!flowers && rand() < .21)) {
+        const px = x + (rand() - .5) * .63, pz = z + (rand() - .5) * .63;
+        const figure = add(this.atlas.decoration(flowers ? "wildflowers" : "grass", Math.floor(rand() * 3)), .012 + rand() * .005, false, px, pz);
+        animated.push({ figure, type: "foliage", x: px, z: pz, phase });
+      }
+    }
+    if (pest) {
+      const figure = add(this.atlas.pest(pest.type), pest.type === "crow" ? .0165 : .015, false, x + .21, z + .19, crop ? .27 : .045);
+      if (pest.type === "crow") animated.push({ figure, type: "crow", x: x + .21, z: z + .19, phase });
+    }
+    if (group.children.length) this.figureRoot.add(group);
+    return { key, group, animated, figures };
+  }
+
+  private syncWorld(state: FarmState) {
+    const identity = state.id + "/" + state.seed;
+    const newFarm = this.worldKey !== identity;
+    if (newFarm) {
+      this.worldKey = identity;
+      for (const { group } of this.tileArt.values()) group.removeFromParent();
+      this.tileArt.clear();
+      this.previousTiles.clear();
+      this.penKey = "";
+    }
+    const reshaped = this.terrain.update(state);
+    const present = new Set<number>();
+    let waterIndex = 0;
+    for (const tile of state.tiles) {
+      const index = tileIndex(tile.x, tile.z);
+      present.add(index);
+      const key = this.tileSignature(state, tile);
+      const existing = this.tileArt.get(index);
+      if (reshaped || existing?.key !== key) {
+        existing?.group.removeFromParent();
+        this.tileArt.set(index, this.drawTile(state, tile, key));
+      }
+      if (tile.ground === "water" && (tile.x + 2 * tile.z) % 3 !== 0 && waterIndex < 80) {
+        const x = tile.x + .29 + .43 * ((index * .418) % 1), z = tile.z + .31 + .35 * ((index * .659) % 1);
+        let entry = this.pondRipples[waterIndex];
+        if (!entry) {
+          entry = { x, z, mesh: this.effect(this.atlas.decoration("ripple"), this.overlayRoot), phase: index * .387 };
+          this.pondRipples.push(entry);
+        }
+        entry.x = x;
+        entry.z = z;
+        entry.phase = index * .387;
+        waterIndex++;
+      }
+    }
+    for (const index of this.previousTiles) {
+      if (present.has(index)) continue;
+      this.tileArt.get(index)?.group.removeFromParent();
+      this.tileArt.delete(index);
+    }
+    this.previousTiles = present;
+    while (this.pondRipples.length > waterIndex) this.pondRipples.pop()?.mesh.removeFromParent();
+
+    const penKey = state.tiles.flatMap(tile => tile.enclosureId == null ? [] : [tileIndex(tile.x, tile.z)]).join(",");
+    if (reshaped || penKey !== this.penKey) {
+      this.penKey = penKey;
+      this.drawPasture(state);
+    }
+  }
+
+  private drawPasture(state: FarmState) {
+    const positions: number[] = [];
+    const vertex = (x: number, z: number) => positions.push(x, this.terrain.height(x, z) + .021, z);
+    for (const tile of state.tiles) {
+      if (tile.enclosureId == null) continue;
+      for (let dz = 0; dz <= .5; dz += .5) for (let dx = 0; dx <= .5; dx += .5) {
+        const x = tile.x + dx, z = tile.z + dz;
+        vertex(x, z); vertex(x, z + .5); vertex(x + .5, z);
+        vertex(x + .5, z); vertex(x, z + .5); vertex(x + .5, z + .5);
+      }
+    }
+    this.penTint.geometry.dispose();
+    this.penTint.geometry = new THREE.BufferGeometry();
+    this.penTint.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  }
+
+  private animateTiles(state: FarmState, t: number, dt: number) {
+    const wind = clamp(state.clock.windStrength, 0, 1);
+    this.windmillAngle = (this.windmillAngle + dt * (.24 + wind * 1.7)) % TAU;
+    for (const { animated } of this.tileArt.values()) for (const entry of animated) {
+      const { figure, type, x, z, phase, detail, droplets } = entry;
+      if (type === "foliage") {
+        const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44) * (.009 + wind * .055);
+        figure.mesh.quaternion.copy(this.camera.quaternion);
+        figure.mesh.rotateZ(lean);
+      } else if (type === "windmill" && detail) {
+        const toward = .19;
+        this.placeBillboard(detail, x + toward, figure.mesh.position.y + 1.51, z + toward, 2.91, 2.91, this.windmillAngle + phase);
+      } else if (type === "lantern" && detail && droplets) {
+        const glow = this.atlas.decoration("glow");
+        this.effectMaterial(glow).opacity = this.nightAmount * .72;
+        detail.visible = this.nightAmount > .08;
+        droplets[0].visible = detail.visible;
+        if (detail.visible) {
+          const radius = .82 + .05 * Math.sin(t * 5.5 + phase);
+          this.placeBillboard(detail, x + .21, figure.mesh.position.y + .36, z, radius, radius);
+          this.layFlat(droplets[0], x + .19, z + .13, 2.63, 2.42, .035);
+        }
+      } else if (type === "sprinkler" && droplets) {
+        for (const [i, droplet] of droplets.entries()) {
+          const age = (t * .81 + i * .129) % 1;
+          const spin = (t - age * 1.18) * 4.2 + phase + i % 3 * TAU / 3;
+          const dx = Math.cos(spin) * age * 1.36, dz = Math.sin(spin) * age * 1.36;
+          this.placeBillboard(droplet, x + dx, this.terrain.height(x, z) + .35 + .88 * age * (1 - age), z + dz,
+            .09 + age * .11, .13 + age * .11, .5 + spin * .17);
+        }
+      } else if (type === "crow") {
+        this.placeFigure(figure, x, z, .18 + Math.sin(t * 4.2 + phase) * .075, .09 * Math.sin(t * 2.3 + phase));
+      }
+    }
+  }
+
+  private makeAnimal(animal: AnimalInstance): AnimalArt {
+    const art = this.atlas.animal(animal.species, "idle", tileVariant(animal.variantSeed));
+    const figure = this.makeFigure(art, animal.species === "cow" ? .023 : animal.species === "sheep" ? .022 : .021, this.figureRoot, true);
+    figure.mesh.userData.animalId = animal.id;
+    const product = this.effect(this.atlas.status(ANIMAL_CATALOG[animal.species].productId), this.figureRoot);
+    const alert = this.effect(this.atlas.status("alert"), this.figureRoot);
+    const heart = this.effect(this.atlas.status("heart"), this.figureRoot);
+    const ripple = this.effect(this.atlas.decoration("ripple"), this.overlayRoot);
+    for (const icon of [product, alert, heart]) icon.renderOrder = 4;
+    return { figure, product, alert, heart, ripple };
+  }
+
+  private animateCharacters(state: FarmState, t: number, dt: number) {
+    const present = new Set<string>();
+    const now = Date.now();
+    for (const animal of state.animals) {
+      present.add(animal.id);
+      let art = this.animalArt.get(animal.id);
+      if (!art) {
+        art = this.makeAnimal(animal);
+        this.animalArt.set(animal.id, art);
+      }
+      const { x, z } = animal;
+      const y = this.terrain.height(x, z);
+      const phase = t * 8 + animal.variantSeed * TAU;
+      const napping = animal.state === "napping";
+      const moving = !napping && Math.hypot(animal.vx, animal.vz) > .10;
+      const swimming = animal.species === "duck" && getTile(state, clamp(Math.floor(x), 0, WORLD_SIZE - 1), clamp(Math.floor(z), 0, WORLD_SIZE - 1))?.ground === "water";
+      const pose = napping ? "nap" : moving && !swimming ? (Math.sin(phase) > 0 ? "walk1" : "walk2") : "idle";
+      this.setArt(art.figure, this.atlas.animal(animal.species, pose, tileVariant(animal.variantSeed)));
+      const breath = 1 + Math.sin(t * (napping ? 2 : 3.7) + animal.variantSeed * 6) * .025;
+      const bob = moving ? Math.abs(Math.sin(phase)) * .09 : .008 * Math.sin(phase * .4);
+      const screenDirection = animal.vx - animal.vz;
+      const facing = Math.abs(screenDirection) > .045 ? Math.sign(screenDirection) : animal.facing;
+      this.placeFigure(art.figure, x, z, swimming ? -.074 + bob * .43 : bob, moving ? Math.sin(phase) * .035 : 0, facing, breath);
+      if (art.figure.shadow) art.figure.shadow.visible = !swimming;
+      const iconY = y + art.figure.art.pixelHeight * art.figure.scale * (napping ? .55 : .76) + .18;
+      const idleBob = .07 * Math.sin(t * 3.3 + animal.variantSeed * 9);
+      art.product.visible = animal.productReady;
+      art.alert.visible = animal.escaped;
+      const recentPet = animal.lastPetAt > 0 && now - animal.lastPetAt < 4500;
+      const happy = animal.happiness >= 95 && (t + animal.variantSeed * 20) % 12 < 2.5;
+      art.heart.visible = recentPet || happy;
+      art.ripple.visible = swimming;
+      if (art.product.visible) this.placeBillboard(art.product, x, iconY + idleBob, z, .38, .35);
+      if (art.alert.visible) this.placeBillboard(art.alert, x + (animal.productReady ? .34 : 0), iconY + .11 + idleBob, z - .07, .46, .42);
+      if (art.heart.visible) this.placeBillboard(art.heart, x - .16, iconY + (animal.productReady ? .32 : .13) + idleBob, z + .08, .33, .32, -.12);
+      if (swimming) {
+        const radius = .8 + .14 * Math.sin(t * 4 + animal.variantSeed);
+        this.layFlat(art.ripple, x, z, radius, radius, .045, t * .65);
+      }
+    }
+    for (const [id, art] of this.animalArt) {
+      if (present.has(id)) continue;
+      for (const mesh of [art.figure.mesh, art.figure.shadow, art.product, art.alert, art.heart, art.ripple]) mesh?.removeFromParent();
+      this.animalArt.delete(id);
+    }
+
+    const player = state.player;
+    const newPlayer = this.avatarId !== state.id;
+    if (newPlayer || Math.hypot(player.x - this.avatar.x, player.z - this.avatar.z) > 3) {
+      this.avatar = { x: player.x, z: player.z };
+      this.avatarId = state.id;
+    } else {
+      this.avatar.x = damp(this.avatar.x, player.x, 23, dt);
+      this.avatar.z = damp(this.avatar.z, player.z, 23, dt);
+    }
+    let pose: FarmerPose = "idle";
+    if (player.ridingTractor) pose = "riding";
+    else if (player.working) {
+      const kind = player.activeTask?.kind ?? this.options.getTool();
+      pose = kind === "water" ? "water" : kind === "till" ? "hoe" : "tend";
+    } else if (player.moving) pose = Math.sin(t * 13) > 0 ? "walk1" : "walk2";
+    this.setArt(this.farmer, this.atlas.farmer(pose));
+    const bob = player.moving ? Math.abs(Math.sin(t * (player.ridingTractor ? 17 : 13))) * (player.ridingTractor ? .035 : .09) : 0;
+    this.placeFigure(this.farmer, this.avatar.x, this.avatar.z, bob, player.working ? Math.sin(t * 12) * .06 : 0, player.facing);
+
+    if (player.controlMode === "direct" && player.moving && !this.panning) {
+      const dx = this.avatar.x - this.target.x, dz = this.avatar.z - this.target.z;
+      if (Math.hypot(dx, dz) > 1.15) {
+        this.target.x = damp(this.target.x, this.avatar.x, 2.7, dt);
+        this.target.z = damp(this.target.z, this.avatar.z, 2.7, dt);
+      }
+    }
+  }
+
+
+  private animateLight(state: FarmState, dt: number, t: number) {
+    const clock = state.clock;
+    const time = Number.isFinite(clock.timeOfDay) ? ((clock.timeOfDay % 1) + 1) % 1 : .5;
+    const index = LIGHT.findIndex(frame => frame.at > time);
+    const first = LIGHT[index - 1], next = LIGHT[index];
+    const fraction = THREE.MathUtils.smoothstep(time, first.at, next.at);
+    const rain = clock.weather === "rain" || clock.weather === "storm";
+    const blendTime = this.elapsed === 0 ? 1 : dt;
+    this.rainAmount = damp(this.rainAmount, rain ? Math.max(.29, clock.rainIntensity) : 0, 2.9, blendTime);
+    this.stormAmount = damp(this.stormAmount, clock.weather === "storm" ? 1 : 0, 2.7, blendTime);
+    const strength = clamp(this.rainAmount * .53 + this.stormAmount * .17, 0, 1);
+    this.nightAmount = damp(this.nightAmount, lerp(first.night, next.night, fraction), 3.8, blendTime);
+    const simulatedFlash = ((t + state.seed * .17) % 19 + 19) % 19;
+    const pulse = !this.reducedMotion && clock.weather === "storm"
+      ? Math.max(clock.lightningFlash || 0, .24 * Math.exp(-17 * simulatedFlash)) * .46 : 0;
+
+    const uniforms = this.sky.material.uniforms;
+    uniforms.top.value.copy(first.sky).lerp(next.sky, fraction).lerp(this.skyWeather, strength).lerp(this.flashColor, pulse);
+    uniforms.horizon.value.copy(first.horizon).lerp(next.horizon, fraction).lerp(this.skyWeather, strength * .8).lerp(this.flashColor, pulse);
+    uniforms.stars.value = this.nightAmount * (1 - Math.min(1, this.rainAmount + this.stormAmount));
+    uniforms.aspect.value = this.width / this.height;
+    this.tint.copy(first.tint).lerp(next.tint, fraction).lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse);
+    this.terrain.tint(this.tint);
+    for (const material of this.solidMaterials.values()) material.color.copy(this.tint);
+    this.shadowMaterial.opacity = (.56 - .25 * this.nightAmount) * (1 - strength * .53);
+    this.shadowLength = 1 + 1.55 * Math.abs(time - .5);
+    this.shadowBearing = lerp(-.52, 1.02, clamp((time - .23) / .6, 0, 1));
+    this.castOpacity = (.32 - this.nightAmount * .18) * (1 - strength * .56);
+    for (const material of this.castMaterials.values()) material.opacity = this.castOpacity;
+  }
+
+  private animateWeather(state: FarmState, t: number) {
+    const ripple = this.effectMaterial(this.atlas.decoration("ripple"));
+    ripple.opacity = .56 + .2 * this.rainAmount - this.nightAmount * .19;
+    for (const { mesh, x, z, phase } of this.pondRipples) {
+      const wave = .5 + .5 * Math.sin(t * 1.8 + phase);
+      const size = .32 + wave * .36;
+      this.layFlat(mesh, x + .035 * Math.sin(t + phase), z, size, .58 * size, .036, .25 * Math.sin(phase));
+    }
+    const count = Math.floor(this.rainSeeds.length * this.rainAmount);
+    this.rain.visible = count > 0 && !this.reducedMotion;
+    if (this.rain.visible) {
+      const span = clamp(this.span * 1.44, 16, WORLD_SIZE + 5);
+      const attributes = this.rain.geometry.getAttribute("position");
+      const wind = clamp(state.clock.windStrength, 0, 1);
+      const intensity = clamp(this.rainAmount + .26 * this.stormAmount, 0, 1);
+      const anchorX = clamp(this.center.x - span / 2, -2, Math.max(-2, WORLD_SIZE + 2 - span));
+      const anchorZ = clamp(this.center.z - span / 2, -2, Math.max(-2, WORLD_SIZE + 2 - span));
+      const tilt = .12 + wind * .41;
+      this.rain.material.opacity = intensity * .56;
+      for (let i = 0; i < count; i++) {
+        const drop = this.rainSeeds[i];
+        const progress = (drop.age + t * drop.speed) % 1;
+        const altitude = (1 - progress) * (6.7 + this.stormAmount * 2.4);
+        const x = anchorX + drop.x * span - tilt * altitude;
+        const z = anchorZ + drop.z * span + .09 * altitude;
+        const floor = this.terrain.height(x, z);
+        const length = .42 + intensity * .36;
+        attributes.setXYZ(i * 2, x, floor + altitude, z);
+        attributes.setXYZ(i * 2 + 1, x - tilt * length, floor + altitude + length, z + .09 * length);
+      }
+      this.rain.geometry.setDrawRange(0, count * 2);
+      attributes.needsUpdate = true;
+      for (const [i, mesh] of this.rainSplashes.entries()) {
+        const drop = this.rainSeeds[i * 8];
+        const progress = (drop.age + t * drop.speed) % 1;
+        const x = anchorX + drop.x * span, z = anchorZ + drop.z * span;
+        const age = progress / .23;
+        mesh.visible = i * 8 < count && age < 1 && x >= 0 && x < WORLD_SIZE && z >= 0 && z < WORLD_SIZE;
+        if (mesh.visible) this.layFlat(mesh, x, z, .12 + age * .37, .12 + age * .37, .047, i * 2);
+      }
+    } else {
+      for (const ring of this.rainSplashes) ring.visible = false;
+    }
+
+    for (const [i, flight] of this.flies.entries()) {
+      const { mesh, phase, x, z, altitude } = flight;
+      const butterfly = i < 11;
+      const time = t * (butterfly ? .8 : .43) + phase;
+      const pulse = .5 + .5 * Math.sin(t * 2.2 + phase * 3);
+      mesh.visible = !this.reducedMotion && this.rainAmount < .25
+        && (butterfly ? this.nightAmount < .35 : this.nightAmount > .56 && pulse > .12);
+      if (!mesh.visible) continue;
+      const dx = x + Math.sin(time) * 1.44, dz = z + Math.cos(time * .77 + phase) * 1.2;
+      const y = this.terrain.height(dx, dz) + altitude + Math.sin(time * 2) * .23;
+      const size = butterfly ? .29 : .15 + pulse * .17;
+      if (butterfly) mesh.material = this.effectMaterial(this.atlas.decoration("butterfly", Number(Math.sin(t * 25 + phase) > 0)));
+      this.placeBillboard(mesh, dx, y, dz, size, size, Math.cos(time * 2.2) * .27);
+    }
+  }
+
+  private overlayMesh(pool: ArtMesh[], index: number, art: StyleBSprite) {
+    let mesh = pool[index];
+    if (!mesh) {
+      mesh = this.effect(art, this.overlayRoot);
+      mesh.renderOrder = 5;
+      pool.push(mesh);
+    }
+    const material = this.effectMaterial(art);
+    if (mesh.material !== material) mesh.material = material;
+    return mesh;
+  }
+
+  private updateOverlays(state: FarmState, t: number) {
+    const hover = this.hoverTile;
+    const tool = this.options.getTool();
+    const plot = hover && getTile(state, hover.x, hover.z);
+    this.hoverMark.visible = Boolean(plot && !this.paintTiles.size);
+    this.ghost.visible = false;
+    if (plot && this.hoverMark.visible) {
+      const x = plot.x + .5, z = plot.z + .5;
+      this.layFlat(this.hoverMark, x, z, .98, .98, .053);
+      const unlocked = state.unlockedParcels.includes(plot.parcelId);
+      if (!this.options.isVisiting() && unlocked && !plot.crop && !plot.structure && plot.ground !== "water") {
+        const entry = tool === "plant" && plot.ground === "soil" ? this.atlas.crop(this.options.getCrop(), 0, 0)
+          : tool === "machinery" ? this.atlas.structure(this.options.getMachinery()) : null;
+        if (entry) {
+          this.ghost.material.map = entry.texture;
+          this.ghost.geometry = this.geometry(entry.pivotY);
+          this.placeBillboard(this.ghost, x, this.terrain.height(x, z) + .05, z, entry.pixelWidth * .018, entry.pixelHeight * .018);
+        }
+      }
+    }
+
+    let index = 0;
+    for (const tile of this.paintTiles.values()) {
+      const mesh = this.overlayMesh(this.paintMarks, index++, this.dragArt);
+      this.layFlat(mesh, tile.x + .5, tile.z + .5, 1, 1, .058);
+    }
+    for (let i = index; i < this.paintMarks.length; i++) this.paintMarks[i].visible = false;
+
+    index = 0;
+    for (const task of state.player.taskQueue) {
+      const mesh = this.overlayMesh(this.taskMarks, index++, this.pathArt);
+      this.layFlat(mesh, task.tx + .5, task.tz + .5, .35, .35, .062, .5);
+    }
+    const active = state.player.activeTask;
+    if (active) {
+      const mesh = this.overlayMesh(this.taskMarks, index++, this.activeArt);
+      const size = .75 + .11 * Math.sin(t * 4.3);
+      const animal = active.animalId && state.animals.find(item => item.id === active.animalId);
+      this.layFlat(mesh, animal ? animal.x : active.tx + .5, animal ? animal.z : active.tz + .5, size, size, .066);
+      for (let i = 0; i < state.player.path.length; i += 2) {
+        const path = state.player.path[i];
+        const next = state.player.path[i + 1];
+        const heading = next ? Math.atan2(next.x - path.x, path.z - next.z) : .5;
+        this.layFlat(this.overlayMesh(this.taskMarks, index++, this.pathArt), path.x, path.z, .25, .25, .062, heading);
+      }
+    }
+    for (let i = index; i < this.taskMarks.length; i++) this.taskMarks[i].visible = false;
+
+    this.penTint.visible = tool === "fence" || tool === "gate";
+    const gaps = this.penTint.visible ? state.enclosure.openGaps : [];
+    for (const [i, gap] of gaps.entries()) {
+      const mesh = this.overlayMesh(this.gapMarks, i, this.gapArt);
+      const size = .76 + .075 * Math.sin(t * 3 + i * .7);
+      this.layFlat(mesh, gap.x + .5, gap.z + .5, size, size, .054);
+    }
+    for (let i = gaps.length; i < this.gapMarks.length; i++) this.gapMarks[i].visible = false;
+  }
+
+  private render = (now: number) => {
+    const state = this.options.getState();
+    const dt = Math.min(.1, Math.max(0, (now - this.previousTime) / 1000));
+    this.previousTime = now;
+    this.elapsed += dt;
+    const t = this.elapsed * (this.reducedMotion ? .35 : 1);
+    if (this.elapsed - this.lastWorldUpdate > .09 || this.worldKey !== state.id + "/" + state.seed) {
+      this.syncWorld(state);
+      this.lastWorldUpdate = this.elapsed;
+      for (const { figures } of this.tileArt.values()) for (const figure of figures) {
+        if (!figure.shadow) continue;
+        const { x, z, y } = figure.mesh.position;
+        this.placeFigure(figure, x, z, y - this.terrain.height(x, z) - .037);
+      }
+    }
+
+    this.center.lerp(this.target, 1 - Math.exp(-dt * (this.panning ? 21 : 7.4)));
+    this.span = damp(this.span, this.targetSpan, 12, dt);
+    this.placeCamera();
+    this.animateLight(state, dt, t);
+    this.animateTiles(state, t, dt);
+    this.animateCharacters(state, t, dt);
+    this.animateWeather(state, t);
+    if (this.pointerOver && !this.drag && !this.panning && now - this.lastHoverRefresh >= 90) {
+      this.lastHoverRefresh = now;
+      for (const { figure } of this.animalArt.values()) figure.mesh.updateWorldMatrix(true, false);
+      this.notifyHover(this.pick(this.pointer.x, this.pointer.y)?.tile ?? null);
+    }
+    this.updateOverlays(state, t);
+    this.renderer.render(this.scene, this.camera);
+    this.raf = requestAnimationFrame(this.render);
+  };
+
+  private hitAlpha(art: StyleBSprite, uv: THREE.Vector2 | undefined) {
+    if (!uv) return true;
+    const canvas = art.texture.image as HTMLCanvasElement;
+    art.pixels ??= canvas.getContext("2d")?.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (!art.pixels) return true;
+    const x = clamp(Math.floor(uv.x * canvas.width), 0, canvas.width - 1);
+    const y = clamp(Math.floor((1 - uv.y) * canvas.height), 0, canvas.height - 1);
+    return art.pixels[(x + y * canvas.width) * 4 + 3] >= 88;
+  }
+
+  private pick(clientX: number, clientY: number, animals = true): Pick | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) return null;
+    this.cursor.set(2 * (clientX - rect.left) / rect.width - 1, -2 * (clientY - rect.top) / rect.height + 1);
+    this.raycaster.setFromCamera(this.cursor, this.camera);
+    const ground = this.raycaster.intersectObject(this.terrain.surface, false)[0];
+    const state = this.options.getState();
+    if (animals) {
+      const hitboxes = Array.from(this.animalArt.values(), item => item.figure.mesh);
+      for (const hit of this.raycaster.intersectObjects(hitboxes, false)) {
+        if (ground && hit.distance > ground.distance + .06) break;
+        const id = hit.object.userData.animalId as string;
+        const art = this.animalArt.get(id);
+        if (!art || !this.hitAlpha(art.figure.art, hit.uv)) continue;
+        const animal = state.animals.find(item => item.id === id);
+        if (!animal) continue;
+        const x = clamp(Math.floor(animal.x), 0, WORLD_SIZE - 1), z = clamp(Math.floor(animal.z), 0, WORLD_SIZE - 1);
+        return { tile: { x, z }, animalId: id };
+      }
+    }
+    if (!ground) return null;
+    const x = Math.floor(ground.point.x), z = Math.floor(ground.point.z);
+    return inBounds(x, z) && getTile(state, x, z) ? { tile: { x, z } } : null;
+  }
+
+  private notifyHover(tile: TilePoint | null) {
+    this.hoverTile = tile;
+    const index = tile ? tileIndex(tile.x, tile.z) : null;
+    if (this.lastHoverId === index) return;
+    this.lastHoverId = index;
+    this.options.onHoverTile(tile);
+  }
+
+  private pan(dx: number, dy: number) {
+    const scale = this.span / this.height / Math.SQRT2;
+    const tilt = DIAGONAL.y / DIAGONAL.length();
+    this.screenShift.set(-dx * scale - dy * scale / tilt, 0, dx * scale - dy * scale / tilt);
+    this.target.add(this.screenShift);
+    this.target.x = clamp(this.target.x, -3, WORLD_SIZE + 3);
+    this.target.z = clamp(this.target.z, -3, WORLD_SIZE + 3);
+  }
+
+  private paintTo(tile: TilePoint | null) {
+    const drag = this.drag;
+    if (!drag) return;
+    if (!tile) {
+      drag.lastTile = null;
+      return;
+    }
+    const start = drag.lastTile ?? tile;
+    const dx = tile.x - start.x, dz = tile.z - start.z;
+    const distance = Math.max(Math.abs(dx), Math.abs(dz), 1);
+    for (let i = 0; i <= distance; i++) {
+      const point = { x: Math.round(start.x + dx * i / distance), z: Math.round(start.z + dz * i / distance) };
+      this.paintTiles.set(tileIndex(point.x, point.z), point);
+    }
+    drag.lastTile = tile;
+  }
+
+  private bindControls() {
+    const canvas = this.renderer.domElement;
+    const signal = this.lifecycle.signal;
+    const clearDrag = () => {
+      this.drag = null;
+      this.paintTiles.clear();
+    };
+    canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
+    canvas.addEventListener("pointerdown", event => {
+      if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
+      const position = new THREE.Vector2(event.clientX, event.clientY);
+      this.pointerPositions.set(event.pointerId, position);
+      canvas.setPointerCapture(event.pointerId);
+      if (event.button === 1 || event.button === 2 || this.pointerPositions.size > 1) {
+        event.preventDefault();
+        this.panning = true;
+        this.notifyHover(null);
+        clearDrag();
+        canvas.style.cursor = "grabbing";
+      } else {
+        const picked = this.pick(event.clientX, event.clientY);
+        this.drag = { id: event.pointerId, start: position.clone(), moved: false, tile: picked,
+          lastTile: this.pick(event.clientX, event.clientY, false)?.tile ?? null };
+      }
+    }, { signal });
+
+    canvas.addEventListener("pointermove", event => {
+      const previous = this.pointerPositions.get(event.pointerId);
+      if (previous) {
+        if (this.panning) {
+          this.pan((event.clientX - previous.x) / this.pointerPositions.size, (event.clientY - previous.y) / this.pointerPositions.size);
+          if (event.pointerType === "touch" && this.pointerPositions.size === 2) {
+            const other = Array.from(this.pointerPositions.values()).find(point => point !== previous);
+            if (other) {
+              const before = previous.distanceTo(other);
+              const after = Math.hypot(event.clientX - other.x, event.clientY - other.y);
+              if (before > 16 && after > 16) this.targetSpan = this.clampSpan(this.targetSpan * before / after);
+            }
+          }
+        }
+        previous.set(event.clientX, event.clientY);
+      }
+      this.pointerOver = event.pointerType !== "touch";
+      this.pointer.set(event.clientX, event.clientY);
+      if (this.panning) return;
+      const isPaint = this.drag?.id === event.pointerId && this.canPaint();
+      const picked = this.pick(event.clientX, event.clientY, !isPaint);
+      this.notifyHover(picked?.tile ?? null);
+      canvas.style.cursor = picked ? "crosshair" : "";
+      if (!previous || this.drag?.id !== event.pointerId) return;
+      this.drag.moved ||= this.drag.start.distanceToSquared(previous) > 28;
+      if (isPaint && this.drag.moved) this.paintTo(picked?.tile ?? null);
+    }, { signal });
+
+    const end = (event: PointerEvent, commit: boolean) => {
+      this.pointerPositions.delete(event.pointerId);
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      if (this.panning) {
+        if (this.pointerPositions.size === 0) {
+          this.panning = false;
+          canvas.style.cursor = "";
+          if (event.pointerType !== "touch") this.notifyHover(this.pick(event.clientX, event.clientY)?.tile ?? null);
+        }
+        return;
+      }
+      if (this.drag?.id !== event.pointerId) return;
+      const drag = this.drag;
+      const moved = drag.moved || drag.start.distanceToSquared(this.cursor.set(event.clientX, event.clientY)) > 28;
+      if (commit) {
+        if (moved && this.canPaint()) {
+          this.paintTo(this.pick(event.clientX, event.clientY, false)?.tile ?? null);
+          const tiles = Array.from(this.paintTiles.values());
+          if (tiles.length) this.options.onTileDragPaint(tiles);
+        } else if (!moved && drag.tile) {
+          const target = this.pick(event.clientX, event.clientY);
+          if (target) this.options.onTileClick(target.tile.x, target.tile.z, target.animalId);
+        }
+      }
+      clearDrag();
+      if (event.pointerType === "touch") this.notifyHover(null);
+    };
+    canvas.addEventListener("pointerup", event => end(event, true), { signal });
+    canvas.addEventListener("pointercancel", event => end(event, false), { signal });
+    canvas.addEventListener("lostpointercapture", event => end(event, false), { signal });
+    canvas.addEventListener("pointerleave", () => {
+      this.pointerOver = false;
+      if (!this.panning) this.notifyHover(null);
+    }, { signal });
+    canvas.addEventListener("wheel", event => {
+      event.preventDefault();
+      const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
+      const delta = clamp(event.deltaY * multiplier, -330, 330);
+      this.targetSpan = this.clampSpan(this.targetSpan * Math.exp(delta * .0014));
+    }, { signal, passive: false });
+  }
+
+  private canPaint() {
+    const tool = this.options.getTool();
+    return PAINT_TOOLS.has(tool) && (!this.options.isVisiting() || tool === "water");
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.raf);
+    this.lifecycle.abort();
+    this.terrain.dispose();
+    this.atlas.dispose();
+    for (const geometry of this.geometries.values()) geometry.dispose();
+    for (const material of this.solidMaterials.values()) material.dispose();
+    for (const material of this.effectMaterials.values()) material.dispose();
+    for (const material of this.castMaterials.values()) material.dispose();
+    for (const art of [this.hoverArt, this.dragArt, this.pathArt, this.activeArt, this.gapArt]) art.texture.dispose();
+    this.sky.geometry.dispose();
+    this.sky.material.dispose();
+    this.penTint.geometry.dispose();
+    this.penTint.material.dispose();
+    this.rain.geometry.dispose();
+    this.rain.material.dispose();
+    this.ghost.material.dispose();
+    this.scene.clear();
+    this.renderer.dispose();
+    this.renderer.forceContextLoss();
+    this.renderer.domElement.remove();
+  }
+}
+

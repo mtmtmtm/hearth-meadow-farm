@@ -1,0 +1,886 @@
+import * as THREE from "three";
+import { CROP_CATALOG } from "@/lib/catalog";
+import type { AnimalProductId, AnimalSpecies, CropId, PestType, StructureType } from "@/lib/types";
+
+export const STYLE_B = {
+  meadow: "#a0a54f", meadowDark: "#657a43", meadowLight: "#c3bc5c", grassEdge: "#50603a",
+  path: "#cf9460", pathLight: "#edba78", bed: "#945a40", furrow: "#5e4031",
+  earth: "#a26448", clay: "#bc7e52", base: "#68483d", stone: "#d3a66f",
+  pond: "#6faaa0", deep: "#3b6e69", foam: "#d4d5a1",
+  leaf: "#648740", shade: "#355137", shoot: "#aab74e", blossom: "#ef9d85",
+  wood: "#ab7348", woodLight: "#d39b61", woodDark: "#704a35",
+  red: "#b84b3d", brightRed: "#e9704d", wheat: "#e6a83a", cream: "#ffebbc",
+  ink: "#49332b", cast: "#51362b", paper: "#ffe6b4",
+} as const;
+
+export const TAU = Math.PI * 2;
+
+export function seededInk(seed: number) {
+  let value = seed | 0;
+  return () => {
+    value = (Math.imul(value, 1664525) + 1013904223) | 0;
+    return (value >>> 0) / 4294967296;
+  };
+}
+
+function artist(g: CanvasRenderingContext2D) {
+  const p = STYLE_B;
+  const path = (d: string | Path2D) => typeof d === "string" ? new Path2D(d) : d;
+
+  function shape(d: string | Path2D, paint: string, shade: string | null = null, from = -55, to = 0, outline = 1.25) {
+    const silhouette = path(d);
+    if (outline) {
+      g.lineWidth = outline * 2;
+      g.strokeStyle = p.ink;
+      g.stroke(silhouette);
+    }
+    if (shade) {
+      const pigment = g.createLinearGradient(-12, from, 14, to);
+      pigment.addColorStop(0, paint);
+      pigment.addColorStop(1, shade);
+      g.fillStyle = pigment;
+    } else {
+      g.fillStyle = paint;
+    }
+    g.fill(silhouette);
+  }
+
+  function line(d: string, paint: string, width = 1, alpha = 1) {
+    g.globalAlpha = alpha;
+    g.strokeStyle = paint;
+    g.lineWidth = width;
+    g.stroke(path(d));
+    g.globalAlpha = 1;
+  }
+
+  function oval(x: number, y: number, rx: number, ry: number, paint: string, angle = 0, outline = 0) {
+    const silhouette = new Path2D();
+    silhouette.ellipse(x, y, rx, ry, angle, 0, TAU);
+    shape(silhouette, paint, null, 0, 0, outline);
+  }
+
+  function leaf(x: number, y: number, length: number, angle: number, paint: string, vein: string = p.shoot, outline = .47) {
+    g.save();
+    g.translate(x, y);
+    g.rotate(angle);
+    const w = length * .29;
+    const lobe = new Path2D();
+    lobe.moveTo(0, 0);
+    lobe.bezierCurveTo(-w * 1.52, -length * .34, -w * .60, -length * .72, w * .17, -length);
+    lobe.bezierCurveTo(w * .93, -length * .68, w * 1.40, -length * .29, 0, 0);
+    shape(lobe, paint, null, -length, 3, outline);
+    if (length > 7) line("M 0 -1 Q " + w * .28 + " " + -length * .5 + " " + w * .17 + " " + -length * .84, vein, .62, .71);
+    g.restore();
+  }
+
+  function eye(x: number, y: number, size = 1, closed = false) {
+    if (closed) {
+      line("M" + (x - 2 * size) + " " + y + " q" + 2 * size + " " + 2 * size + " " + 4 * size + " 0", p.ink, size * .7);
+      return;
+    }
+    oval(x, y, size * 1.42, size * 1.75, p.ink, -.08);
+    oval(x - size * .32, y - size * .42, size * .31, size * .33, p.cream);
+  }
+
+  return { g, p, shape, line, oval, leaf, eye };
+}
+
+type Artist = ReturnType<typeof artist>;
+export type GrowthStage = 0 | 1 | 2 | 3;
+export type FarmerPose = "idle" | "walk1" | "walk2" | "hoe" | "water" | "tend" | "riding";
+export type AnimalPose = "idle" | "walk1" | "walk2" | "nap";
+type Decoration = "wildflowers" | "grass" | "butterfly" | "firefly" | "shadow" | "glow" | "windmill_sails" | "ripple" | "mist";
+type Status = AnimalProductId | "alert" | "heart";
+
+function hatch(a: Artist, x: number, y: number, count: number, spread = 2.6) {
+  for (let i = 0; i < count; i++) {
+    a.line("M" + (x + i * spread) + " " + (y + i % 3) + " l4 -5", a.p.ink, i % 3 === 0 ? .8 : .48, .52);
+  }
+  a.line("M" + (x + spread) + " " + (y - 4) + " l" + (count * spread - 4) + " 4", a.p.ink, .55, .34);
+}
+
+
+
+function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_tree" | null, variant: number) {
+  const { g, p, shape, line, oval, leaf } = a;
+  shape('M-20 0 Q-8-5 -10-17 C-10-29 -5-53 -12-72 L-26-87 L-21-95 L-4-75 Q-1-65 0-65 Q8-76 16-87 L32-102 L35-95 L15-71 C10-52 11-32 10-16 Q12-6 23-1 Q14 2 5 0 Q0-4 -4-1 Q-10 2 -20 0Z',
+    p.woodLight, p.woodDark, -101, 0, 1.5);
+  shape('M-14-1 Q-4-8 -4-20 Q-3-43 1-62 L4-63 Q2-37 5-17 Q5-8 11-2 Q6-3 3-5 Q-1-2 -3-5 Q-8-2 -14-1Z', p.wood, null, 0, 0, 0);
+  line('M-12-4 Q-5-10 -5-27 Q-5-47 -3-57 M1-49 Q5-41 2-25 M13-4 Q7-13 9-30 M14-74 Q18-84 26-89', p.woodDark, 1.25, .76);
+  line('M-1-61 Q-7-72 -17-83 M4-33 Q4-18 6-11 M-7-25 Q-9-16 -8-11', p.pathLight, 1.2, .73);
+  line('M-7-17 l10 -8 M-7-21 l10 -8 M-7-26 l9 -8 M-6-31 l9 -8 M-4-36 l7 -4', p.ink, .68, .58);
+
+  const crown = 'M-66-91 C-81-101 -73-116 -62-120 C-65-132 -48-143 -34-138 C-29-151 -10-155 0-146 C13-157 31-149 35-141 C50-143 61-132 59-125 C75-123 79-107 68-98 C73-86 59-76 47-80 C39-69 23-66 13-74 C1-65 -13-69 -23-75 C-36-68 -53-75 -54-83 Q-63-82 -66-91Z';
+  shape(crown, p.leaf, p.shade, -149, -68, 1.7);
+  const clusters = [
+    ['M-63-92 C-73-101 -64-122 -50-118 C-51-133 -37-141 -22-133 C-15-122 -26-108 -37-108 Q-40-88 -63-92Z', p.leaf, p.shade],
+    ['M-44-115 C-49-127 -31-143 -20-133 C-13-149 7-149 13-139 C29-144 35-135 31-124 C22-111 4-112 -5-116 C-15-106 -37-105 -44-115Z', p.shoot, p.leaf],
+    ['M3-126 C9-141 28-143 38-136 C52-137 60-123 54-118 C69-119 73-107 62-99 C51-93 36-97 32-104 C17-101 4-109 3-126Z', p.leaf, p.shade],
+    ['M-18-105 C-31-113 -34-98 -34-92 C-37-78 -21-76 -14-81 C-2-73 14-76 18-86 C28-96 18-106 11-107 C2-115 -11-113 -18-105Z', p.leaf, p.shade],
+    ['M15-97 C23-113 36-111 44-102 C54-109 68-97 61-88 C55-82 47-84 42-83 C30-74 17-76 15-97Z', p.shoot, p.leaf]
+  ];
+  for (const [d, lit, shade] of clusters) shape(d, lit, shade, -140, -81, .65);
+  g.save();
+  g.clip(new Path2D(crown));
+  const rand = seededInk(921 + variant * 383);
+  for (let i = 0; i < 42; i++) {
+    const x = rand() * 134 - 67, y = rand() * 74 - 149, r = rand();
+    leaf(x, y, 3 + r * 6, (r - .5) * 2.6, i % 3 === 0 ? p.shade : p.shoot, p.leaf, .25);
+  }
+  const fruits = [[-51,-112],[-31,-94],[-13,-121],[2,-94],[15,-132],[24,-107],[42,-115],[51,-94],[-1,-84]];
+  for (const [i, [x, y]] of (fruit && stage === 3 ? fruits : []).entries()) {
+    const r = 3.2 + (i % 3) * .6;
+    line('M' + x + ' ' + (y - 2) + ' l1 -4', p.woodDark, .85);
+    oval(x, y, r, r * .91, fruit === "peach_tree" ? "#E88B6A" : i % 3 === 0 ? p.brightRed : p.red, .17, .55);
+    oval(x - 1, y - 1.4, 1.2, .68, p.blossom, -.5);
+  }
+  const blossoms = [[-46,-128],[-37,-113],[-20,-100],[9,-113],[28,-124],[42,-99],[-52,-99],[9,-138]];
+  for (const [x, y] of fruit && (stage === 2 || fruit === "peach_tree") ? blossoms : []) {
+    for (let i = 0; i < 5; i++) oval(x + 2.15 * Math.cos(i * TAU / 5), y + 1.8 * Math.sin(i * TAU / 5), 1.55, 1.23, p.blossom);
+    oval(x, y, .92, .92, p.wheat);
+  }
+  g.restore();
+}
+
+function paintFarmer(a: Artist, pose: FarmerPose) {
+  const { g, p, shape, line, oval, eye } = a;
+  const skin = '#e9a064', shade = '#bd775d';
+  const shirt = '#68898a', denim = '#406b7d';
+  const stride = pose === 'walk1' ? -6 : pose === 'walk2' ? 6 : 0;
+  g.save();
+  g.translate(stride, -Math.max(0, stride) * .4);
+  shape('M-9-16 Q-6-8 -8-5 Q-9 0 -19 0 Q-24-1 -21-5 L-16-9 L-16-17Z', '#624c42', '#483b36', -16, 0);
+  g.restore();
+  g.save();
+  g.translate(-stride, Math.min(0, stride) * .4);
+  shape('M5-15 Q9-9 8-5 Q12-5 15-1 Q15 2 5 1 L0-1 L-1-16Z', '#715142', '#483b36', -17, 0);
+  g.restore();
+  g.save();
+  if (pose === 'hoe' || pose === 'tend' || pose === 'water') {
+    g.translate(5, 1);
+    g.rotate(.14);
+  }
+  shape('M-17-35 Q-2-42 8-31 L10-20 L7-10 Q2-7 -3-11 L-6-21 L-9-11 Q-14-8 -17-11 L-20-21Z', denim, '#3f5c6a', -40, -10);
+  shape('M-16-46 Q-8-49 0-47 Q8-44 12-38 L7-30 Q1-29 -4-31 Q-10-27 -19-31 Q-22-34 -20-41Z', shirt, denim, -46, -30);
+  shape('M-16-45 Q-10-39 -11-35 L2-34 Q3-41 7-44 L10-41 Q6-37 7-30 Q0-26 -10-29 L-16-34 L-19-44Z', denim, '#3a5e6e', -47, -27, .8);
+  line('M-11-33 L3-32 Q3-27 -3-27 Q-10-27 -11-33 M-7-20 L-9-15 M6-18 L5-13', '#b1c0ae', .85, .7);
+  oval(-10, -37, 1.32, 1.24, p.wheat);
+  oval(5, -36, 1.32, 1.24, p.wheat);
+  shape('M12-41 Q15-38 14-33 L18-28 Q21-25 17-23 Q13-22 12-26 L8-32 L8-38Z', skin, shade, -41, -22, .95);
+  shape('M-19-42 Q-14-40 -16-34 L-15-29 Q-12-27 -12-24 Q-14-20 -18-25 L-21-32 Q-23-37 -19-42Z', skin, shade, -43, -22);
+  if (pose === "hoe" || pose === "idle") {
+    g.save();
+    if (pose === "hoe") { g.translate(7, 1); g.rotate(-.45); }
+    line('M25-30 Q25-18 26-2', p.woodDark, 2.65);
+    line('M24-30 Q24-18 25-3', p.woodLight, .78);
+    shape('M24-4 L29-2 L31 2 Q27 4 22 0Z', '#808984', '#4f605f', -5, 4, .75);
+    g.restore();
+  } else if (pose === "water") {
+    shape("M13-24 Q24-27 29-22 L29-9 Q21-5 13-9Z M27-16 L39-22 L40-19 L28-10Z", p.pond, "#3B6E69", -25, -7);
+    line("M14-19 Q5-25 11-29 Q16-30 19-23 M17-21 L24-22", p.ink, 1.6);
+    oval(39, -21, 2.8, 2.1, p.woodLight, -.48, .6);
+    for (let i = 0; i < 5; i++) oval(42 + i * 2.2, -18 + i * i * .58, .8, 1.3, "#CAE3CB", -.5);
+  } else if (pose === "tend") {
+    shape("M12-23 L32-23 L29-12 Q22-9 15-13Z", p.woodLight, p.wood, -24, -11, .8);
+    line("M16-23 Q21-38 27-23 M15-19 L30-19 M17-16 L28-16", p.woodDark, .9);
+    leafAtBasket();
+  }
+
+  function leafAtBasket() {
+    a.leaf(23, -22, 8, -.4, p.leaf);
+    a.leaf(25, -22, 8, .7, p.shoot);
+  }
+
+  shape('M-13-47 Q-11-49 0-49 L8-45 L3-40 L-1-41 L-6-34 L-8-42 Q-13-42 -16-44Z', p.red, '#a6453d', -50, -36, .93);
+  line('M-12-45 Q-4-42 3-45', p.brightRed, .8);
+  shape('M-16-56 Q-18-65 -6-70 Q7-73 12-62 L11-57 Q16-57 15-52 Q13-49 9-50 Q3-45 -6-48 Q-12-49 -14-53 Q-19-52 -19-56 Q-18-58 -16-56Z',
+    skin, shade, -68, -46, 1.02);
+  shape('M-16-55 Q-18-67 -11-70 L3-68 Q2-63 -3-58 L-7-56 Q-11-52 -13-54 L-14-58Z', '#885c45', '#674335', -70, -52, .65);
+  eye(-3.7, -56.6, 1.45);
+  eye(6.4, -57.8, 1.30);
+  oval(-7, -52.5, 2.45, 1.45, p.blossom);
+  oval(8.6, -52.8, 2.3, 1.42, p.blossom);
+  line('M.5-51.5 Q3-49 5.8-52', '#894a43', .9);
+  shape('M-27-64 C-31-68 -21-70 -15-71 Q-14-82 -10-83 Q0-86 8-82 L12-73 Q23-73 25-70 Q26-65 12-64 Q-7-61 -27-64Z',
+    p.wheat, p.woodLight, -83, -61, 1.28);
+  shape('M-15-73 Q-6-72 11-76 L12-72 Q1-68 -15-70Z', p.woodDark, null, 0, 0, .35);
+  line('M-25-66 Q-9-64 12-67 Q18-68 22-70 M-10-81 l-2 7 M-6-82 l-1 8 M-1-82 l1 7 M4-81 l2 6', p.cream, .81, .62);
+  shape('M6-75 Q8-81 14-81 Q12-76 6-75Z', p.leaf, p.shade, -82, -74, .5);
+  g.restore();
+}
+
+function paintCow(a: Artist, pose: AnimalPose, variant: number) {
+  const { g, p, shape, line, oval, eye } = a;
+  const sleeping = pose === "nap";
+  const stride = pose === "walk1" ? -3 : pose === "walk2" ? 3 : 0;
+  g.save();
+  if (sleeping) g.scale(1.08, .71);
+  const coat = '#f1dfc3', shade = '#d9bda6', markings = variant % 2 === 0 ? '#5f504a' : '#836359';
+  for (const [i, x] of [-19, -5, 16].entries()) {
+    shape('M' + (x + (i % 2 ? stride : -stride)) + ' -13 q7 -1 8 1 l-2 12 q-3 2 -6 0Z', shade, markings, -14, 0, .8);
+  }
+  line('M-32-26 Q-42-29 -41-16 Q-39-12 -43-9', p.woodDark, 2);
+  shape('M-43-15 Q-49-12 -46-6 Q-39-6 -41-13Z', markings, p.ink, -14, -7, .65);
+  shape('M-32-28 Q-26-40 -9-37 C1-39 14-34 19-29 L26-22 Q29-10 15-7 Q3-4 -10-8 C-21-4 -36-11 -35-20 Q-35-25 -32-28Z',
+    coat, shade, -39, -4, 1.25);
+  shape('M-30-30 Q-22-38 -12-36 Q-11-32 -14-27 Q-19-22 -15-19 Q-14-14 -21-14 Q-24-10 -28-14 Q-32-17 -32-24Z', markings, p.ink, -37, -14, .35);
+  shape('M-1-37 Q12-35 17-30 Q16-25 12-24 Q10-21 5-23 Q-2-24 0-27 Q-3-31 -1-37Z', markings, p.ink, -37, -23, .35);
+  for (const x of [-24 + stride, 11 - stride]) {
+    g.save();
+    g.translate(x, 0);
+    shape("M-2-11 L6-9 L5 1 Q0 3 -3 0Z", coat, shade, -12, 1, .75);
+    shape("M-3-3 Q0-3 6-4 L5 1 Q0 3 -3 0Z", markings, p.ink, -4, 2, .32);
+    g.restore();
+  }
+  shape('M19-33 Q13-42 17-44 Q18-40 25-38 L25-33Z M33-37 Q37-41 37-46 Q43-43 39-36Z', p.cream, shade, -45, -34, .9);
+  shape('M18-35 Q8-40 8-34 Q10-28 20-29Z M35-35 Q46-40 46-35 Q45-28 37-29Z', markings, '#52443e', -38, -29, .9);
+  line('M10-35 Q13-32 18-33 M38-33 Q41-35 44-35', p.blossom, 1.4, .74);
+  shape('M18-37 Q25-41 35-38 Q42-35 41-25 Q45-20 40-14 Q32-9 21-13 Q14-15 16-24 Q15-30 18-37Z', coat, shade, -40, -11, 1.02);
+  shape('M20-37 Q25-40 29-38 Q30-31 26-28 Q21-25 17-29 Q16-34 20-37Z', markings, p.ink, -39, -27, .35);
+  shape('M17-24 Q23-27 31-25 Q39-26 42-21 Q44-14 35-12 Q25-9 19-14 Q15-17 17-24Z', '#e8a99c', '#ce897c', -26, -11, .76);
+  eye(22,-30,2.25, sleeping);
+  eye(35,-31,2.2, sleeping);
+  oval(24,-20,1.67,1.21,'#a45e54',.44);
+  oval(35,-20,1.67,1.21,'#a45e54',-.4);
+  line('M26-16 Q30-14 33-16', '#a45e54', .87);
+  shape('M22-12 L29-12 L28-8 Q26-5 23-8Z', p.wheat, p.wood, -13, -6, .56);
+  oval(25.5,-8.2,.71,.81,p.cream);
+  g.restore();
+}
+
+function paintSheep(a: Artist, pose: AnimalPose, variant: number) {
+  const { g, p, shape, line, oval, eye } = a;
+  const sleeping = pose === "nap";
+  const stride = pose === "walk1" ? -3 : pose === "walk2" ? 3 : 0;
+  g.save();
+  if (sleeping) g.scale(1.08, .71);
+  const fleece = '#f7e8c4', shade = '#d8c6ad';
+  for (const x of [-16 + stride, 2 - stride, 13 + stride]) {
+    g.save();
+    g.translate(x, 0);
+    shape("M0-10 L5-10 L5 0 Q2 2 -2 0Z", "#8b7466", "#624f4b", -10, 1, .8);
+    g.restore();
+  }
+  shape('M-22-15 Q-28-18 -24-24 Q-28-30 -21-32 Q-20-40 -13-40 Q-9-45 -1-41 Q5-45 11-40 Q20-42 22-35 Q30-32 27-24 Q31-17 23-14 Q22-8 14-8 Q11-3 5-7 Q-1-4 -6-8 Q-12-4 -16-9 Q-22-8 -22-15Z',
+    fleece, shade, -43, -6, 1.3);
+  const rand = seededInk(613 + variant * 347);
+  for (let i = 0; i < 21; i++) {
+    const x = rand() * 34 - 19, y = rand() * 25 - 37, r = 2 + rand() * 2.7;
+    line('M' + (x-r) + ' ' + y + ' q' + r + ' ' + (-r-2) + ' ' + (r*2) + ' -1 q0 2 -2 2', p.wood, .82, .81);
+  }
+  shape('M13-30 Q9-36 5-35 Q2-33 7-29 Q12-27 14-28Z M25-30 Q33-36 36-32 Q35-27 28-27Z', '#aa8777', '#6f6059', -36, -26, .8);
+  shape('M11-30 Q17-35 24-33 Q29-33 30-26 L30-19 Q27-13 21-13 Q13-14 12-20Z', '#aa8874', '#77625c', -34, -13, 1.02);
+  shape('M11-31 Q11-37 16-35 Q18-39 23-35 Q28-36 29-31 Q26-27 23-30 Q22-26 18-29 Q15-27 11-31Z', fleece, shade, -38, -28, .62);
+  eye(16,-25,1.85, sleeping);
+  eye(25,-25,1.85, sleeping);
+  oval(20.6,-18.5,1.9,1.14,p.ink);
+  line('M20.6-18 L20.6-16 M18-16 Q20-14 22.5-16', p.ink, .64);
+  g.restore();
+}
+
+function paintBird(a: Artist, duck: boolean, pose: AnimalPose) {
+  const { g, p, shape, line, oval, eye } = a;
+  const sleeping = pose === "nap";
+  const stride = pose === "walk1" ? -3 : pose === "walk2" ? 3 : 0;
+  g.save();
+  if (sleeping) g.scale(1.08, .71);
+  const light = duck ? p.cream : '#f7dfb1', shade = duck ? '#ddb995' : '#c98961';
+  if (!sleeping) {
+    line("M-5-9 L" + (-4 + stride) + " -1 l-4 .4 m4-.4 l2 1 M1-9 L" + (4 - stride) + " -1 l-4 1 m4-1 l3 1", p.woodDark, 1.25);
+  }
+  shape(duck
+    ? 'M-17-13 Q-10-10 -4-15 Q0-17 1-22 Q-1-30 6-32 Q13-34 16-28 Q18-23 12-20 Q10-17 11-15 Q15-9 8-6 Q3-2 -6-5 Q-15-5 -17-13Z'
+    : 'M-16-21 Q-12-22 -11-16 Q-12-22 -8-22 Q-5-22 -5-15 Q0-16 2-22 Q1-29 8-29 Q16-29 16-23 L14-14 Q17-7 9-5 Q1-2 -7-6 Q-15-7 -16-21Z',
+    light, shade, -29, -4, 1);
+  shape('M-11-15 Q-7-12 0-15 Q6-17 8-12 Q9-9 4-7 Q-2-5 -7-8Z', duck ? '#e7cdac' : '#e5ae7b', shade, -16, -6, .62);
+  line('M-7-13 Q-3-10 1-10 M-6-10 Q-2-7 2-8', p.woodDark, .72, .55);
+  if (duck) {
+    shape('M13-26 Q22-27 24-24 Q23-21 13-22Z', p.wheat, p.woodLight, -27, -22, .68);
+    oval(17.5,-25.2,.7,.35,p.woodDark);
+  } else {
+    shape('M4-28 Q1-33 5-34 Q8-35 8-32 Q12-36 13-32 Q16-33 15-29 Q10-27 4-28Z M14-21 Q19-22 17-17 Q14-16 13-19Z',
+      p.red, '#a2423c', -33, -16, .58);
+    shape('M15-25 L21-23 Q20-21 15-21Z', p.wheat, p.woodLight, -26, -20, .6);
+  }
+  eye(10,-26,1.75, sleeping);
+  oval(12,-22,1.66,.78,p.blossom);
+  g.restore();
+}
+
+function paintShed(a: Artist, barn: boolean) {
+  const { g, p, shape, line, oval } = a;
+  shape('M-40-8 L-38 0 L-33 2 L-30-2 L-32-12Z M22-12 L21-1 L26 0 L29-3 L30-14Z', p.woodDark, p.ink, -13, 2, 1.1);
+  shape('M-50-19 L-50-62 L13-57 L13-15 L-17 3Z', p.wood, p.woodDark, -62, 4, 1.42);
+  shape('M13-57 L40-69 L42-27 L13-15Z', p.woodLight, p.wood, -70, -15, 1.32);
+  shape('M-48-20 L-18-2 L13-16 L13-23 L-18-13 L-48-27Z', p.woodDark, null, 0, 0, 0);
+  const face = new Path2D('M-47-57 L12-54 L12-17 L-17 1 L-48-19Z');
+  g.save();
+  g.clip(face);
+  for (let i = 0; i < 19; i++) {
+    const x = i * 4 - 50;
+    line('M' + x + ' -62 q1 24 0 64', i % 2 ? p.pathLight : p.woodDark, i % 2 ? .7 : .85, .56);
+    if (i % 3 === 0) line('M' + (x + 2) + ' -48 q-1 7 0 17 q1 6 0 13', p.woodDark, .7, .46);
+  }
+  g.restore();
+  shape('M-33-13 L-32-36 Q-30-51 -15-51 Q-3-49 -3-39 L-4-6 L-17 0Z', p.woodDark, p.ink, -51, 0, 1.08);
+  shape('M-29-15 L-28-36 Q-26-45 -17-45 Q-8-45 -8-37 L-9-8 L-17-4Z', '#493c38', '#342d34', -45, -5, .55);
+  line('M-25-16 L-24-32 Q-22-41 -15-41', p.woodLight, .85, .62);
+  shape('M-51-69 L-25-94 L44-71 L13-54Z', p.red, '#a85146', -94, -54, 1.65);
+  shape('M-55-62 L-25-94 L13-54 L7-49 L-26-78 L-49-57Z', p.brightRed, p.red, -93, -50, 1.66);
+  shape('M-27-83 L12-54 L43-71 L15-55 L-25-94Z', p.red, null, 0, 0, 0);
+  const tiles = new Path2D('M-25-94 L44-71 L13-54Z');
+  g.save();
+  g.clip(tiles);
+  for (let i = 0; i < 8; i++) {
+    const y = -94 + i * 6;
+    line('M-36 ' + y + ' q34 7 89 27', p.woodDark, .85, .76);
+    line('M-37 ' + (y + 2) + ' q34 7 89 27', p.blossom, .92, .64);
+    for (let j = 0; j < 8; j++) {
+      const x = j * 10 - 35 + (i % 2) * 5, row = y + j * 2.65;
+      line('M' + x + ' ' + row + ' l-3 6', p.woodDark, .81, .71);
+    }
+  }
+  g.restore();
+  line('M-53-61 L-26-89 L9-53 L42-71', p.blossom, 1.25, .85);
+  line('M-49-57 Q-30-58 -26-78 L9-51', p.woodDark, 1.34, .85);
+  shape('M24-43 L34-48 L35-37 L24-31Z', p.woodDark, p.ink, -48, -31, .79);
+  shape('M26-42 L33-46 L33-39 L26-35Z', p.wheat, p.wood, -46, -35, 0);
+  line('M30-44 L30-38 M26-39 L33-43', p.woodDark, .9);
+  oval(-22,-58,3,3,p.woodDark,0,.55);
+  line('M-24-58 L-20-58', p.woodLight, .85);
+  shape('M-22-8 L-10-5 L-23 8 L-38 4Z', p.woodLight, p.wood, -7, 10, .86);
+  line('M-26-4 L-15-1 M-30-1 L-19 2 M-34 2 L-22 5', p.woodDark, .75, .81);
+  if (barn) {
+    shape("M-29-15 L-28-37 Q-26-44 -17-44 Q-8-44 -8-37 L-9-8 L-17-4Z", "#a94e3d", "#773d38", -45, -5, .6);
+    line("M-18-43 L-18-6 M-27-15 L-18-30 L-9-12 M-28-35 L-18-20 L-9-35", p.cream, 1.8, .8);
+    shape("M15-81 L17-98 L25-96 L25-77Z", p.clay, p.woodDark, -97, -77, .8);
+    shape("M15-98 L26-98 L27-94 L15-93Z", p.brightRed, p.red, -98, -93, .7);
+  }
+}
+
+function paintLantern(a: Artist) {
+  const { p, shape, line, oval } = a;
+  shape('M-6 1 L-4-37 Q-2-41 9-41 L13-38 L13-35 Q4-37 1-34 L0 1Z',
+    p.woodLight, p.woodDark, -42, 1, 1);
+  line('M-3-1 L-1-34 Q2-39 8-39', p.pathLight, .91);
+  line('M10-35 Q11-31 10-28', p.ink, 1.35);
+  shape('M4-26 L10-31 L16-26 L14-14 L6-14Z', p.woodDark, p.ink, -31, -13, .82);
+  shape('M6-25 L14-25 L13-16 L7-16Z', '#ffd082', '#e3a35b', -26, -15, 0);
+  oval(10,-20,2.02,3.12,'#fff2bb');
+  line('M10-25 L10-16 M6-20 L14-20',p.wood,.7,.72);
+}
+
+function flower(a: Artist, x: number, y: number, r: number, color: string, center: string, petals = 7) {
+  for (let i = 0; i < petals; i++) {
+    const angle = TAU * i / petals;
+    a.oval(x + Math.cos(angle) * r, y + Math.sin(angle) * r, r * .92, r * .48, color, angle, .48);
+  }
+  a.oval(x, y, r * .8, r * .76, center, 0, .5);
+}
+
+function paintCrop(a: Artist, id: CropId, stage: GrowthStage, variant: number) {
+  const { g, p, line, leaf, oval, shape } = a;
+  const rand = seededInk(145 + variant * 523);
+  const ripe = stage === 3;
+  const accent = CROP_CATALOG[id].accentColor;
+  if (CROP_CATALOG[id].isTree && stage >= 2) {
+    paintTree(a, stage, id === "apple_tree" ? id : "peach_tree", variant);
+    return;
+  }
+
+  if (stage < 2) {
+    const sapling = CROP_CATALOG[id].isTree;
+    const broad = id === "cabbage" || id === "pumpkin" || id === "turnip";
+    const stalk = id === "wheat" || id === "sunflower" || id === "tomato";
+    const h = sapling ? (stage ? 65 : 28) : 9 + stage * (broad ? 7 : stalk ? 14 : 10);
+    line("M0 0 Q-3 " + -h * .55 + " 0 " + -h, sapling ? p.woodDark : p.shade, sapling ? 3 : 1.6);
+    for (let i = 0; i < (stage ? 6 : 3); i++) {
+      const y = -h * (.37 + i * (stage ? .105 : .22));
+      const angle = (i % 2 ? 1 : -1) * ((broad ? .9 : stalk ? .18 : .47) + rand() * .65);
+      leaf(-1, y, (sapling ? 12 : broad ? 8 : 6) + rand() * 4, angle, i % 3 ? p.leaf : p.shoot);
+    }
+    oval(-5, -.5, 2.2, 1.1, stage ? p.woodLight : accent);
+    return;
+  }
+
+  switch (id) {
+    case "wheat":
+      for (let i = 0; i < 9; i++) {
+        const bottom = (rand() - .5) * 19;
+        const x = bottom * 1.6, h = 23 + rand() * 20;
+        line("M" + bottom + " 0 Q" + bottom + " " + -h * .42 + " " + x + " " + -h, ripe ? p.woodDark : p.shade, 1.45);
+        leaf(bottom, -h * .28, 12 + rand() * 4, i % 2 ? -.7 : .73, ripe ? p.wheat : p.shoot);
+        for (let j = 0; j < 4; j++) {
+          const y = -h + j * 3.2;
+          oval(x - 2, y, 1.45, 3, ripe ? p.wheat : p.shoot, -.6, .34);
+          oval(x + 1.8, y - .65, 1.42, 3.2, ripe ? p.pathLight : p.leaf, .55, .33);
+        }
+        line("M" + x + " " + (-h - 1) + " l1 -6", ripe ? p.wheat : p.leaf, .9);
+      }
+      break;
+    case "sunflower":
+      for (const [x, h, scale] of [[-12, 36, .63], [12, 30, .59], [1, 48, 1]]) {
+        line("M0 0 Q" + x * .47 + " " + -h * .38 + " " + x + " " + -h, p.shade, 2.1);
+        for (let i = 1; i <= 3; i++) leaf(x * i / 4, -i * h / 5, 11, i % 2 ? -1.2 : 1.3, i % 2 ? p.leaf : p.shoot);
+        if (ripe) {
+          flower(a, x, -h, 7.2 * scale, p.wheat, p.woodDark, 13);
+          for (let i = 0; i < 13; i++) {
+            const r = Math.sqrt(i / 13) * 5.6 * scale;
+            oval(x + Math.cos(i * 2.4) * r, -h + Math.sin(i * 2.4) * r, .62, .46, i % 3 ? p.ink : p.wheat);
+          }
+        } else {
+          oval(x, -h, 4 * scale, 5 * scale, p.shoot, .22, .75);
+          leaf(x, -h + 3, 8 * scale, 1.1, p.leaf);
+        }
+      }
+      break;
+    case "tomato":
+      line("M2 1 Q4-24 3-52", p.woodDark, 3.8);
+      line("M1.5-1 L2.65-51", p.woodLight, 1);
+      line("M0 0 Q-4-11 1-21 Q3-29 -2-43", p.shade, 2.3);
+      for (let i = 0; i < 10; i++) {
+        const side = i % 2 ? -1 : 1, y = -5 - i * 4.1, x = side * (9 + rand() * 7);
+        line("M1 " + y + " Q" + x * .5 + " " + (y + 1) + " " + x + " " + (y - 4), p.shade, 1);
+        leaf(x * .5, y - 1, 8, side * .82, p.leaf);
+        leaf(x, y - 3, 8, side * 1.2, p.shoot);
+        if (i % 3 !== 2 && i < 8) {
+          oval(x * .8, y + 2, ripe ? 4.5 : 2.6, ripe ? 4.1 : 2.3, ripe ? p.red : p.shoot, .16, .65);
+          oval(x * .8 - 1.2, y + .6, 1.35, .83, ripe ? p.brightRed : p.cream, -.4);
+          line("M" + (x * .8 - 2) + " " + (y - 2) + " q2 -2 4 .2", p.shade, 1.05);
+        }
+      }
+      line("M-2-25 q5 2 7-1 m-7 1 l-1 3 m5-3 l1 2", p.cream, 1.1);
+      break;
+    case "strawberry":
+      for (let i = 0; i < 9; i++) {
+        const x = (i - 4) * 4, y = -10 - rand() * 11;
+        line("M0 0 Q" + x * .6 + " -8 " + x + " " + y, p.shade, 1.2);
+        for (const angle of [-.7, 0, .65]) leaf(x, y, 5 + rand() * 3, angle + x * .038, i % 3 ? p.leaf : p.shoot);
+        if (i % 2 === 0) {
+          if (ripe) {
+            g.save();
+            g.translate(x, y + 3);
+            shape("M-4-2 Q-2-4 0-2 Q4-5 5-1 Q4 5 0 7 Q-3 5-4-2Z", "#e97062", accent, -4, 7, .65);
+            line("M-3-2 L0-4 L3-2 M-1 1 l.2 .8 M2 1 l.2 .8 M0 4 l.2 .8", p.cream, .67);
+            g.restore();
+          } else flower(a, x, y + 1, 2, p.cream, p.wheat, 5);
+        }
+      }
+      break;
+    case "pumpkin":
+      line("M-25-3 Q-13 4-8-4 Q1-11 11-5 Q21 2 25-5 Q29-8 24-10", p.shade, 1.6);
+      for (const x of [-23, -15, 16, 23]) leaf(x, -1, 13, x * .052, x % 2 ? p.leaf : p.shoot);
+      if (ripe) {
+        oval(1, -11, 15, 10.8, "#ad4c29", .02, 1.2);
+        for (const x of [-8, -2, 5, 11]) oval(x, -11, 6.9, 10.2, x < 1 ? "#ee9a45" : accent, x * .014, .5);
+        line("M1-19 Q.5-25 6-26 M-4-16 Q-6-13-5-9", p.woodDark, 1.55);
+        line("M-9-16 Q-12-12-10-8", p.pathLight, .95);
+      } else flower(a, 1, -6, 4.7, p.wheat, p.woodDark, 6);
+      break;
+    case "cabbage":
+      for (let i = 0; i < 9; i++) leaf(0, -1, 15 + rand() * 6, (i - 4) * .34, i % 2 ? p.leaf : p.shoot);
+      if (ripe) {
+        oval(0, -11, 14, 11, accent, -.14, 1);
+        shape("M-12-11 Q-14-18-4-21 Q4-25 12-17 Q16-10 6-7 Q-4-5-12-11Z", "#aac772", accent, -21, -6, .5);
+        line("M-12-14 Q-6-15-1-7 Q-3-16 2-21 M-1-7 Q5-14 11-15 M-9-10 Q-5-6 0-6", p.shade, .85, .85);
+      }
+      break;
+    case "turnip":
+    case "carrot":
+      if (ripe) {
+        if (id === "carrot") {
+          shape("M-9-5 Q-11-11-2-12 Q7-13 8-8 Q7-3 3 1 L0 3 Q-6-2-9-5Z", "#f5a558", accent, -13, 3, .8);
+          line("M-7-6 l5-1 m3 3 l4-1", p.woodDark, .82, .8);
+        } else {
+          shape("M-10-8 Q-9-16 0-16 Q10-16 11-8 Q11-1 2 1 L0 3 L-1 1 Q-11-1-10-8Z", accent, "#f5dcbd", -15, 0, .86);
+          line("M-7-9 Q-3-12 2-11 M4-4 q2-.3 3-1", p.cream, .95);
+        }
+      }
+      for (let i = 0; i < 7; i++) {
+        const angle = (i - 3) * .26 + (rand() - .5) * .23;
+        const h = 14 + rand() * 12;
+        g.save();
+        g.translate(0, ripe ? -11 : -1);
+        g.rotate(angle);
+        if (id === "carrot") {
+          line("M0 0 Q-1-8 0 " + -h, p.shade, 1.1);
+          for (let j = 0; j < 5; j++) {
+            leaf(0, -5 - j * 2.8, 6 - j * .6, -1, p.leaf, p.shoot, .31);
+            leaf(0, -5 - j * 2.8, 6 - j * .6, 1, p.shoot, p.leaf, .31);
+          }
+        } else leaf(0, 0, h, 0, i % 3 ? p.leaf : p.shoot);
+        g.restore();
+      }
+      break;
+  }
+}
+
+function paintTractor(a: Artist, rider: boolean) {
+  const { g, p, line, oval, shape } = a;
+  shape("M-35-17 L38-17 L36-8 L-34-8Z", p.woodDark, p.ink, -17, -8, 1.4);
+  if (rider) {
+    g.save();
+    g.translate(-16, -12);
+    g.scale(.74, .74);
+    paintFarmer(a, "riding");
+    g.restore();
+  }
+  line("M3-13 L-4-34 M-10-35 L3-33 M26-20 L26-44 Q27-47 31-47", p.ink, 3);
+  shape("M3-30 Q22-34 36-28 L38-16 Q31-10 4-13 L-5-16Z", p.brightRed, p.red, -31, -12, 1.2);
+  shape("M33-28 L39-25 L39-16 L35-14Z", "#c4a88a", "#84614e", -26, -14, .7);
+  line("M35-24 L39-23 M35-21 L39-20 M35-18 L39-17 M10-26 L27-26 M9-24 L19-24", p.ink, .78, .8);
+  oval(32, -28, 3.3, 2.7, p.cream, .2, .6);
+  shape("M-34-20 Q-33-35-18-34 Q-6-34-4-21 L-9-19 Q-18-32-29-19Z", p.brightRed, p.red, -34, -18, 1);
+  for (const [x, r] of [[-20, 15], [29, 9]]) {
+    const y = -r;
+    oval(x, y, r * 1.1, r, "#5c4a43", .05, 1.1);
+    for (let i = 0; i < 12; i++) {
+      const angle = TAU * i / 12;
+      const dx = Math.cos(angle), dy = Math.sin(angle);
+      line("M" + (x + dx * r) + " " + (y + dy * r) + " l" + (-dx * 2 - dy) + " " + (-dy * 2 + dx), p.woodLight, .78, .85);
+    }
+    oval(x, y, r * .55, r * .52, p.woodLight, -.14, .9);
+    oval(x, y, r * .24, r * .22, p.red, 0, .7);
+    oval(x - .7, y - .8, 1, 1, p.cream);
+  }
+}
+
+function paintFence(a: Artist, damaged: boolean) {
+  const { p, shape, oval, line } = a;
+  shape(damaged ? "M-8 1 L-5-23 L0-18 L2-23 L8-26 L3 1Z" : "M-8 1 L-6-42 L-1-47 L8-44 L6 1Z", p.woodLight, p.woodDark, -47, 1, 1.15);
+  line(damaged ? "M-4-1 L-2-17 M1-18 L2-7" : "M-4-1 L-3-40 M1-36 Q3-25 1-12 M3-40 L6-42", p.ink, .8, .7);
+  hatch(a, -5, -7, 3, 2.3);
+  oval(1, damaged ? -15 : -31, 1.2, 1.75, p.woodDark, .05, .26);
+  if (damaged) shape("M3-4 L21-11 L26-10 L23-6 L28-5 L6 1Z", p.woodLight, p.woodDark, -10, 1, .7);
+}
+
+function paintRails(a: Artist, gate: boolean, broken: boolean) {
+  const { p, shape, line, oval } = a;
+  if (broken) {
+    shape("M-46-14 L-6-19 L-10-16 L-3-14 L-10-10 L-45-8Z M10-24 L47-32 L46-25 L12-19 L15-22Z", p.woodLight, p.wood, -32, -8, 1);
+    line("M-42-11 Q-26-15-10-15 M17-23 L45-29", p.woodDark, .9);
+    return;
+  }
+  for (const y of [-30, -14]) {
+    a.g.save();
+    a.g.translate(0, y);
+    shape("M-47-3 Q-8-4 47-3 L47 4 Q-7 3-47 4Z", p.woodLight, p.wood, -5, 4, 1);
+    line("M-43-1 Q-11-3 6-1 T43-1 M-39 1 Q-27 0-22 1 M14 1 Q28 0 40 2", p.woodDark, .69, .7);
+    for (const x of [-42, 42]) oval(x, 0, 1.4, 1.4, p.ink);
+    a.g.restore();
+  }
+  if (gate) {
+    shape("M-46-9 L40-34 L45-30 L-44-6Z M-47-35 L-41-36 L-41-8 L-47-7Z M40-37 L46-38 L46-8 L40-8Z", p.woodLight, p.woodDark, -38, -6, 1);
+    line("M-36-10 L35-31", p.pathLight, 1, .8);
+    oval(36, -29, 2.4, 1.8, p.ink);
+  }
+}
+
+function paintStructure(a: Artist, type: StructureType, damaged: boolean) {
+  const { g, p, shape, line, oval } = a;
+  switch (type) {
+    case "fence":
+    case "gate":
+      paintFence(a, damaged);
+      break;
+    case "barn":
+    case "coop":
+      paintShed(a, type === "barn");
+      break;
+    case "wild_tree":
+      paintTree(a, 3, null, 0);
+      break;
+    case "rock":
+      shape("M-27-5 L-21-16 L-9-24 L8-26 L24-15 L30-5 L19 0 L-13 2Z", "#b2aaa0", "#746a62", -24, 1, 1.3);
+      shape("M-21-15 L-9-24 L8-26 L17-20 L-3-12 L-21-13Z", "#d9c7ac", "#a09a81", -26, -12, .54);
+      line("M-3-12 L3-6 L20-8 M-13-12 l-3 5", p.ink, 1, .75);
+      hatch(a, 2, -3, 6);
+      break;
+    case "sprinkler":
+      oval(0, -2, 16, 4.5, p.woodDark, 0, 1);
+      shape("M-7-2 L-5-18 L5-18 L8-2Z", p.wheat, p.woodDark, -18, -2, 1);
+      shape("M-21-22 Q-13-18-3-25 L6-26 Q11-29 20-23 L18-17 Q9-21 4-18 L-6-17 Q-16-13-22-16Z", p.pathLight, p.wood, -26, -14, 1);
+      oval(1, -23, 3.2, 3.7, p.pond, -.2, .65);
+      line("M-20-19 Q-11-17-4-23 M8-24 Q14-24 18-21", p.cream, .95);
+      break;
+    case "trough":
+      shape("M-31-10 L-29 1 L-24 .5 L-22-13Z M21-12 L22 1 L27 1 L30-12Z", p.wood, p.woodDark, -12, 1, 1);
+      shape("M-37-18 L-23-30 Q0-31 36-27 L39-17 L28-6 L-28-5Z", p.woodLight, p.woodDark, -31, -5, 1.25);
+      shape("M-31-18 L-22-26 L32-23 L34-18 L26-11 L-26-10Z", p.pond, p.deep, -26, -11, .8);
+      shape("M-29-19 L-24-26 L-6-28 L0-23 L-4-15 L-25-12Z", p.wheat, p.wood, -28, -12, .5);
+      line("M-25-14 l16-11 m-11 12 l13-8 m-8 7 l15-8 M5-18 Q14-21 21-18 M15-14 Q22-17 29-16", p.cream, .9, .8);
+      hatch(a, -21, -6, 7, 4);
+      break;
+    case "scarecrow":
+      line("M0 1 Q-2-30 1-63 M-29-42 L30-45", p.woodDark, 4.8);
+      line("M-1 0 L0-31 M-28-43 L25-45", p.woodLight, 1.3);
+      shape("M-28-48 L-11-48 L-6-53 L9-52 L17-47 L30-45 L25-39 L13-41 L11-22 Q-2-18-13-24 L-14-41 L-24-40Z", p.brightRed, p.red, -52, -20, 1.1);
+      line("M-29-46 l-6-2 m6 4 l-9 2 M27-45 l7-3 m-5 4 l8 1 M-8-22 l-4 6 m8-7 l-1 8 m7-7 l2 5", p.wheat, 1.6);
+      oval(1, -58, 10, 11, p.pathLight, -.14, 1);
+      a.eye(-2, -58, 1);
+      a.eye(5, -59, .96);
+      line("M-2-53 Q1-51 5-54", p.ink, 1.15);
+      shape("M-17-62 Q-9-66-8-65 L-6-74 L4-76 L12-67 Q20-67 20-63 Q5-59-17-62Z", p.wheat, p.wood, -76, -62, 1);
+      break;
+    case "tractor":
+      paintTractor(a, false);
+      break;
+    case "windmill":
+      shape("M-22 0 L-15-76 L16-76 L23-4 Q8 3-22 0Z", p.woodLight, p.woodDark, -76, 0, 1.4);
+      shape("M9-72 L16-76 L23-4 L12-.5Z", p.wood, p.woodDark, -76, 0, .7);
+      for (let x = -17; x <= 15; x += 6) line("M" + (x * .73) + " -71 Q" + x + " -30 " + x + " -3", p.ink, .75, .53);
+      shape("M-22-75 L-6-99 L8-101 L25-77 L13-73 L-15-72Z", p.brightRed, p.red, -101, -73, 1.3);
+      line("M-18-77 L-5-96 L9-98 L22-78 M-10-83 Q3-87 16-84", p.cream, 1.2, .76);
+      shape("M-8-1 L-8-18 Q-2-25 4-20 L6-1Z", p.woodDark, p.ink, -25, -1, 1);
+      shape("M-7-40 L-7-48 L5-49 L6-41Z", p.cream, p.wheat, -49, -40, .85);
+      line("M-1-48 L-1-40", p.woodDark, 1);
+      break;
+    case "ladybug_box":
+      shape("M-23 0 L-21-29 L18-31 L22 0Z", p.woodLight, p.wood, -31, 0, 1.15);
+      shape("M-27-27 L-7-43 L22-37 L26-28 L-6-32 L-24-24Z", p.brightRed, p.red, -43, -24, 1);
+      for (let x = -14; x <= 14; x += 8) {
+        line("M" + x + " -28 v24", p.woodDark, .8);
+        oval(x + 3, -12 - Math.abs(x) % 5, 2, 2.6, p.ink, .2);
+      }
+      g.save();
+      g.translate(-9, -34);
+      g.rotate(-.25);
+      oval(0, 0, 6, 6.4, p.red, 0, .72);
+      oval(0, -5, 3.15, 2.4, p.ink);
+      line("M0-4 L0 6", p.ink, .82);
+      for (const [x, y] of [[-3,-1],[3,-1],[-2,3],[2,3]]) oval(x, y, .9, .9, p.ink);
+      g.restore();
+      break;
+    case "owl_perch":
+      shape("M-6 0 L-3-48 L3-49 L5 0Z", p.woodLight, p.woodDark, -49, 0, 1);
+      hatch(a, -3, -9, 3, 2.2);
+      shape("M-20-49 L19-51 L19-46 L-20-44Z", p.woodLight, p.wood, -51, -44, 1);
+      shape("M-14-54 Q-18-66-12-71 L-13-78 L-5-73 L5-74 L12-79 L13-71 Q20-63 12-54 Q1-48-14-54Z", "#a2836c", p.woodDark, -78, -51, 1.05);
+      for (const x of [-6, 6]) {
+        oval(x, -65, 5.9, 6.7, p.cream, x * .03, .52);
+        a.eye(x, -65, 1.7);
+      }
+      shape("M-3-61 L3-61 L0-57Z", p.wheat, p.woodLight, -62, -57, .45);
+      line("M-7-57 q2 3 4 0 m5 1 q2 3 4 0 M-6-52 v4 m10-4 v4", p.woodDark, .93);
+      break;
+    case "lantern":
+      paintLantern(a);
+      break;
+  }
+}
+
+function paintPest(a: Artist, type: PestType) {
+  const { p, shape, oval, line } = a;
+  if (type === "crow") {
+    shape("M-24-8 L-17-15 L-8-18 Q-1-24 4-30 Q15-36 20-28 Q24-23 17-17 Q17-5 5-4 Q-4-2-12-8 L-21-5Z", "#61545b", "#332e35", -34, -4, 1);
+    shape("M-8-15 Q2-23 12-19 Q10-10-4-8 L-14-9Z", "#7e6264", "#3d323a", -22, -8, .62);
+    line("M-9-12 Q0-13 7-17 M-3-10 L8-14 M0-5 L-2 0 l-4 .5 M8-5 L7 0 l4 .5", p.ink, .9);
+    shape("M18-25 L27-22 L18-20Z", p.woodLight, p.woodDark, -25, -19, .65);
+    a.eye(14, -26, 1.55);
+  } else if (type === "aphids") {
+    for (const [x, y, r] of [[-10,-6,4], [1,-10,5],[11,-5,3.5]]) {
+      line("M" + (x - 5) + " " + (y + 4) + " l3-5 m8 1 l3 5 M" + x + " " + (y - 3) + " l-2-5 m3 4 l4-3", p.ink, .8);
+      oval(x, y, r, r * .81, p.shoot, .37, .59);
+      oval(x + 2, y - 1, r * .5, r * .54, p.leaf, .3, .4);
+      a.eye(x + 2.6, y - 1.8, .6);
+    }
+  } else {
+    shape("M-19-2 Q-8-2-6-7 Q0-12 7-5 Q12-4 15-11 Q21-16 23-7 Q27 1 18 1 L-15 1Z", "#a29868", p.wood, -13, 0, .8);
+    line("M17-10 l-2-7 m6 7 l2-9 M-13-1 Q1 2 15-1", p.ink, 1);
+    oval(15, -17, 1.25, 1.45, p.woodLight, .3, .45);
+    oval(23, -19, 1.3, 1.38, p.woodLight, -.3, .45);
+    a.eye(19, -8, .8);
+    line("M19-5 q2 2 4 0", p.woodDark, .75);
+  }
+}
+
+function paintStatus(a: Artist, icon: Status) {
+  const { p, shape, oval, line } = a;
+  switch (icon) {
+    case "heart":
+      shape("M0 0 C-18-11-14-22-7-22 Q-2-22 0-17 Q5-25 12-20 Q20-14 0 0Z", "#f19a84", p.red, -22, 0, 1);
+      line("M-9-15 Q-7-19-4-17", p.cream, 1.7);
+      break;
+    case "alert":
+      shape("M0 3 Q-3-2-10-7 Q-18-12-12-21 Q-7-28 2-27 Q16-26 16-16 Q16-7 5-3Z", p.pathLight, p.wheat, -27, 3, 1.1);
+      line("M1-21 Q-1-17 0-13", p.ink, 3.3);
+      oval(0, -8, 1.7, 1.7, p.ink);
+      break;
+    case "milk":
+      shape("M-8-7 L-7-15 L-4-19 L-4-24 L4-24 L4-19 L8-15 L9-4 Q1 0-8-4Z", "#fff9ed", "#d9ddc7", -23, 0, .9);
+      shape("M-5-25 L5-25 L6-21 L-5-21Z", p.pond, p.deep, -25, -21, .73);
+      line("M-7-9 Q0-11 8-9", p.pond, 3.4);
+      break;
+    case "wool":
+      for (const [x, y, r] of [[-7,-8,7],[2,-7,7],[7,-13,6],[-6,-15,6],[0,-17,6],[0,-11,6]]) oval(x, y, r, r * .83, "#f7e8c4", -.19, .61);
+      line("M-9-9 Q-5-13-2-9 M3-15 Q7-18 10-14 M-5-19 Q-1-22 2-19", p.wood, .95);
+      break;
+    case "egg":
+    case "duck_egg":
+      shape("M0-25 C6-25 12-13 10-7 Q8 0 0 0 Q-11 0-11-9 Q-11-19 0-25Z", icon === "egg" ? "#fff0d1" : "#bfe2cf", icon === "egg" ? "#d5ad8d" : p.pond, -25, 0, 1);
+      oval(-4, -17, 2.5, 4, "#fff9ec", .33);
+      for (const [x,y,r] of [[-3,-9,1],[5,-7,.95],[1,-5,.65],[6,-12,.76],[-6,-5,.65]]) oval(x, y, r, r * .8, icon === "egg" ? p.woodLight : p.deep, .3);
+      break;
+  }
+}
+
+function paintDecoration(a: Artist, type: Decoration, variant: number) {
+  const { g, p, line, oval, shape, leaf } = a;
+  if (type === "grass" || type === "wildflowers") {
+    const rand = seededInk(999 + variant * 373);
+    for (let i = 0; i < 6; i++) {
+      leaf((rand() - .5) * 12, 0, 4 + rand() * 11, (i - 3) * .22, i % 3 ? p.leaf : p.shoot, p.shoot, .28);
+    }
+    if (type === "wildflowers") for (let i = 0; i < 3; i++) {
+      const x = i * 8 - 8, y = -8 - rand() * 11;
+      line("M0 0 Q" + x + " -4 " + x + " " + y, p.shade, 1.1);
+      flower(a, x, y, 2.2, i === variant % 3 ? p.blossom : p.cream, p.wheat, 5);
+    }
+  } else if (type === "butterfly") {
+    g.save();
+    g.scale(variant ? .6 : 1, 1);
+    shape("M0 0 C-11-2-17-14-10-16 Q-5-18 0-9 Q6-18 11-15 C17-13 12-2 0 0Z", p.pathLight, p.brightRed, -17, 1, .75);
+    line("M0-7 L0 1 M0-7 l-3-4 m3 4 l3-4", p.ink, .8);
+    oval(-7, -10, 1.5, 1.6, p.ink);
+    oval(7, -10, 1.5, 1.6, p.ink);
+    g.restore();
+  } else if (type === "windmill_sails") {
+    for (let i = 0; i < 4; i++) {
+      g.save();
+      g.rotate(i * Math.PI / 2);
+      shape("M-2 3 L-3-54 L1-55 L3 2Z", p.woodLight, p.woodDark, -54, 1, .9);
+      shape("M-2-18 L-2-53 L15-50 L12-19Z", "#fff1cb", "#d5b38c", -54, -20, .9);
+      line("M3-51 L3-20 M9-50 L8-20 M-1-44 L14-43 M-1-36 L13-35 M-1-29 L12-28", p.woodDark, .72, .73);
+      g.restore();
+    }
+    oval(0, 0, 5.5, 5.5, p.woodDark, 0, .9);
+    oval(0, 0, 2.1, 2.1, p.wheat, 0, .5);
+  } else if (type === "ripple") {
+    line("M-26 0 C-17-13 21-13 28-1 C31 9-11 13-22 6", "#e7f0ca", 1.4, .8);
+    line("M-20 0 C-12-6 13-8 22-1", "#aee0d1", .9, .73);
+  } else if (type === "mist") {
+    shape("M0-23 Q20-4 14 8 Q8 21-6 16 Q-24 11-13-5Z", "#eff9d3c9", "#9edbcc8a", -21, 15, 0);
+    line("M-6-12 Q-15 1-8 8", "#fffeedb9", 2.4);
+  } else {
+    const gradient = g.createRadialGradient(0, 0, 0, 0, 0, 31);
+    if (type === "shadow") {
+      gradient.addColorStop(0, "#30211bdd");
+      gradient.addColorStop(.59, "#49332bab");
+      gradient.addColorStop(.85, "#49332b4a");
+      gradient.addColorStop(1, "#49332b00");
+    } else {
+      gradient.addColorStop(0, "#fff6b7ff");
+      gradient.addColorStop(.27, "#ffc35bd1");
+      gradient.addColorStop(.66, "#f59a3545");
+      gradient.addColorStop(1, "#f59a3500");
+    }
+    g.fillStyle = gradient;
+    g.fillRect(-31, -31, 62, 62);
+    if (type === "firefly") oval(0, 0, 4.5, 4.1, "#fff8c2");
+  }
+}
+
+export interface StyleBSprite {
+  texture: THREE.CanvasTexture;
+  pixelWidth: number;
+  pixelHeight: number;
+  pivotY: number;
+  pixels?: Uint8ClampedArray;
+}
+
+type Draw = (artist: Artist) => void;
+
+export class StyleBAtlas {
+  private readonly cache = new Map<string, StyleBSprite>();
+
+  private sprite(key: string, width: number, height: number, bottom: number, draw: Draw, textureGrain = true) {
+    const cached = this.cache.get(key);
+    if (cached) return cached;
+    const canvas = document.createElement("canvas");
+    const density = 3;
+    canvas.width = width * density;
+    canvas.height = height * density;
+    const g = canvas.getContext("2d");
+    if (!g) throw new Error("Unable to create the farm illustration canvas.");
+    g.scale(density, density);
+    g.translate(width / 2, height - bottom);
+    g.lineCap = "round";
+    g.lineJoin = "round";
+    draw(artist(g));
+    if (textureGrain) {
+      const rand = seededInk(width * 1121 + height);
+      g.globalCompositeOperation = "source-atop";
+      for (let i = 0; i < width * height / 12; i++) {
+        const x = rand() * width - width / 2;
+        const y = rand() * height + bottom - height;
+        g.fillStyle = i % 3 ? "#fff0bd29" : "#49332b23";
+        g.fillRect(x, y, .27 + rand() * .9, .33 + rand() * .56);
+      }
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.anisotropy = 4;
+    const result = { texture, pixelWidth: width, pixelHeight: height, pivotY: bottom / height };
+    this.cache.set(key, result);
+    return result;
+  }
+
+  farmer(pose: FarmerPose) {
+    return this.sprite("farmer/" + pose, 106, 100, 7, a => {
+      if (pose === "riding") paintTractor(a, true);
+      else paintFarmer(a, pose);
+    });
+  }
+
+  crop(id: CropId, stage: GrowthStage, variant: number) {
+    const tree = CROP_CATALOG[id].isTree;
+    const [width, height] = tree && stage >= 2 ? [166, 170] : tree ? [45, 85] : stage < 2 ? [42, 42] : [66, 76];
+    return this.sprite("crop/" + id + "/" + stage + "/" + variant, width, height, 6, a => paintCrop(a, id, stage, variant));
+  }
+
+  animal(species: AnimalSpecies, pose: AnimalPose, variant: number) {
+    const [width, height] = species === "cow" ? [105, 59] : species === "sheep" ? [78, 54] : [55, 43];
+    return this.sprite("animal/" + species + "/" + pose + "/" + variant, width, height, 5, a => {
+      if (species === "cow") paintCow(a, pose, variant);
+      else if (species === "sheep") paintSheep(a, pose, variant);
+      else paintBird(a, species === "duck", pose);
+    });
+  }
+
+  status(icon: Status) {
+    return this.sprite("status/" + icon, 40, 37, 5, a => paintStatus(a, icon));
+  }
+
+  structure(type: StructureType, damaged = false) {
+    const dimensions: Record<StructureType, [number, number]> = {
+      fence: [66, 57], gate: [66, 57], barn: [126, 118], coop: [126, 113], wild_tree: [166, 170],
+      rock: [71, 38], sprinkler: [52, 38], trough: [87, 44], scarecrow: [88, 87], tractor: [92, 56],
+      windmill: [65, 113], ladybug_box: [62, 58], owl_perch: [54, 90], lantern: [43, 54],
+    };
+    const [width, height] = dimensions[type];
+    return this.sprite("structure/" + type + "/" + damaged, width, height, 7, a => paintStructure(a, type, damaged));
+  }
+
+  rails(gate = false, broken = false) {
+    return this.sprite("rails/" + gate + "/" + broken, 98, 49, 4, a => paintRails(a, gate, broken));
+  }
+
+  pest(type: PestType) {
+    return this.sprite("pest/" + type, 64, 45, 6, a => paintPest(a, type));
+  }
+
+  decoration(type: Decoration, variant = 0) {
+    const centered = type === "windmill_sails" || type === "shadow" || type === "glow" || type === "firefly" || type === "ripple" || type === "mist";
+    const size = type === "windmill_sails" ? 122 : centered ? 64 : 38;
+    const height = centered ? size : 32;
+    return this.sprite("decor/" + type + "/" + variant, size, height, centered ? height / 2 : 5, a => paintDecoration(a, type, variant), !centered || type === "windmill_sails");
+  }
+
+  dispose() {
+    for (const { texture } of this.cache.values()) texture.dispose();
+    this.cache.clear();
+  }
+}
+

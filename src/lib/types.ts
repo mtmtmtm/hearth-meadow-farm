@@ -1,0 +1,357 @@
+export const WORLD_SIZE = 36;
+export const HOMESTEAD_MIN = 9;
+export const HOMESTEAD_MAX = 26;
+
+export type ParcelId =
+  | "homestead"
+  | "sunny_orchard"
+  | "duck_creek"
+  | "golden_valley"
+  | "whispering_pines";
+
+export type GroundType = "grass" | "soil" | "path" | "water" | "meadow_flower";
+
+export type CropId =
+  | "turnip"
+  | "carrot"
+  | "wheat"
+  | "cabbage"
+  | "sunflower"
+  | "tomato"
+  | "strawberry"
+  | "pumpkin"
+  | "apple_tree"
+  | "peach_tree";
+
+export type AnimalSpecies = "cow" | "sheep" | "chicken" | "duck";
+
+export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
+
+export type HarvestItemId = CropId | AnimalProductId;
+
+export type MachineryId =
+  | "sprinkler"
+  | "trough"
+  | "scarecrow"
+  | "tractor"
+  | "windmill"
+  | "ladybug_box"
+  | "owl_perch"
+  | "lantern";
+
+export type StructureType =
+  | "fence"
+  | "gate"
+  | "coop"
+  | "barn"
+  | "wild_tree"
+  | "rock"
+  | MachineryId;
+
+export type PestType = "crow" | "aphids" | "slugs";
+
+export type WeatherType = "sunny" | "breezy" | "rain" | "storm";
+
+export type ToolMode =
+  | "auto"
+  | "till"
+  | "plant"
+  | "water"
+  | "harvest"
+  | "fence"
+  | "gate"
+  | "herd"
+  | "spray"
+  | "machinery"
+  | "remove";
+
+export interface CropInstance {
+  id: CropId;
+  plantedAt: number;
+  /** 0..1 where 1 means ripe and ready to harvest */
+  growth: number;
+  regrowHarvests: number;
+  variantSeed: number;
+  nibbled: boolean;
+}
+
+export interface StructureInstance {
+  type: StructureType;
+  placedAt: number;
+  /** Gates can be opened/closed; open gate breaks pen enclosure */
+  isOpen?: boolean;
+  /** Fences can be loosened by severe storms, creating a gap */
+  damaged?: boolean;
+  variantSeed: number;
+}
+
+export interface PestInstance {
+  type: PestType;
+  spawnedAt: number;
+  severity: number; // 0..1
+}
+
+export interface FarmTile {
+  x: number;
+  z: number;
+  parcelId: ParcelId;
+  ground: GroundType;
+  elevation: number;
+  moisture: number; // 0..1
+  grazed: number; // 0..1
+  wildflower: number; // 0..1
+  crop: CropInstance | null;
+  structure: StructureInstance | null;
+  pest: PestInstance | null;
+  /** null means open to farm border; >= 1 means enclosed pasture region id */
+  enclosureId: number | null;
+}
+
+export type AnimalBehaviorState =
+  | "grazing"
+  | "wandering"
+  | "napping"
+  | "escaping"
+  | "nibbling"
+  | "huddling"
+  | "splashing"
+  | "following_farmer";
+
+export interface AnimalInstance {
+  id: string;
+  species: AnimalSpecies;
+  name: string;
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  facing: -1 | 1;
+  targetX: number;
+  targetZ: number;
+  state: AnimalBehaviorState;
+  happiness: number; // 0..100
+  hunger: number; // 0..100 (100 = full)
+  productProgress: number; // 0..1
+  productReady: boolean;
+  enclosed: boolean;
+  enclosureId: number | null;
+  escaped: boolean;
+  lastPetAt: number;
+  stateTimer: number;
+  variantSeed: number;
+}
+
+export interface WorldClock {
+  dayCount: number;
+  /** 0..1 where 0=midnight, 0.25=sunrise, 0.5=noon, 0.72=golden hour, 0.9=night */
+  timeOfDay: number;
+  weather: WeatherType;
+  nextWeather: WeatherType;
+  weatherChangedAt: number;
+  weatherDurationMs: number;
+  windStrength: number; // 0..1
+  rainIntensity: number; // 0..1
+  lightningFlash: number; // 0..1 transient flash
+}
+
+export interface QueuedTask {
+  id: string;
+  kind:
+    | "interact"
+    | "till"
+    | "plant"
+    | "water"
+    | "harvest"
+    | "fence"
+    | "gate"
+    | "herd"
+    | "spray"
+    | "place_machinery"
+    | "remove"
+    | "pet_animal"
+    | "move";
+  tx: number;
+  tz: number;
+  cropId?: CropId;
+  machineryId?: MachineryId;
+  animalId?: string;
+}
+
+export interface PlayerState {
+  x: number;
+  z: number;
+  facing: -1 | 1;
+  moving: boolean;
+  working: boolean;
+  workAnimTimer: number;
+  ridingTractor: boolean;
+  controlMode: "direct" | "mouse";
+  activeTask: QueuedTask | null;
+  taskQueue: QueuedTask[];
+  path: Array<{ x: number; z: number }>;
+}
+
+export interface Inventory {
+  seeds: Record<CropId, number>;
+  harvest: Record<HarvestItemId, number>;
+  machinery: Record<MachineryId, number>;
+}
+
+export interface MarketState {
+  multipliers: Record<HarvestItemId, number>;
+  featuredItem: HarvestItemId;
+  refreshesAt: number;
+}
+
+export interface EnclosureSummary {
+  closedPenCount: number;
+  totalPenTiles: number;
+  openGaps: Array<{ x: number; z: number }>;
+  escapedAnimalIds: string[];
+  damagedFences: Array<{ x: number; z: number }>;
+}
+
+export interface GuestbookEntry {
+  id: string;
+  visitorName: string;
+  message: string;
+  helpedWaterCount: number;
+  timestamp: number;
+}
+
+export interface ActivityToast {
+  id: string;
+  text: string;
+  tone: "info" | "success" | "warn";
+  createdAt: number;
+}
+
+export interface FarmStats {
+  totalHarvested: number;
+  totalCoinsEarned: number;
+  animalsCollected: number;
+  pestsCleared: number;
+  visitorsHelped: number;
+}
+
+export interface FarmState {
+  version: number;
+  id: string;
+  name: string;
+  ownerName: string;
+  seed: number;
+  createdAt: number;
+  lastSimulatedAt: number;
+  coins: number;
+  unlockedParcels: ParcelId[];
+  tiles: FarmTile[]; // row-major: index = z * WORLD_SIZE + x
+  animals: AnimalInstance[];
+  player: PlayerState;
+  clock: WorldClock;
+  inventory: Inventory;
+  market: MarketState;
+  enclosure: EnclosureSummary;
+  guestbook: GuestbookEntry[];
+  stats: FarmStats;
+  /** Transient floating alerts (capped to last 8) */
+  recentEvents: ActivityToast[];
+}
+
+export interface WelcomeBackSummary {
+  elapsedMs: number;
+  cropsRipened: number;
+  productsReady: number;
+  rainEvents: number;
+  pestsArrived: number;
+  animalsEscaped: number;
+  wildflowersGrown: number;
+  coinsFromWindmill: number;
+}
+
+export interface NeighborFarmSummary {
+  id: string;
+  name: string;
+  ownerName: string;
+  tagline: string;
+  isCurated: boolean;
+  cropCount: number;
+  animalCount: number;
+  unlockedParcelCount: number;
+  weather: WeatherType;
+  updatedAt: number;
+}
+
+export type PlayerAction =
+  | { type: "till"; x: number; z: number }
+  | { type: "plant"; x: number; z: number; cropId: CropId }
+  | { type: "water"; x: number; z: number }
+  | { type: "harvest"; x: number; z: number }
+  | { type: "place_fence"; x: number; z: number }
+  | { type: "place_gate"; x: number; z: number }
+  | { type: "toggle_gate"; x: number; z: number }
+  | { type: "repair_fence"; x: number; z: number }
+  | { type: "remove_structure"; x: number; z: number }
+  | { type: "place_machinery"; x: number; z: number; machineryId: MachineryId }
+  | { type: "spray_pest"; x: number; z: number }
+  | { type: "interact_animal"; animalId: string }
+  | { type: "herd_bell"; x: number; z: number }
+  | { type: "auto_interact"; x: number; z: number; preferredCropId?: CropId }
+  | { type: "buy_seed"; cropId: CropId; quantity: number }
+  | { type: "buy_animal"; species: AnimalSpecies; x?: number; z?: number }
+  | { type: "sell_animal"; animalId: string }
+  | { type: "buy_machinery"; machineryId: MachineryId }
+  | { type: "buy_parcel"; parcelId: ParcelId }
+  | { type: "sell_harvest"; itemId: HarvestItemId; quantity: number }
+  | { type: "sell_all_harvest" }
+  | { type: "toggle_tractor" }
+  | { type: "set_farm_name"; name: string; ownerName?: string }
+  | { type: "set_weather_debug"; weather: WeatherType }
+  | { type: "set_time_debug"; timeOfDay: number }
+  | { type: "visitor_water"; x: number; z: number; visitorName: string }
+  | { type: "visitor_pet"; animalId: string; visitorName: string }
+  | { type: "visitor_guestbook"; visitorName: string; message: string };
+
+export interface ActionResult {
+  ok: boolean;
+  message?: string;
+  sound?:
+    | "till"
+    | "plant"
+    | "water"
+    | "harvest"
+    | "coin"
+    | "fence"
+    | "gate"
+    | "spray"
+    | "bell"
+    | "cow"
+    | "sheep"
+    | "chicken"
+    | "duck"
+    | "expand"
+    | "error";
+  coinsDelta?: number;
+}
+
+export function tileIndex(x: number, z: number): number {
+  return z * WORLD_SIZE + x;
+}
+
+export function inBounds(x: number, z: number): boolean {
+  return x >= 0 && z >= 0 && x < WORLD_SIZE && z < WORLD_SIZE;
+}
+
+export function getTile(state: FarmState, x: number, z: number): FarmTile | null {
+  if (!inBounds(x, z)) return null;
+  return state.tiles[tileIndex(x, z)] ?? null;
+}
+
+export function getParcelForCoord(x: number, z: number): ParcelId {
+  if (x >= HOMESTEAD_MIN && x <= HOMESTEAD_MAX && z >= HOMESTEAD_MIN && z <= HOMESTEAD_MAX) {
+    return "homestead";
+  }
+  if (z < HOMESTEAD_MIN && x <= HOMESTEAD_MAX) return "sunny_orchard";
+  if (x > HOMESTEAD_MAX && z <= HOMESTEAD_MAX) return "duck_creek";
+  if (z > HOMESTEAD_MAX && x >= HOMESTEAD_MIN) return "golden_valley";
+  return "whispering_pines";
+}
