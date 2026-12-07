@@ -2,6 +2,7 @@ import type {
   AnimalProductId,
   AnimalSpecies,
   CropId,
+  FishSpecies,
   HarvestItemId,
   MachineryId,
   ParcelId,
@@ -19,6 +20,18 @@ export interface CropDefinition {
   regrows: boolean;
   regrowSeconds?: number;
   isTree?: boolean;
+  yieldMin: number;
+  yieldMax: number;
+  accentColor: string;
+  description: string;
+}
+
+export interface FishDefinition {
+  species: FishSpecies;
+  name: string;
+  fryCost: number;
+  sellPrice: number;
+  growSeconds: number;
   yieldMin: number;
   yieldMax: number;
   accentColor: string;
@@ -98,7 +111,7 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     yieldMin: 2,
     yieldMax: 3,
     accentColor: "#E6A83A",
-    description: "Golden stalks that ripple in the breeze and pair with windmills.",
+    description: "Golden stalks that farmers mill into prized Artisan Flour at windmills.",
   },
   cabbage: {
     id: "cabbage",
@@ -201,6 +214,44 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
 
 export const CROP_IDS = Object.keys(CROP_CATALOG) as CropId[];
 
+export const FISH_CATALOG: Record<FishSpecies, FishDefinition> = {
+  carp: {
+    species: "carp",
+    name: "Golden Carp",
+    fryCost: 22,
+    sellPrice: 64,
+    growSeconds: 180,
+    yieldMin: 1,
+    yieldMax: 2,
+    accentColor: "#E39B3B",
+    description: "Hardy pond carp that thrive in calm homestead waters.",
+  },
+  trout: {
+    species: "trout",
+    name: "Brook Trout",
+    fryCost: 38,
+    sellPrice: 112,
+    growSeconds: 300,
+    yieldMin: 1,
+    yieldMax: 2,
+    accentColor: "#5E9FA3",
+    description: "Shimmering creek trout—grows faster in rain and when fed from the warehouse.",
+  },
+  koi: {
+    species: "koi",
+    name: "Sunburst Koi",
+    fryCost: 65,
+    sellPrice: 198,
+    growSeconds: 480,
+    yieldMin: 1,
+    yieldMax: 2,
+    accentColor: "#D95F43",
+    description: "Prized calico pond koi that brings calm beauty and top market coin.",
+  },
+};
+
+export const FISH_SPECIES_LIST = Object.keys(FISH_CATALOG) as FishSpecies[];
+
 export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
   chicken: {
     species: "chicken",
@@ -274,7 +325,7 @@ export const ANIMAL_PRODUCTS: Record<
 
 export const HARVEST_ITEMS: Record<
   HarvestItemId,
-  { id: HarvestItemId; name: string; basePrice: number; accentColor: string; kind: "crop" | "animal" }
+  { id: HarvestItemId; name: string; basePrice: number; accentColor: string; kind: "crop" | "animal" | "fish" | "artisan" }
 > = {
   ...(Object.fromEntries(
     CROP_IDS.map((id) => [
@@ -292,11 +343,24 @@ export const HARVEST_ITEMS: Record<
   duck_egg: { id: "duck_egg", name: "Blue Duck Egg", basePrice: 34, accentColor: "#A8D2CC", kind: "animal" },
   wool: { id: "wool", name: "Soft Wool", basePrice: 58, accentColor: "#F7F1E3", kind: "animal" },
   milk: { id: "milk", name: "Fresh Milk", basePrice: 82, accentColor: "#FFF9ED", kind: "animal" },
+  carp: { id: "carp", name: "Golden Carp", basePrice: 64, accentColor: "#E39B3B", kind: "fish" },
+  trout: { id: "trout", name: "Brook Trout", basePrice: 112, accentColor: "#5E9FA3", kind: "fish" },
+  koi: { id: "koi", name: "Sunburst Koi", basePrice: 198, accentColor: "#D95F43", kind: "fish" },
+  flour: { id: "flour", name: "Artisan Flour", basePrice: 96, accentColor: "#F5E4BE", kind: "artisan" },
 };
 
 export const HARVEST_ITEM_IDS = Object.keys(HARVEST_ITEMS) as HarvestItemId[];
 
 export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
+  warehouse: {
+    id: "warehouse",
+    name: "Farm Warehouse",
+    category: "machinery",
+    cost: 240,
+    radius: 2,
+    accentColor: "#9E6A42",
+    description: "Stores harvested crops, fish & animal feed. Place extra hubs closer to new fields!",
+  },
   sprinkler: {
     id: "sprinkler",
     name: "Brass Sprinkler",
@@ -304,7 +368,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 120,
     radius: 2,
     accentColor: "#6FAAA0",
-    description: "Gently mists a 5×5 patch of crops automatically—even while away.",
+    description: "Mists a 5×5 patch automatically; farmers operate its valve to boost range to 7×7!",
   },
   trough: {
     id: "trough",
@@ -313,7 +377,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 110,
     radius: 4,
     accentColor: "#D69E52",
-    description: "Keeps nearby enclosed animals fed, happy, and producing offline.",
+    description: "Farmers haul feed sacks from the Warehouse to fill it and keep enclosed herds fed.",
   },
   scarecrow: {
     id: "scarecrow",
@@ -322,7 +386,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 85,
     radius: 4,
     accentColor: "#C86A3B",
-    description: "Wards off hungry crows across nearby crop beds.",
+    description: "Wards off hungry crows; farmers tend it to widen its protective reach.",
   },
   ladybug_box: {
     id: "ladybug_box",
@@ -331,7 +395,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 130,
     radius: 4,
     accentColor: "#C84B3E",
-    description: "Eco-friendly wooden box that clears aphids and garden slugs naturally.",
+    description: "Eco-friendly box clearing aphids & slugs; farmers refresh it for extra coverage.",
   },
   owl_perch: {
     id: "owl_perch",
@@ -340,7 +404,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 165,
     radius: 5,
     accentColor: "#7F6B5D",
-    description: "Nocturnal guardian protecting crops and deterring night pests.",
+    description: "Nocturnal guardian protecting crops; farmers bait it to expand night watch.",
   },
   windmill: {
     id: "windmill",
@@ -349,7 +413,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 320,
     radius: 6,
     accentColor: "#E6A83A",
-    description: "Catches meadow breezes to speed nearby growth (+25%) & mill steady coin.",
+    description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby growth!",
   },
   tractor: {
     id: "tractor",
@@ -358,7 +422,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 420,
     radius: 1,
     accentColor: "#B84B3D",
-    description: "Rideable farm classic! Doubles speed and tills/harvests a wider swath.",
+    description: "Farmers board it to zip across fields, tilling and harvesting 3-tile swaths!",
   },
   lantern: {
     id: "lantern",
@@ -367,7 +431,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 35,
     radius: 3,
     accentColor: "#F5C05A",
-    description: "Casts a warm amber glow across paths and pens at dusk and night.",
+    description: "Farmers trim and light it at dusk for an extra-warm golden glow pool.",
   },
 };
 
@@ -380,7 +444,7 @@ export const PARCEL_CATALOG: Record<ParcelId, ParcelDefinition> = {
     cost: 0,
     growthBonus: 0,
     accentColor: "#8EA65A",
-    description: "Your cozy starter meadow with farmhouse barn, pond, and heirloom apple tree.",
+    description: "Your cozy starter meadow with farmhouse, warehouse, pond, and apple tree.",
   },
   duck_creek: {
     id: "duck_creek",
@@ -388,7 +452,7 @@ export const PARCEL_CATALOG: Record<ParcelId, ParcelDefinition> = {
     cost: 280,
     growthBonus: 0.08,
     accentColor: "#6FAAA0",
-    description: "Eastern creekside with shimmering ponds that ducks adore.",
+    description: "Eastern creekside with large ponds ideal for ducks and pond fish farming.",
   },
   sunny_orchard: {
     id: "sunny_orchard",
@@ -422,10 +486,80 @@ export const FENCE_COST = 4;
 export const GATE_COST = 10;
 export const FENCE_REPAIR_COST = 2;
 export const SPRAY_COST = 3;
+export const FEED_BUNDLE_SIZE = 5;
+export const FEED_BUNDLE_COST = 12;
+
+export const MAX_FARMERS = 6;
+
+export interface FarmerRosterEntry {
+  name: string;
+  accentColor: string;
+  bio: string;
+  hireCost: number;
+}
+
+export const FARMER_ROSTER: FarmerRosterEntry[] = [
+  {
+    name: "Rowan",
+    accentColor: "#B84B3D",
+    bio: "Your trusty head farmer—loves sunlit mornings and tidy rows.",
+    hireCost: 0,
+  },
+  {
+    name: "Clara",
+    accentColor: "#6FAAA0",
+    bio: "Quick with a watering can and gentle with newborn lambs.",
+    hireCost: 160,
+  },
+  {
+    name: "Milo",
+    accentColor: "#E6A83A",
+    bio: "Sturdy fence-builder who spots loose posts before storms hit.",
+    hireCost: 260,
+  },
+  {
+    name: "Juniper",
+    accentColor: "#4E7A52",
+    bio: "Orchard caretaker with a green thumb for heirloom vegetables.",
+    hireCost: 390,
+  },
+  {
+    name: "Pip",
+    accentColor: "#A65D82",
+    bio: "Nimble harvester who keeps warehouse baskets full while you plan ahead.",
+    hireCost: 540,
+  },
+  {
+    name: "Bram",
+    accentColor: "#C87338",
+    bio: "Seasoned herdsman who brings wandering animals right home.",
+    hireCost: 720,
+  },
+];
+
+export function getNextFarmerHireCost(currentFarmerCount: number): number | null {
+  if (currentFarmerCount >= MAX_FARMERS) return null;
+  return FARMER_ROSTER[currentFarmerCount]?.hireCost ?? null;
+}
+
+export const BABY_LABELS: Record<AnimalSpecies, string> = {
+  cow: "Calf",
+  sheep: "Lamb",
+  chicken: "Chick",
+  duck: "Duckling",
+};
+
+/** Real-time seconds for a newborn baby animal to grow into a mature adult */
+export const BABY_GROW_SECONDS: Record<AnimalSpecies, number> = {
+  chicken: 300,
+  duck: 360,
+  sheep: 480,
+  cow: 600,
+};
 
 export const ANIMAL_NAMES: Record<AnimalSpecies, string[]> = {
-  cow: ["Clover", "Buttercup", "Maple", "Daisy", "Hazel", "Mochi", "Bramble"],
-  sheep: ["Woolly", "Pippin", "Cloud", "Nutmeg", "Floss", "Biscuit", "Thistle"],
-  chicken: ["Nugget", "Ginger", "Peep", "Saffron", "Tilly", "Pip", "Cinnamon"],
-  duck: ["Puddle", "Waddles", "Reed", "Quackers", "Willow", "Mallow", "Splash"],
+  cow: ["Clover", "Buttercup", "Maple", "Daisy", "Hazel", "Mochi", "Bramble", "Pebble", "Acorn", "Fern"],
+  sheep: ["Woolly", "Pippin", "Cloud", "Nutmeg", "Floss", "Biscuit", "Thistle", "Tuft", "Linen", "Wisp"],
+  chicken: ["Nugget", "Ginger", "Peep", "Saffron", "Tilly", "Pip", "Cinnamon", "Cluck", "Dot", "Sunny"],
+  duck: ["Puddle", "Waddles", "Reed", "Quackers", "Willow", "Mallow", "Splash", "Ripple", "Breeze", "Dew"],
 };

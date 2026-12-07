@@ -1,10 +1,14 @@
 import * as THREE from "three";
-import { ANIMAL_CATALOG, CROP_CATALOG, PARCEL_CATALOG } from "@/lib/catalog";
+import { ANIMAL_CATALOG, CROP_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG } from "@/lib/catalog";
 import {
   WORLD_SIZE, getTile, inBounds, tileIndex,
-  type AnimalInstance, type CropId, type FarmState, type FarmTile, type MachineryId, type ToolMode,
+  type AnimalInstance, type CropId, type FarmPlan, type FarmState, type FarmTile, type FishSpecies,
+  type MachineryId, type PondFishInstance, type ToolMode,
 } from "@/lib/types";
-import { FARMHOUSE_FLUE, StyleBAtlas, STYLE_B, TAU, seededInk, type FarmerPose, type GrowthStage, type StyleBSprite } from "./styleBAtlas";
+import {
+  FARMHOUSE_FLUE, WAREHOUSE_LANTERN, StyleBAtlas, STYLE_B, TAU, seededInk,
+  type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite,
+} from "./styleBAtlas";
 
 type TilePoint = { x: number; z: number };
 type Pick = { tile: TilePoint; animalId?: string };
@@ -15,17 +19,26 @@ export interface FarmSceneOptions {
   getState: () => FarmState;
   getTool: () => ToolMode;
   getCrop: () => CropId;
+  selectedFish?: FishSpecies;
   getMachinery: () => MachineryId;
   isVisiting: () => boolean;
   onHoverTile: (tile: TilePoint | null) => void;
   onTileClick: (x: number, z: number, animalId?: string) => void;
+  onRightClick?: (tile: TilePoint | null) => void;
   onTileDragPaint: (tiles: TilePoint[]) => void;
 }
 
 const CENTER = WORLD_SIZE / 2;
 const DIAGONAL = new THREE.Vector3(1, 1.05, 1).normalize().multiplyScalar(90);
 const DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
-const PAINT_TOOLS = new Set<ToolMode>(["till", "plant", "water", "harvest", "fence", "spray", "remove"]);
+const PAINT_TOOLS = new Set<ToolMode>(["till", "plant", "water", "harvest", "fish", "fence", "spray", "demolish"]);
+const CARRY_ART: Record<(typeof HARVEST_ITEMS)[keyof typeof HARVEST_ITEMS]["kind"], CarryKind> = {
+  crop: "harvest_crop", fish: "harvest_fish", animal: "harvest_animal", artisan: "harvest_flour",
+};
+const DEFAULT_FISH: FishSpecies = "carp";
+const FISH_SURFACE_HEIGHT = .032;
+const CAMERA_KEYS = new Set(["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
+const RIGHT_DRAG_THRESHOLD = 6;
 const P = STYLE_B;
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
@@ -444,6 +457,19 @@ const GROUND_VERTEX = /* glsl */`
   }
 `;
 
+const PLAN_FRAGMENT = /* glsl */`
+  uniform sampler2D uMap;
+  uniform vec2 uTile;
+  uniform float uOpacity;
+  varying vec2 vGround;
+  void main() {
+    vec2 uv = vGround - uTile;
+    vec4 ink = texture2D(uMap, vec2(uv.x, 1.0 - uv.y));
+    gl_FragColor = vec4(ink.rgb, ink.a * uOpacity);
+    #include <colorspace_fragment>
+  }
+`;
+
 const CAST_FRAGMENT = /* glsl */`
   uniform sampler2D uMap;
   uniform mat3 uShadowUv;
@@ -510,21 +536,28 @@ interface Figure {
   mesh: ArtMesh;
   art: StyleBSprite;
   shadow: GroundMesh | null;
-  contact: "base" | "foundation" | null;
+  contact: "base" | "foundation" | "warehouse" | null;
   billboard: boolean;
   scale: number;
 }
 
 interface AnimatedFigure {
   figure: Figure;
-  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse";
+  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "eco";
   x: number;
   z: number;
   phase: number;
   detail?: ArtMesh;
   rotor?: Figure;
+  angle?: number;
   spill?: GroundMesh;
   droplets?: ArtMesh[];
+}
+
+interface PondArt {
+  swimmer: ArtMesh;
+  shimmer: ArtMesh;
+  feed: ArtMesh[];
 }
 
 interface TileArt {
@@ -533,6 +566,7 @@ interface TileArt {
   animated: AnimatedFigure[];
   figures: Figure[];
   materials: THREE.Material[];
+  pond?: PondArt;
 }
 
 interface AnimalArt {
@@ -541,6 +575,11 @@ interface AnimalArt {
   alert: ArtMesh;
   heart: ArtMesh;
   ripple: ArtMesh;
+}
+
+interface FarmerArt {
+  figure: Figure;
+  cargo?: ArtMesh;
 }
 
 interface FlyingDot {
@@ -574,7 +613,7 @@ function gateAxis(state: FarmState, x: number, z: number) {
   return east + west >= south + north ? 0 : 1;
 }
 
-function markerArt(base: string, kind: "tile" | "step" | "target") {
+function markerArt(base: string, kind: "tile" | "step" | "target" | "inspect") {
   const { canvas, context: g } = makeCanvas(128);
   g.scale(128, 128);
   g.strokeStyle = base;
@@ -601,6 +640,14 @@ function markerArt(base: string, kind: "tile" | "step" | "target") {
       g.ellipse(x - .02, z + .2, .067, .07, -.24, 0, TAU);
       g.fill();
     }
+  } else if (kind === "inspect") {
+    const ring = new Path2D("M.22 .54 C.2 .32 .34 .23 .51 .24 C.7 .24 .79 .36 .78 .52 C.77 .7 .62 .78 .47 .77 C.3 .77 .23 .67 .22 .54Z");
+    g.strokeStyle = "#49332b66";
+    g.lineWidth = .042;
+    g.stroke(ring);
+    g.strokeStyle = base;
+    g.lineWidth = .021;
+    g.stroke(ring);
   } else {
     g.lineWidth = .028;
     for (const radius of [.24, .42]) {
@@ -615,13 +662,18 @@ function markerArt(base: string, kind: "tile" | "step" | "target") {
   return { texture: canvasTexture(canvas), pixelWidth: 128, pixelHeight: 128, pivotY: .5 };
 }
 
+function isEditableTarget(target: EventTarget | null) {
+  if (!(target instanceof Element)) return false;
+  const editable = target.closest("[contenteditable]");
+  return Boolean(target.closest("input, textarea, select") || (editable instanceof HTMLElement && editable.isContentEditable));
+}
+
 export class FarmScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, .1, 220);
   private readonly center = new THREE.Vector3(CENTER, 0, CENTER);
   private readonly target = this.center.clone();
-  private readonly screenShift = new THREE.Vector3();
   private readonly slopeAxisX = new THREE.Vector3(1, 0, 0);
   private readonly slopeAxisZ = new THREE.Vector3(0, 0, 1);
   private readonly cameraRight = new THREE.Vector3();
@@ -631,6 +683,7 @@ export class FarmScene {
   private readonly atlas = new StyleBAtlas();
   private readonly tileArt = new Map<number, TileArt>();
   private readonly animalArt = new Map<string, AnimalArt>();
+  private readonly farmers = new Map<string, FarmerArt>();
   private readonly figureRoot = new THREE.Group();
   private readonly overlayRoot = new THREE.Group();
   private readonly solidMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
@@ -648,7 +701,6 @@ export class FarmScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly cursor = new THREE.Vector2();
   private readonly pointer = new THREE.Vector2();
-  private readonly farmer: Figure;
   private readonly sky: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private readonly tint = new THREE.Color(0xffffff);
   private readonly tintedWeather = new THREE.Color("#8695a0");
@@ -660,15 +712,20 @@ export class FarmScene {
   private readonly flies: FlyingDot[] = [];
   private readonly pondRipples: (TilePoint & { mesh: ArtMesh; phase: number })[] = [];
   private readonly pointerPositions = new Map<number, THREE.Vector2>();
+  private readonly cameraKeys = new Set<string>();
   private readonly paintTiles = new Map<number, TilePoint>();
   private readonly paintMarks: ArtMesh[] = [];
+  private readonly paintFish: ArtMesh[] = [];
   private readonly taskMarks: ArtMesh[] = [];
   private readonly gapMarks: ArtMesh[] = [];
+  private readonly planFrames: GroundMesh[] = [];
+  private readonly planGhosts: ArtMesh[] = [];
   private readonly hoverMark: ArtMesh;
   private readonly ghost: ArtMesh;
   private readonly pathArt = markerArt("#fff2c2d9", "step");
   private readonly activeArt = markerArt("#ffeaa6f7", "target");
   private readonly hoverArt = markerArt("#fff0ad", "tile");
+  private readonly inspectArt = markerArt("#fff0adc7", "inspect");
   private readonly dragArt = markerArt("#f8c962", "tile");
   private readonly gapArt = markerArt("#e9704d", "target");
   private readonly penTint = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
@@ -676,13 +733,12 @@ export class FarmScene {
   }));
   private readonly reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   private readonly lifecycle = new AbortController();
-  private avatar = { x: 0, z: 0 };
-  private avatarId = "";
   private hoverTile: TilePoint | null = null;
   private lastHoverId: number | null = null;
   private pointerOver = false;
   private lastHoverRefresh = 0;
   private drag: Drag | null = null;
+  private rightDrag: { id: number; start: THREE.Vector2 } | null = null;
   private panning = false;
   private width = 1;
   private height = 1;
@@ -691,7 +747,6 @@ export class FarmScene {
   private rainAmount = 0;
   private stormAmount = 0;
   private nightAmount = 0;
-  private windmillAngle = 0;
   private elapsed = 0;
   private worldKey = "";
   private penKey = "";
@@ -714,7 +769,6 @@ export class FarmScene {
     this.sky = this.createSky();
     this.terrain = new Terrain(this.scene);
     this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
-    this.farmer = this.makeFigure(this.atlas.farmer("idle"), .0225, this.figureRoot, true);
     this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
     this.hoverMark.renderOrder = 5;
     this.ghost = this.effect(this.atlas.crop("turnip", 0, 0), this.overlayRoot);
@@ -889,6 +943,17 @@ export class FarmScene {
     if (figure.shadow) figure.shadow.material.uniforms.uMap.value = art.texture;
   }
 
+  private removeFigure({ mesh, shadow }: Figure) {
+    mesh.removeFromParent();
+    shadow?.removeFromParent();
+    shadow?.material.dispose();
+  }
+
+  private removeFarmer({ figure, cargo }: FarmerArt) {
+    this.removeFigure(figure);
+    cargo?.removeFromParent();
+  }
+
   private groundDecal(parent: THREE.Object3D, lift: number, order: number, fragmentShader: string, uniforms: Record<string, THREE.IUniform>, additive = false) {
     const material = new THREE.ShaderMaterial({
       uniforms: { uHeightMap: { value: this.terrain.heightMap }, uLift: { value: lift }, ...uniforms },
@@ -972,10 +1037,11 @@ export class FarmScene {
     }
 
     const foundation = contact === "foundation";
-    const contactX = foundation ? x - .45 : x;
-    const contactZ = foundation ? z + .78 : z;
+    const warehouse = contact === "warehouse";
+    const contactX = foundation ? x - .45 : warehouse ? x + .14 : x;
+    const contactZ = foundation ? z + .78 : warehouse ? z + .22 : z;
     const across = contact ? width * .29 : 0;
-    const along = contact ? (foundation ? .91 : Math.min(.44, width * .15 + .045)) : 0;
+    const along = contact ? (foundation ? .91 : warehouse ? .68 : Math.min(.44, width * .15 + .045)) : 0;
     uniforms.uContact.value.set(contactX, contactZ, across, along);
     const reach = Math.hypot(across, along) * Math.SQRT1_2;
     const minX = hasCast ? originX + Math.min(0, ux) + Math.min(0, vx) : contactX;
@@ -997,6 +1063,14 @@ export class FarmScene {
       back = Math.min(back, annexZ - annexReach);
       rightEdge = Math.max(rightEdge, annexX + annexReach);
       front = Math.max(front, annexZ + annexReach);
+    } else if (warehouse) {
+      const deckX = x + .48, deckZ = z + .43, deckWidth = width * .23, deckDepth = .34;
+      uniforms.uAnnexContact.value.set(deckX, deckZ, deckWidth, deckDepth);
+      const deckReach = Math.hypot(deckWidth, deckDepth) * Math.SQRT1_2;
+      left = Math.min(left, deckX - deckReach);
+      back = Math.min(back, deckZ - deckReach);
+      rightEdge = Math.max(rightEdge, deckX + deckReach);
+      front = Math.max(front, deckZ + deckReach);
     }
     this.placeGroundDecal(shadow, left, back, rightEdge, front);
   }
@@ -1025,8 +1099,9 @@ export class FarmScene {
     mesh.visible = true;
   }
 
-  private placeFigure(figure: Figure, x: number, z: number, bob = 0, roll = 0, facing = 1, stretch = 1) {
-    const { mesh, art, scale } = figure;
+  private placeFigure(figure: Figure, x: number, z: number, bob = 0, roll = 0, facing = 1, stretch = 1, size = 1) {
+    const { mesh, art } = figure;
+    const scale = figure.scale * size;
     mesh.position.set(x, this.terrain.height(x, z) + .037 + bob, z);
     mesh.quaternion.copy(this.camera.quaternion);
     mesh.rotateZ(roll);
@@ -1052,7 +1127,8 @@ export class FarmScene {
     return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52,
       crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed,
       structure?.type, structure?.isOpen, structure?.damaged, structure?.variantSeed,
-      connections, pest?.type].join("/");
+      structure?.type === "trough" && (structure.feedLevel ?? .5) < .25,
+      tile.ground === "water" && Boolean(tile.fish), connections, pest?.type].join("/");
   }
 
   private makeRail(parent: THREE.Group, x: number, z: number, dx: number, dz: number, gate: boolean, broken: boolean) {
@@ -1103,7 +1179,7 @@ export class FarmScene {
   private drawTile(state: FarmState, tile: FarmTile, key: string): TileArt {
     const group = new THREE.Group(), animated: AnimatedFigure[] = [], figures: Figure[] = [];
     const materials: THREE.Material[] = [];
-    const { crop, structure, pest } = tile;
+    const { crop, fish, structure, pest } = tile;
     const x = tile.x + .5, z = tile.z + .5;
     const rand = seededInk(state.seed + tileIndex(tile.x, tile.z) * 8819);
     const phase = rand() * TAU;
@@ -1113,6 +1189,23 @@ export class FarmScene {
       if (figure.shadow) figures.push(figure);
       return figure;
     };
+    const addEffect = (art: StyleBSprite, order: number, isolated = false) => {
+      const mesh = this.effect(art, group);
+      mesh.renderOrder = order;
+      if (isolated) {
+        mesh.material = mesh.material.clone();
+        materials.push(mesh.material);
+      }
+      return mesh;
+    };
+    let pond: PondArt | undefined;
+    if (tile.ground === "water" && fish) {
+      pond = {
+        swimmer: addEffect(this.atlas.fish(fish.species), 0, true),
+        shimmer: addEffect(this.atlas.decoration("fish_shimmer"), 1, true),
+        feed: Array.from({ length: 2 }, () => addEffect(this.atlas.decoration("feed_ripple"), 1)),
+      };
+    }
     if (crop) {
       const stage = growthStage(crop.growth);
       const tree = CROP_CATALOG[crop.id].isTree === true;
@@ -1125,23 +1218,34 @@ export class FarmScene {
       if (isFence(tile)) {
         this.drawFence(state, tile, group, figures);
       } else {
-        const sizes = { barn: .023, coop: .020, wild_tree: .019, rock: .018, tractor: .021, windmill: .025 };
+        const sizes = { barn: .023, warehouse: .021, coop: .020, wild_tree: .019, rock: .018, tractor: .021, windmill: .025 };
         const type = structure.type;
         const scale = sizes[type as keyof typeof sizes] ?? .019;
-        const figure = add(this.atlas.structure(type), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1),
-          true, x, z, 0, type === "barn" ? "foundation" : "base");
+        const lowFeed = type === "trough" && (structure.feedLevel ?? .5) < .25;
+        const contact = type === "barn" ? "foundation" : type === "warehouse" ? "warehouse" : "base";
+        const figure = add(this.atlas.structure(type, false, lowFeed), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1),
+          true, x, z, 0, contact);
         if (type === "wild_tree") animated.push({ figure, type: "foliage", x, z, phase });
         if (type === "windmill") {
           const rotor = this.makeFigure(this.atlas.decoration("windmill_sails"), 1, group, true, null);
           figures.push(rotor);
-          animated.push({ figure, type, x, z, phase, rotor });
+          const droplets = Array.from({ length: 4 }, () => addEffect(this.atlas.decoration("flour_dust"), 3, true));
+          animated.push({ figure, type, x, z, phase, rotor, angle: phase, droplets });
         }
-        if (type === "lantern") {
-          const detail = this.effect(this.atlas.decoration("glow"), group);
+        if (type === "lantern" || type === "warehouse") {
+          const detail = addEffect(this.atlas.decoration("glow"), 2, true);
           detail.material.blending = THREE.AdditiveBlending;
-          const spill = this.lightPool(group, x + .19, z + .13, 1.42, 1.28, "#f6b960");
+          const spill = type === "warehouse"
+            ? this.lightPool(group, x + 1.0, z - .37, 1.7, 1.25, "#ffc078")
+            : this.lightPool(group, x + .19, z + .13, 1.7, 1.42, "#f6b960");
           materials.push(spill.material);
           animated.push({ figure, type, x, z, phase, detail, spill });
+        }
+        if (type === "scarecrow" || type === "ladybug_box" || type === "owl_perch") {
+          const detail = addEffect(this.atlas.decoration("machine_sparkle"), 2, true);
+          const spill = this.lightPool(group, x, z, .85, .76, "#edbb70");
+          materials.push(spill.material);
+          animated.push({ figure, type: "eco", x, z, phase, detail, spill });
         }
         if (type === "barn") {
           const detail = this.effect(this.atlas.farmhouseLights(), group);
@@ -1159,7 +1263,7 @@ export class FarmScene {
           animated.push({ figure, type: "farmhouse", x, z, phase, detail, droplets, spill });
         }
         if (type === "sprinkler") {
-          const droplets = Array.from({ length: 12 }, () => this.effect(this.atlas.decoration("mist"), group));
+          const droplets = Array.from({ length: 24 }, () => addEffect(this.atlas.decoration("mist"), 2));
           animated.push({ figure, type, x, z, phase, droplets });
         }
       }
@@ -1178,7 +1282,7 @@ export class FarmScene {
     }
     if (group.children.length) this.figureRoot.add(group);
     for (const { shadow } of figures) if (shadow) materials.push(shadow.material);
-    return { key, group, animated, figures, materials };
+    return { key, group, animated, figures, materials, pond };
   }
 
   private removeTile({ group, materials }: TileArt) {
@@ -1193,6 +1297,8 @@ export class FarmScene {
       this.worldKey = identity;
       for (const tile of this.tileArt.values()) this.removeTile(tile);
       this.tileArt.clear();
+      for (const farmer of this.farmers.values()) this.removeFarmer(farmer);
+      this.farmers.clear();
       this.previousTiles.clear();
       this.penKey = "";
     }
@@ -1255,40 +1361,109 @@ export class FarmScene {
 
   private animateTiles(state: FarmState, t: number, dt: number) {
     const wind = clamp(state.clock.windStrength, 0, 1);
-    this.windmillAngle = (this.windmillAngle + dt * (.24 + wind * 1.7)) % TAU;
-    for (const { animated } of this.tileArt.values()) for (const entry of animated) {
-      const { figure, type, x, z, phase, detail, rotor, droplets, spill } = entry;
-      if (type === "foliage") {
-        const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44) * (.009 + wind * .055);
-        figure.mesh.quaternion.copy(this.camera.quaternion);
-        figure.mesh.rotateZ(lean);
-      } else if (type === "windmill" && rotor) {
-        const toward = .19;
-        this.placeBillboard(rotor.mesh, x + toward, figure.mesh.position.y + 1.51, z + toward, 2.91, 2.91, this.windmillAngle + phase);
-      } else if (type === "lantern" && detail && spill) {
-        detail.material.opacity = this.nightAmount * .72;
-        detail.visible = this.nightAmount > .08;
-        spill.visible = detail.visible;
-        if (detail.visible) {
-          const radius = .82 + .05 * Math.sin(t * 5.5 + phase);
-          this.placeBillboard(detail, x + .21, figure.mesh.position.y + .36, z, radius, radius);
-          spill.material.uniforms.uIntensity.value = this.nightAmount * (.32 + radius * .1);
-        }
-      } else if (type === "farmhouse" && detail && droplets && spill) {
-        this.animateFarmhouse(figure, detail, droplets, spill, t, phase, wind);
-      } else if (type === "sprinkler" && droplets) {
-        for (const [i, droplet] of droplets.entries()) {
-          const age = (t * .81 + i * .129) % 1;
-          const spin = (t - age * 1.18) * 4.2 + phase + i % 3 * TAU / 3;
-          const dx = Math.cos(spin) * age * 1.36, dz = Math.sin(spin) * age * 1.36;
-          this.placeBillboard(droplet, x + dx, this.terrain.height(x, z) + .35 + .88 * age * (1 - age), z + dz,
-            .09 + age * .11, .13 + age * .11, .5 + spin * .17);
-        }
-      } else if (type === "crow") {
-        this.placeFigure(figure, x, z, .18 + Math.sin(t * 4.2 + phase) * .075, .09 * Math.sin(t * 2.3 + phase));
+    const now = Date.now();
+    const motion = this.reducedMotion ? .35 : 1;
+    for (const [index, { animated, figures, pond }] of this.tileArt) {
+      const tile = state.tiles[index];
+      const active = (tile?.structure?.activeUntil ?? 0) > now;
+      if (pond) {
+        const fish = tile?.ground === "water" ? tile.fish : null;
+        if (fish) this.animateFish(pond, tile.x + .5, tile.z + .5, fish, t);
+        else for (const mesh of [pond.swimmer, pond.shimmer, ...pond.feed]) mesh.visible = false;
       }
+      for (const entry of animated) {
+        const { figure, type, x, z, phase, detail, rotor, droplets, spill } = entry;
+        if (type === "foliage") {
+          const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44) * (.009 + wind * .055);
+          figure.mesh.quaternion.copy(this.camera.quaternion);
+          figure.mesh.rotateZ(lean);
+        } else if (type === "windmill" && rotor && droplets) {
+          entry.angle = ((entry.angle ?? phase) + dt * motion * (.24 + wind * 1.7) * (active ? 2.4 : 1)) % TAU;
+          this.placeBillboard(rotor.mesh, x + .19, figure.mesh.position.y + 1.51, z + .19, 2.91, 2.91, entry.angle);
+          for (const [i, puff] of droplets.entries()) {
+            puff.visible = active;
+            if (!active) continue;
+            const age = (t * .88 + i / droplets.length + phase) % 1;
+            const drift = age * (.51 + wind * .59);
+            const size = .27 + age * .62;
+            this.placeBillboard(puff, x + .24 + drift, figure.mesh.position.y + .38 + age * .52,
+              z + .27 - drift * .26, size, size * .68, age * .33);
+            puff.material.opacity = Math.sin(age * Math.PI) * (.65 - this.rainAmount * .22);
+          }
+        } else if ((type === "lantern" || type === "warehouse") && detail && spill) {
+          const warehouse = type === "warehouse";
+          const pulse = Math.sin(t * 5.5 + phase);
+          const light = this.nightAmount * (active ? 1.15 : .67) + (active ? .15 : 0);
+          detail.visible = spill.visible = light > .055;
+          if (detail.visible) {
+            const radius = (warehouse ? .74 : active ? 1.18 : .82) + .05 * pulse;
+            const [lampX, lampY] = warehouse ? WAREHOUSE_LANTERN : [10, -20];
+            detail.position.copy(figure.mesh.position)
+              .addScaledVector(this.cameraRight, lampX * figure.scale)
+              .addScaledVector(this.cameraUp, -lampY * figure.scale)
+              .addScaledVector(this.cameraToward, .04);
+            detail.quaternion.copy(this.camera.quaternion);
+            detail.scale.set(radius, radius, 1);
+            detail.material.opacity = Math.min(.95, light) * (.88 + pulse * .09);
+            spill.material.uniforms.uIntensity.value = light * (.45 + pulse * .055);
+          }
+        } else if (type === "eco" && detail && spill) {
+          detail.visible = spill.visible = active;
+          if (active) {
+            const pulse = .5 + .5 * Math.sin(t * 2.6 + phase);
+            const size = .29 + pulse * .11;
+            this.placeBillboard(detail, x + .34, figure.mesh.position.y + figure.mesh.scale.y * .66, z + .12, size, size);
+            detail.material.opacity = .34 + pulse * .39;
+            spill.material.uniforms.uIntensity.value = .09 + this.nightAmount * .12 + pulse * .04;
+          }
+        } else if (type === "farmhouse" && detail && droplets && spill) {
+          this.animateFarmhouse(figure, detail, droplets, spill, t, phase, wind);
+        } else if (type === "sprinkler" && droplets) {
+          for (const [i, droplet] of droplets.entries()) {
+            droplet.visible = active || i < 12;
+            if (!droplet.visible) continue;
+            const rate = active ? 1.32 : .81;
+            const age = (t * rate + Math.floor(i / 3) * .132) % 1;
+            const spin = (t - age / rate) * (active ? 6.8 : 4.2) + phase + i % 3 * TAU / 3;
+            const reach = age * (active ? 1.92 : 1.36);
+            const dx = Math.cos(spin) * reach, dz = Math.sin(spin) * reach;
+            const rise = age * (1 - age) * (active ? 2.32 : 1.12) - age * age * .26;
+            this.placeBillboard(droplet, x + dx, figure.mesh.position.y + .39 + rise, z + dz,
+              .065 + age * .12, .095 + age * .12, .5 + spin * .17);
+          }
+        } else if (type === "crow") {
+          this.placeFigure(figure, x, z, .18 + Math.sin(t * 4.2 + phase) * .075, .09 * Math.sin(t * 2.3 + phase));
+        }
+      }
+      for (const figure of figures) this.updateShadow(figure);
     }
-    for (const { figures } of this.tileArt.values()) for (const figure of figures) this.updateShadow(figure);
+  }
+
+  private animateFish(pond: PondArt, x: number, z: number, fish: PondFishInstance, t: number) {
+    const { swimmer, shimmer, feed } = pond;
+    const time = t * (fish.species === "trout" ? 1.57 : 1.28) + fish.variantSeed * TAU;
+    const dx = .18 * Math.sin(time), dz = .13 * Math.sin(time * 2);
+    const heading = Math.atan2(-.26 * Math.cos(time * 2), .18 * Math.cos(time)) + .10 * Math.sin(t * 8 + time);
+    const size = lerp(.42, 1, clamp(fish.growth, 0, 1));
+    const tail = Math.round(2 * Math.sin(t * 9 + time));
+    swimmer.material.map = this.atlas.fish(fish.species, tail).texture;
+    swimmer.material.color.copy(this.tint);
+    swimmer.material.opacity = .88 + .035 * Math.sin(t * 2.4 + time);
+    this.layFlat(swimmer, x + dx, z + dz, .61 * size, .42 * size, FISH_SURFACE_HEIGHT, heading);
+
+    shimmer.visible = fish.growth >= 1;
+    if (shimmer.visible) {
+      const wave = .5 + .5 * Math.sin(t * 2.75 + fish.variantSeed * TAU);
+      shimmer.material.opacity = (.47 + .44 * wave) * (1 - this.nightAmount * .23);
+      this.layFlat(shimmer, x + dx * .44, z + dz * .42, .48 + wave * .24, .48 + wave * .24, .043, -.43);
+    }
+    for (const [i, crumb] of feed.entries()) {
+      crumb.visible = fish.fedBoost > .5;
+      if (!crumb.visible) continue;
+      const phase = t * 2.4 + i * 2 + fish.variantSeed * TAU;
+      const size = .15 + .05 * Math.sin(phase);
+      this.layFlat(crumb, x + (i ? .24 : -.22) + .021 * Math.sin(phase), z + (i ? -.18 : .2), size, size, .044, i * .43);
+    }
   }
 
   private animateFarmhouse(figure: Figure, windows: ArtMesh, smoke: ArtMesh[], spill: GroundMesh, t: number, phase: number, wind: number) {
@@ -1322,7 +1497,7 @@ export class FarmScene {
   }
 
   private makeAnimal(animal: AnimalInstance): AnimalArt {
-    const art = this.atlas.animal(animal.species, "idle", tileVariant(animal.variantSeed));
+    const art = this.atlas.animal(animal.species, "idle", tileVariant(animal.variantSeed), animal.isBaby);
     const figure = this.makeFigure(art, animal.species === "cow" ? .023 : animal.species === "sheep" ? .022 : .021, this.figureRoot, true);
     figure.mesh.userData.animalId = animal.id;
     const product = this.effect(this.atlas.status(ANIMAL_CATALOG[animal.species].productId), this.figureRoot);
@@ -1333,7 +1508,7 @@ export class FarmScene {
     return { figure, product, alert, heart, ripple };
   }
 
-  private animateCharacters(state: FarmState, t: number, dt: number) {
+  private animateAnimals(state: FarmState, t: number) {
     const present = new Set<string>();
     const now = Date.now();
     for (const animal of state.animals) {
@@ -1345,20 +1520,23 @@ export class FarmScene {
       }
       const { x, z } = animal;
       const y = this.terrain.height(x, z);
-      const phase = t * 8 + animal.variantSeed * TAU;
+      const baby = animal.isBaby;
+      const size = baby ? lerp(.56, .76, clamp(animal.maturity ?? 0, 0, 1)) : 1;
+      const phase = t * (baby ? 11 : 8) + animal.variantSeed * TAU;
       const napping = animal.state === "napping";
       const moving = !napping && Math.hypot(animal.vx, animal.vz) > .10;
       const swimming = animal.species === "duck" && getTile(state, clamp(Math.floor(x), 0, WORLD_SIZE - 1), clamp(Math.floor(z), 0, WORLD_SIZE - 1))?.ground === "water";
       const pose = napping ? "nap" : moving && !swimming ? (Math.sin(phase) > 0 ? "walk1" : "walk2") : "idle";
-      this.setArt(art.figure, this.atlas.animal(animal.species, pose, tileVariant(animal.variantSeed)));
+      this.setArt(art.figure, this.atlas.animal(animal.species, pose, tileVariant(animal.variantSeed), baby));
       const breath = 1 + Math.sin(t * (napping ? 2 : 3.7) + animal.variantSeed * 6) * .025;
-      const bob = moving ? Math.abs(Math.sin(phase)) * .09 : .008 * Math.sin(phase * .4);
+      const bob = moving ? Math.abs(Math.sin(phase)) * (baby ? .14 : .09) : .008 * Math.sin(phase * .4);
       const screenDirection = animal.vx - animal.vz;
       const facing = Math.abs(screenDirection) > .045 ? Math.sign(screenDirection) : animal.facing;
-      this.placeFigure(art.figure, x, z, swimming ? -.074 + bob * .43 : bob, moving ? Math.sin(phase) * .035 : 0, facing, breath);
+      const rise = swimming ? -.074 * size + bob * .43 : bob;
+      this.placeFigure(art.figure, x, z, rise, moving ? Math.sin(phase) * .035 : 0, facing, breath, size);
       if (!swimming) this.updateShadow(art.figure);
       else if (art.figure.shadow) art.figure.shadow.visible = false;
-      const iconY = y + art.figure.art.pixelHeight * art.figure.scale * (napping ? .55 : .76) + .18;
+      const iconY = y + art.figure.mesh.scale.y * (napping ? .55 : .76) + .18 + rise;
       const idleBob = .07 * Math.sin(t * 3.3 + animal.variantSeed * 9);
       art.product.visible = animal.productReady;
       art.alert.visible = animal.escaped;
@@ -1370,43 +1548,80 @@ export class FarmScene {
       if (art.alert.visible) this.placeBillboard(art.alert, x + (animal.productReady ? .34 : 0), iconY + .11 + idleBob, z - .07, .46, .42);
       if (art.heart.visible) this.placeBillboard(art.heart, x - .16, iconY + (animal.productReady ? .32 : .13) + idleBob, z + .08, .33, .32, -.12);
       if (swimming) {
-        const radius = .8 + .14 * Math.sin(t * 4 + animal.variantSeed);
+        const radius = size * (.8 + .14 * Math.sin(t * 4 + animal.variantSeed));
         this.layFlat(art.ripple, x, z, radius, radius, .045, t * .65);
       }
     }
     for (const [id, art] of this.animalArt) {
       if (present.has(id)) continue;
-      for (const mesh of [art.figure.mesh, art.figure.shadow, art.product, art.alert, art.heart, art.ripple]) mesh?.removeFromParent();
-      art.figure.shadow?.material.dispose();
+      this.removeFigure(art.figure);
+      for (const mesh of [art.product, art.alert, art.heart, art.ripple]) mesh.removeFromParent();
       this.animalArt.delete(id);
     }
+  }
 
-    const player = state.player;
-    const newPlayer = this.avatarId !== state.id;
-    if (newPlayer || Math.hypot(player.x - this.avatar.x, player.z - this.avatar.z) > 3) {
-      this.avatar = { x: player.x, z: player.z };
-      this.avatarId = state.id;
-    } else {
-      this.avatar.x = damp(this.avatar.x, player.x, 23, dt);
-      this.avatar.z = damp(this.avatar.z, player.z, 23, dt);
-    }
-    let pose: FarmerPose = "idle";
-    if (player.ridingTractor) pose = "riding";
-    else if (player.working) {
-      const kind = player.activeTask?.kind ?? this.options.getTool();
-      pose = kind === "water" ? "water" : kind === "till" ? "hoe" : "tend";
-    } else if (player.moving) pose = Math.sin(t * 13) > 0 ? "walk1" : "walk2";
-    this.setArt(this.farmer, this.atlas.farmer(pose));
-    const bob = player.moving ? Math.abs(Math.sin(t * (player.ridingTractor ? 17 : 13))) * (player.ridingTractor ? .035 : .09) : 0;
-    this.placeFigure(this.farmer, this.avatar.x, this.avatar.z, bob, player.working ? Math.sin(t * 12) * .06 : 0, player.facing);
-    this.updateShadow(this.farmer);
+  private animateFarmers(state: FarmState, t: number, dt: number) {
+    const crew = state.farmers?.length ? state.farmers : [state.player];
+    const present = new Set<string>();
+    for (const [index, farmer] of crew.entries()) {
+      const id = "id" in farmer ? farmer.id : "";
+      const accent = "accentColor" in farmer ? farmer.accentColor : undefined;
+      present.add(id);
+      const phase = index * 1.17;
+      const stride = Math.sin(t * (farmer.ridingTractor ? 17 : 13) + phase);
+      let pose: FarmerPose = "idle";
+      if (farmer.ridingTractor) pose = "riding";
+      else if (farmer.working) {
+        const kind = farmer.activeTask?.kind ?? this.options.getTool();
+        pose = kind === "water" ? "water" : kind === "till" ? "hoe" : "tend";
+      } else if (farmer.moving) pose = stride > 0 ? "walk1" : "walk2";
 
-    if (player.controlMode === "direct" && player.moving && !this.panning) {
-      const dx = this.avatar.x - this.target.x, dz = this.avatar.z - this.target.z;
-      if (Math.hypot(dx, dz) > 1.15) {
-        this.target.x = damp(this.target.x, this.avatar.x, 2.7, dt);
-        this.target.z = damp(this.target.z, this.avatar.z, 2.7, dt);
+      const carrying = "carrying" in farmer && farmer.carrying;
+      const art = this.atlas.farmer(pose, accent, Boolean(carrying));
+      let entry = this.farmers.get(id);
+      let { x, z } = farmer;
+      if (entry) {
+        this.setArt(entry.figure, art);
+        const previous = entry.figure.mesh.position;
+        if (Math.hypot(x - previous.x, z - previous.z) <= 3) {
+          x = damp(previous.x, x, 23, dt);
+          z = damp(previous.z, z, 23, dt);
+        }
+      } else {
+        entry = { figure: this.makeFigure(art, .0225, this.figureRoot, true) };
+        this.farmers.set(id, entry);
       }
+      const { figure } = entry;
+      const bob = farmer.moving ? Math.abs(stride) * (farmer.ridingTractor ? .035 : .09) : 0;
+      const roll = farmer.working ? Math.sin(t * 12 + phase) * .06 : 0;
+      this.placeFigure(figure, x, z, bob, roll, farmer.facing);
+      this.updateShadow(figure);
+      if (carrying) {
+        const kind = carrying.kind === "harvest" ? CARRY_ART[HARVEST_ITEMS[carrying.itemId].kind] : carrying.kind;
+        const cargoArt = this.atlas.carry(kind);
+        const cargo = entry.cargo ??= new THREE.Mesh(this.geometry(cargoArt.pivotY), this.solidMaterial(cargoArt));
+        if (!cargo.parent) this.figureRoot.add(cargo);
+        cargo.material = this.solidMaterial(cargoArt);
+        const riding = farmer.ridingTractor;
+        const carryScale = figure.scale * (riding ? .68 : .83);
+        const handX = (riding ? 3 : farmer.working ? 28 : 23) * figure.scale * farmer.facing;
+        const handY = (riding ? 21 : 13) * figure.scale + (farmer.moving ? stride * .034 : 0);
+        cargo.position.copy(figure.mesh.position)
+          .addScaledVector(this.cameraRight, handX)
+          .addScaledVector(this.cameraUp, handY)
+          .addScaledVector(this.cameraToward, .06);
+        cargo.quaternion.copy(figure.mesh.quaternion);
+        cargo.rotateZ(farmer.moving ? stride * .065 * farmer.facing : 0);
+        cargo.scale.set(cargoArt.pixelWidth * carryScale * farmer.facing, cargoArt.pixelHeight * carryScale, 1);
+        cargo.visible = true;
+      } else if (entry.cargo) {
+        entry.cargo.visible = false;
+      }
+    }
+    for (const [id, farmer] of this.farmers) {
+      if (present.has(id)) continue;
+      this.removeFarmer(farmer);
+      this.farmers.delete(id);
     }
   }
 
@@ -1520,24 +1735,121 @@ export class FarmScene {
     }
     const material = this.effectMaterial(art);
     if (mesh.material !== material) mesh.material = material;
+    mesh.geometry = this.geometry(art.pivotY);
     return mesh;
+  }
+
+  private planGhostArt(plan: FarmPlan) {
+    if (plan.kind === "fence") return this.atlas.structure("fence");
+    if (plan.kind === "gate") return this.atlas.rails(true);
+    if (plan.kind === "plant" && plan.cropId) return this.atlas.crop(plan.cropId, 0, 0);
+    if (plan.kind === "place_machinery" && plan.machineryId) return this.atlas.structure(plan.machineryId);
+    if (plan.kind === "stock_fish") return this.atlas.fish(plan.fishSpecies ?? DEFAULT_FISH);
+    if (plan.kind === "operate_machine") return this.atlas.decoration("machine_sparkle");
+    return null;
+  }
+
+  private fishBlueprint(mesh: ArtMesh, art: StyleBSprite, x: number, z: number, t: number, lift: number) {
+    const phase = t * 1.9 + x * .81 + z * .64;
+    mesh.material.map = art.texture;
+    mesh.material.opacity = .52 + .06 * Math.sin(t * 1.9);
+    mesh.material.color.set("#a5f3de");
+    mesh.geometry = this.geometry(art.pivotY);
+    this.layFlat(mesh, x + .09 * Math.sin(phase), z + .07 * Math.cos(phase * 2), .63, .43, lift,
+      -.42 + .26 * Math.sin(phase));
+  }
+
+  private canStockFish(state: FarmState, tile: FarmTile | null) {
+    return tile?.ground === "water" && !tile.fish && state.unlockedParcels.includes(tile.parcelId)
+      && !(state.plans ?? []).some(plan => plan.x === tile.x && plan.z === tile.z && plan.kind === "stock_fish");
+  }
+
+  private updatePlans(state: FarmState, plans: FarmPlan[], t: number) {
+    let frameIndex = 0;
+    let ghostIndex = 0;
+    for (const plan of plans) {
+      const { x, z, kind } = plan;
+      const fish = kind === "stock_fish", machine = kind === "operate_machine";
+      const tile = fish || machine ? getTile(state, x, z) : null;
+      if ((fish && tile?.ground !== "water") || (machine && !tile?.structure)) continue;
+      const frameArt = this.atlas.planFrame(fish || machine || kind === "demolish" ? kind : "default");
+      let frame = this.planFrames[frameIndex++];
+      if (!frame) {
+        frame = this.groundDecal(this.overlayRoot, .041, 1, PLAN_FRAGMENT, {
+          uMap: { value: frameArt.texture }, uTile: { value: new THREE.Vector2() }, uOpacity: { value: 1 },
+        });
+        this.planFrames.push(frame);
+      }
+      const uniforms = frame.material.uniforms;
+      uniforms.uMap.value = frameArt.texture;
+      uniforms.uTile.value.set(x, z);
+      uniforms.uOpacity.value = plan.kind !== "demolish" && plan.claimedByFarmerId
+        ? (this.reducedMotion ? .96 : .86 + .13 * Math.sin(t * 2.9 + x * .25 + z * .3))
+        : .94;
+      this.placeGroundDecal(frame, x, z, x + 1, z + 1);
+
+      const art = this.planGhostArt(plan);
+      if (!art) continue;
+      let ghost = this.planGhosts[ghostIndex++];
+      if (!ghost) {
+        ghost = this.effect(art, this.overlayRoot);
+        ghost.material = ghost.material.clone();
+        ghost.renderOrder = 3;
+        this.planGhosts.push(ghost);
+      }
+      ghost.material.map = art.texture;
+      ghost.geometry = this.geometry(art.pivotY);
+      const scale = plan.kind === "gate" ? .012 : plan.kind === "fence" ? .014 : .018;
+      const centerX = x + .5, centerZ = z + .5;
+      const y = this.terrain.height(centerX, centerZ) + .05;
+      if (fish) {
+        this.fishBlueprint(ghost, art, centerX, centerZ, t, .055);
+      } else if (machine && tile?.structure) {
+        const machineType = tile.structure.type;
+        const height = machineType === "windmill" ? 2.63 : machineType === "warehouse" ? 2.85
+          : this.atlas.structure(machineType).pixelHeight * .017;
+        const pulse = .5 + .5 * Math.sin(t * 2.9 + x * .25 + z * .3);
+        ghost.material.color.set("#ffdf96");
+        ghost.material.opacity = .67 + .18 * pulse;
+        const size = .43 + pulse * .11;
+        this.placeBillboard(ghost, centerX + .21, y + height, centerZ + .21, size, size);
+      } else {
+        ghost.material.color.set("#ffe7b4");
+        ghost.material.opacity = .58;
+        this.placeBillboard(ghost, centerX, y, centerZ, art.pixelWidth * scale, art.pixelHeight * scale);
+      }
+    }
+    for (let i = frameIndex; i < this.planFrames.length; i++) this.planFrames[i].visible = false;
+    for (let i = ghostIndex; i < this.planGhosts.length; i++) this.planGhosts[i].visible = false;
   }
 
   private updateOverlays(state: FarmState, t: number) {
     const hover = this.hoverTile;
     const tool = this.options.getTool();
+    const plans = state.plans ?? [];
+    this.updatePlans(state, plans, t);
     const plot = hover && getTile(state, hover.x, hover.z);
-    this.hoverMark.visible = Boolean(plot && !this.paintTiles.size);
+    const stocking = tool === "fish";
+    const fishArt = stocking ? this.atlas.fish(this.options.selectedFish ?? DEFAULT_FISH) : null;
+    const fishFrame = stocking ? this.atlas.planFrame("stock_fish") : null;
+    this.hoverMark.visible = Boolean(plot && !this.paintTiles.size && (!stocking || plot.ground === "water"));
     this.ghost.visible = false;
     if (plot && this.hoverMark.visible) {
       const x = plot.x + .5, z = plot.z + .5;
+      this.hoverMark.material = this.effectMaterial(fishFrame ?? (tool === "none" ? this.inspectArt : this.hoverArt));
       this.layFlat(this.hoverMark, x, z, .98, .98, .053);
       const unlocked = state.unlockedParcels.includes(plot.parcelId);
-      if (!this.options.isVisiting() && unlocked && !plot.crop && !plot.structure && plot.ground !== "water") {
+      const placement = tool === "plant" || tool === "machinery";
+      if (fishArt && !this.options.isVisiting() && this.canStockFish(state, plot)) {
+        this.fishBlueprint(this.ghost, fishArt, x, z, t, .061);
+      } else if (placement && !this.options.isVisiting() && unlocked && !plot.crop && !plot.structure && plot.ground !== "water"
+        && !plans.some(plan => plan.x === plot.x && plan.z === plot.z && plan.kind === (tool === "plant" ? "plant" : "place_machinery"))) {
         const entry = tool === "plant" && plot.ground === "soil" ? this.atlas.crop(this.options.getCrop(), 0, 0)
           : tool === "machinery" ? this.atlas.structure(this.options.getMachinery()) : null;
         if (entry) {
           this.ghost.material.map = entry.texture;
+          this.ghost.material.color.set("#fff");
+          this.ghost.material.opacity = .68;
           this.ghost.geometry = this.geometry(entry.pivotY);
           this.placeBillboard(this.ghost, x, this.terrain.height(x, z) + .05, z, entry.pixelWidth * .018, entry.pixelHeight * .018);
         }
@@ -1546,10 +1858,16 @@ export class FarmScene {
 
     let index = 0;
     for (const tile of this.paintTiles.values()) {
-      const mesh = this.overlayMesh(this.paintMarks, index++, this.dragArt);
+      const mesh = this.overlayMesh(this.paintMarks, index, fishFrame ?? this.dragArt);
       this.layFlat(mesh, tile.x + .5, tile.z + .5, 1, 1, .058);
+      if (fishArt) {
+        const ghost = this.overlayMesh(this.paintFish, index, fishArt);
+        this.fishBlueprint(ghost, fishArt, tile.x + .5, tile.z + .5, t, .064);
+      }
+      index++;
     }
     for (let i = index; i < this.paintMarks.length; i++) this.paintMarks[i].visible = false;
+    for (let i = fishArt ? index : 0; i < this.paintFish.length; i++) this.paintFish[i].visible = false;
 
     index = 0;
     for (const task of state.player.taskQueue) {
@@ -1557,7 +1875,7 @@ export class FarmScene {
       this.layFlat(mesh, task.tx + .5, task.tz + .5, .35, .35, .062, .5);
     }
     const active = state.player.activeTask;
-    if (active) {
+    if (active && !active.planId) {
       const mesh = this.overlayMesh(this.taskMarks, index++, this.activeArt);
       const size = .75 + .11 * Math.sin(t * 4.3);
       const animal = active.animalId && state.animals.find(item => item.id === active.animalId);
@@ -1592,17 +1910,19 @@ export class FarmScene {
       this.lastWorldUpdate = this.elapsed;
     }
 
-    this.center.lerp(this.target, 1 - Math.exp(-dt * (this.panning ? 21 : 7.4)));
     this.span = damp(this.span, this.targetSpan, 12, dt);
+    this.panWithKeys(dt);
+    this.center.lerp(this.target, 1 - Math.exp(-dt * (this.panning ? 21 : 7.4)));
     this.placeCamera();
     this.animateLight(state, dt, t);
     this.animateTiles(state, t, dt);
-    this.animateCharacters(state, t, dt);
+    this.animateAnimals(state, t);
+    this.animateFarmers(state, t, dt);
     this.animateWeather(state, t);
     if (this.pointerOver && !this.drag && !this.panning && now - this.lastHoverRefresh >= 90) {
       this.lastHoverRefresh = now;
       for (const { figure } of this.animalArt.values()) figure.mesh.updateWorldMatrix(true, false);
-      this.notifyHover(this.pick(this.pointer.x, this.pointer.y)?.tile ?? null);
+      this.notifyHover(this.pick(this.pointer.x, this.pointer.y, this.options.getTool() !== "fish")?.tile ?? null);
     }
     this.updateOverlays(state, t);
     this.renderer.render(this.scene, this.camera);
@@ -1655,10 +1975,19 @@ export class FarmScene {
   private pan(dx: number, dy: number) {
     const scale = this.span / this.height / Math.SQRT2;
     const tilt = DIAGONAL.y / DIAGONAL.length();
-    this.screenShift.set(-dx * scale - dy * scale / tilt, 0, dx * scale - dy * scale / tilt);
-    this.target.add(this.screenShift);
-    this.target.x = clamp(this.target.x, -3, WORLD_SIZE + 3);
-    this.target.z = clamp(this.target.z, -3, WORLD_SIZE + 3);
+    const vertical = dy * scale / tilt;
+    this.focusOn(this.target.x - dx * scale - vertical, this.target.z + dx * scale - vertical);
+  }
+
+  private panWithKeys(dt: number) {
+    const keys = this.cameraKeys;
+    if (!keys.size || this.panning) return;
+    const vertical = Number(keys.has("s") || keys.has("arrowdown")) - Number(keys.has("w") || keys.has("arrowup"));
+    const horizontal = Number(keys.has("d") || keys.has("arrowright")) - Number(keys.has("a") || keys.has("arrowleft"));
+    const length = Math.hypot(horizontal, vertical);
+    if (!length) return;
+    const step = this.span * .64 * Math.SQRT1_2 * dt / length;
+    this.focusOn(this.target.x + (vertical + horizontal) * step, this.target.z + (vertical - horizontal) * step);
   }
 
   private paintTo(tile: TilePoint | null) {
@@ -1671,8 +2000,11 @@ export class FarmScene {
     const start = drag.lastTile ?? tile;
     const dx = tile.x - start.x, dz = tile.z - start.z;
     const distance = Math.max(Math.abs(dx), Math.abs(dz), 1);
+    const stocking = this.options.getTool() === "fish";
+    const state = this.options.getState();
     for (let i = 0; i <= distance; i++) {
       const point = { x: Math.round(start.x + dx * i / distance), z: Math.round(start.z + dz * i / distance) };
+      if (stocking && !this.canStockFish(state, getTile(state, point.x, point.z))) continue;
       this.paintTiles.set(tileIndex(point.x, point.z), point);
     }
     drag.lastTile = tile;
@@ -1685,20 +2017,40 @@ export class FarmScene {
       this.drag = null;
       this.paintTiles.clear();
     };
+    const startPan = () => {
+      this.panning = true;
+      this.notifyHover(null);
+      clearDrag();
+      canvas.style.cursor = "grabbing";
+    };
+    window.addEventListener("keydown", event => {
+      const key = event.key.toLowerCase();
+      if (!CAMERA_KEYS.has(key) || event.altKey || event.ctrlKey || event.metaKey || isEditableTarget(event.target)) return;
+      event.preventDefault();
+      this.cameraKeys.add(key);
+    }, { signal });
+    window.addEventListener("keyup", event => this.cameraKeys.delete(event.key.toLowerCase()), { signal });
+    window.addEventListener("blur", () => this.cameraKeys.clear(), { signal });
+    window.addEventListener("focusin", event => {
+      if (isEditableTarget(event.target)) this.cameraKeys.clear();
+    }, { signal });
+
     canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
     canvas.addEventListener("pointerdown", event => {
       if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
       const position = new THREE.Vector2(event.clientX, event.clientY);
       this.pointerPositions.set(event.pointerId, position);
       canvas.setPointerCapture(event.pointerId);
-      if (event.button === 1 || event.button === 2 || this.pointerPositions.size > 1) {
+      if (event.button === 2 && this.pointerPositions.size === 1) {
         event.preventDefault();
-        this.panning = true;
-        this.notifyHover(null);
         clearDrag();
-        canvas.style.cursor = "grabbing";
+        this.rightDrag = { id: event.pointerId, start: position.clone() };
+      } else if (event.button === 1 || this.pointerPositions.size > 1) {
+        event.preventDefault();
+        this.rightDrag = null;
+        startPan();
       } else {
-        const picked = this.pick(event.clientX, event.clientY);
+        const picked = this.pick(event.clientX, event.clientY, this.options.getTool() !== "fish");
         this.drag = { id: event.pointerId, start: position.clone(), moved: false, tile: picked,
           lastTile: this.pick(event.clientX, event.clientY, false)?.tile ?? null };
       }
@@ -1707,8 +2059,15 @@ export class FarmScene {
     canvas.addEventListener("pointermove", event => {
       const previous = this.pointerPositions.get(event.pointerId);
       if (previous) {
+        let panFrom = previous;
+        const right = this.rightDrag;
+        if (!this.panning && right?.id === event.pointerId
+          && Math.hypot(event.clientX - right.start.x, event.clientY - right.start.y) >= RIGHT_DRAG_THRESHOLD) {
+          panFrom = right.start;
+          startPan();
+        }
         if (this.panning) {
-          this.pan((event.clientX - previous.x) / this.pointerPositions.size, (event.clientY - previous.y) / this.pointerPositions.size);
+          this.pan((event.clientX - panFrom.x) / this.pointerPositions.size, (event.clientY - panFrom.y) / this.pointerPositions.size);
           if (event.pointerType === "touch" && this.pointerPositions.size === 2) {
             const other = Array.from(this.pointerPositions.values()).find(point => point !== previous);
             if (other) {
@@ -1724,7 +2083,7 @@ export class FarmScene {
       this.pointer.set(event.clientX, event.clientY);
       if (this.panning) return;
       const isPaint = this.drag?.id === event.pointerId && this.canPaint();
-      const picked = this.pick(event.clientX, event.clientY, !isPaint);
+      const picked = this.pick(event.clientX, event.clientY, !isPaint && this.options.getTool() !== "fish");
       this.notifyHover(picked?.tile ?? null);
       canvas.style.cursor = picked ? "crosshair" : "";
       if (!previous || this.drag?.id !== event.pointerId) return;
@@ -1733,13 +2092,25 @@ export class FarmScene {
     }, { signal });
 
     const end = (event: PointerEvent, commit: boolean) => {
-      this.pointerPositions.delete(event.pointerId);
+      if (!this.pointerPositions.delete(event.pointerId)) return;
       if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      const right = this.rightDrag?.id === event.pointerId ? this.rightDrag : null;
+      if (right) this.rightDrag = null;
       if (this.panning) {
         if (this.pointerPositions.size === 0) {
           this.panning = false;
           canvas.style.cursor = "";
           if (event.pointerType !== "touch") this.notifyHover(this.pick(event.clientX, event.clientY)?.tile ?? null);
+        }
+        return;
+      }
+      if (right) {
+        const dx = event.clientX - right.start.x, dy = event.clientY - right.start.y;
+        if (commit && Math.hypot(dx, dy) < RIGHT_DRAG_THRESHOLD) {
+          const pick = this.pick(event.clientX, event.clientY);
+          this.options.onRightClick?.(pick?.tile ?? this.hoverTile);
+        } else if (commit) {
+          this.pan(dx, dy);
         }
         return;
       }
@@ -1752,7 +2123,7 @@ export class FarmScene {
           const tiles = Array.from(this.paintTiles.values());
           if (tiles.length) this.options.onTileDragPaint(tiles);
         } else if (!moved && drag.tile) {
-          const target = this.pick(event.clientX, event.clientY);
+          const target = this.pick(event.clientX, event.clientY, this.options.getTool() !== "fish");
           if (target) this.options.onTileClick(target.tile.x, target.tile.z, target.animalId);
         }
       }
@@ -1786,14 +2157,16 @@ export class FarmScene {
     this.tileArt.clear();
     for (const { figure } of this.animalArt.values()) figure.shadow?.material.dispose();
     this.animalArt.clear();
-    this.farmer.shadow?.material.dispose();
+    for (const farmer of this.farmers.values()) this.removeFarmer(farmer);
+    this.farmers.clear();
+    for (const mesh of [...this.planFrames, ...this.planGhosts]) mesh.material.dispose();
     this.terrain.dispose();
     this.atlas.dispose();
     for (const geometry of this.geometries.values()) geometry.dispose();
     for (const patch of this.groundPatches.values()) patch.dispose();
     for (const material of this.solidMaterials.values()) material.dispose();
     for (const material of this.effectMaterials.values()) material.dispose();
-    for (const art of [this.hoverArt, this.dragArt, this.pathArt, this.activeArt, this.gapArt]) art.texture.dispose();
+    for (const art of [this.hoverArt, this.inspectArt, this.dragArt, this.pathArt, this.activeArt, this.gapArt]) art.texture.dispose();
     this.sky.geometry.dispose();
     this.sky.material.dispose();
     this.penTint.geometry.dispose();

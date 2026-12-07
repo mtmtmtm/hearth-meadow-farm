@@ -4,6 +4,9 @@ import type {
   AnimalSpecies,
   CropId,
   EnclosureSummary,
+  FarmerAgent,
+  FishSpecies,
+  FarmPlan,
   FarmState,
   FarmTile,
   GroundType,
@@ -18,12 +21,17 @@ import type {
 import { getParcelForCoord, getTile, tileIndex, WORLD_SIZE } from "../lib/types";
 import {
   ANIMAL_CATALOG,
-  ANIMAL_NAMES,
   CROP_CATALOG,
   CROP_IDS,
+  FEED_BUNDLE_COST,
+  FEED_BUNDLE_SIZE,
   FENCE_COST,
+  FISH_CATALOG,
+  FISH_SPECIES_LIST,
+  FARMER_ROSTER,
   FENCE_REPAIR_COST,
   GATE_COST,
+  getNextFarmerHireCost,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
   MACHINERY_CATALOG,
@@ -34,8 +42,9 @@ import {
 import { computeTerrainElevation } from "../lib/neighbors";
 import { isAnimalBarrier, recomputeEnclosures } from "./enclosure";
 import { advanceClockAndWeather, clamp, createRng, hash01, hash32, pickWeather, pushFarmEvent, weatherDurationFor } from "./weather";
-import { tickCropsAndFlora, WATERED_THRESHOLD } from "./crops";
-import { canAnimalOccupy, ringHerdBell, tickAnimals } from "./animals";
+import { GUARDIAN_BOOST_RADIUS, SPRINKLER_BOOSTED_RADIUS, tickCropsAndFlora, WATERED_THRESHOLD } from "./crops";
+import { tickPondFish } from "./fish";
+import { canAnimalOccupy, ringHerdBell, tickAnimals, uniqueAnimalName } from "./animals";
 
 export { recomputeEnclosures } from "./enclosure";
 export { DAY_LENGTH_SECONDS } from "./weather";
@@ -135,7 +144,125 @@ function makeAnimal(
     lastPetAt: 0,
     stateTimer: 1.5 + variantSeed * 3,
     variantSeed,
+    isBaby: false,
+    maturity: 1,
+    breedReadyAt: 0,
   };
+}
+
+/** Where newly hired farmers step onto the farm (barn footpath). */
+const FARMER_SPAWN = { x: 17.5, z: 12.5 };
+
+function makeFarmer(index: number, x: number, z: number): FarmerAgent {
+  const entry = FARMER_ROSTER[index] ?? FARMER_ROSTER[0];
+  return {
+    id: index === 0 ? "farmer-rowan" : `farmer-${entry.name.toLowerCase()}-${index}`,
+    name: entry.name,
+    accentColor: entry.accentColor,
+    x,
+    z,
+    facing: 1,
+    moving: false,
+    working: false,
+    workAnimTimer: 0,
+    ridingTractor: false,
+    activeTask: null,
+    path: [],
+    status: "Tending the farm",
+    restTimer: 0.4,
+  };
+}
+
+/** Rowan, the head farmer every new farm starts with. */
+export function makeStarterFarmer(): FarmerAgent {
+  return makeFarmer(0, 16.5, 17.5);
+}
+
+/**
+ * Brings older saves (and any partially-formed state) up to the current shape:
+ * plans array, a non-empty farmer crew, and baby/maturity flags on animals.
+ * Idempotent and cheap — safe to call on every load and tick.
+ */
+export function ensureFarmStateUpgraded(state: FarmState): void {
+  if (!Array.isArray(state.plans)) state.plans = [];
+  if (!Array.isArray(state.farmers) || state.farmers.length === 0) {
+    const p = state.player;
+    const rowan = makeFarmer(0, p?.x ?? 16.5, p?.z ?? 17.5);
+    if (p) {
+      rowan.facing = p.facing ?? 1;
+      rowan.ridingTractor = !!p.ridingTractor;
+    }
+    state.farmers = [rowan];
+  }
+  for (const a of state.animals ?? []) {
+    a.isBaby = Boolean(a.isBaby);
+    a.maturity = a.isBaby ? clamp(a.maturity ?? 0, 0, 1) : 1;
+  }
+  for (const f of state.farmers) if (f.carrying === undefined) f.carrying = null;
+
+  const inv = state.inventory;
+  if (inv) {
+    if (!inv.fishFry || typeof inv.fishFry !== "object") inv.fishFry = emptyRecord(FISH_SPECIES_LIST, 0);
+    for (const sp of FISH_SPECIES_LIST) if (typeof inv.fishFry[sp] !== "number") inv.fishFry[sp] = 0;
+    if (typeof inv.feed !== "number" || !Number.isFinite(inv.feed)) inv.feed = 18;
+    if (!inv.harvest || typeof inv.harvest !== "object") inv.harvest = emptyRecord(HARVEST_ITEM_IDS, 0);
+    for (const id of HARVEST_ITEM_IDS) if (typeof inv.harvest[id] !== "number") inv.harvest[id] = 0;
+    if (!inv.machinery || typeof inv.machinery !== "object") inv.machinery = emptyRecord(MACHINERY_IDS, 0);
+    for (const id of MACHINERY_IDS) if (typeof inv.machinery[id] !== "number") inv.machinery[id] = 0;
+  }
+  const market = state.market;
+  if (market) {
+    if (!market.multipliers || typeof market.multipliers !== "object") market.multipliers = emptyRecord(HARVEST_ITEM_IDS, 1);
+    for (const id of HARVEST_ITEM_IDS) if (typeof market.multipliers[id] !== "number") market.multipliers[id] = 1;
+  }
+  ensureWarehouse(state);
+}
+
+/** Starter Warehouse spot (just south-west of the barn, by the garden). */
+export const STARTER_WAREHOUSE = { x: 15, z: 11 } as const;
+/** Starter Hay & Water Trough inside the starter pen. */
+export const STARTER_TROUGH = { x: 20, z: 16 } as const;
+
+function isOpenWarehouseSite(state: FarmState, t: FarmTile | null): t is FarmTile {
+  if (!t || t.parcelId !== "homestead" || !isUnlocked(state, t)) return false;
+  if (t.structure || t.crop || t.fish) return false;
+  if (t.ground !== "grass" && t.ground !== "meadow_flower") return false;
+  return !state.animals.some((a) => Math.floor(a.x) === t.x && Math.floor(a.z) === t.z);
+}
+
+/**
+ * Old saves predate the Warehouse: give them one at the starter spot (or the
+ * nearest open homestead tile). Skipped when a Warehouse is already placed or
+ * packed away in storage, so demolishing one never respawns it.
+ */
+function ensureWarehouse(state: FarmState): void {
+  if (!Array.isArray(state.tiles) || state.tiles.length === 0 || !state.inventory) return;
+  if ((state.inventory.machinery?.warehouse ?? 0) > 0) return;
+  for (const t of state.tiles) if (t?.structure?.type === "warehouse") return;
+  let site: FarmTile | null = null;
+  const { x: cx, z: cz } = STARTER_WAREHOUSE;
+  for (let r = 0; r <= WORLD_SIZE && !site; r++) {
+    for (let dz = -r; dz <= r && !site; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const t = getTile(state, cx + dx, cz + dz);
+        // Never drop a building into an existing pen.
+        if (isOpenWarehouseSite(state, t) && t.enclosureId === null) {
+          site = t;
+          break;
+        }
+      }
+    }
+  }
+  if (!site) return;
+  site.structure = {
+    type: "warehouse",
+    placedAt: state.createdAt ?? state.lastSimulatedAt ?? 0,
+    variantSeed: hash01(state.seed ?? 0, site.x, site.z, 0x3a2e),
+  };
+  if (site.ground === "meadow_flower") site.ground = "grass";
+  site.wildflower = Math.min(site.wildflower ?? 0, 0.2);
+  recomputeEnclosures(state);
 }
 
 export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
@@ -238,9 +365,28 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
   const animals: AnimalInstance[] = [
     makeAnimal("animal-clover", "cow", "Clover", 21.1, 18.4, rand(), 0.45),
     makeAnimal("animal-woolly", "sheep", "Woolly", 22.4, 18.7, rand(), 0.55),
+    makeAnimal("animal-pippin", "sheep", "Pippin", 21.6, 17.6, rand(), 0.35),
     makeAnimal("animal-ginger", "chicken", "Ginger", 20.6, 16.7, rand(), 0.7),
     makeAnimal("animal-puddle", "duck", "Puddle", 22.5, 17.5, rand(), 0.6),
   ];
+
+  // Farm Warehouse: farmers deposit harvests here and pick up feed sacks.
+  place(STARTER_WAREHOUSE.x, STARTER_WAREHOUSE.z, "warehouse");
+  // A half-full trough in the pen so feed hauling starts right away.
+  place(STARTER_TROUGH.x, STARTER_TROUGH.z, "trough", { feedLevel: 0.55, charge: 0.55, lastOperatedAt: nowMs - 600_000 });
+
+  // Homestead pond fish, already swimming.
+  const stock = (x: number, z: number, species: FishSpecies, growth: number) => {
+    tiles[tileIndex(x, z)].fish = {
+      species,
+      stockedAt: nowMs - Math.round(FISH_CATALOG[species].growSeconds * growth * 1000),
+      growth,
+      fedBoost: 0.3,
+      variantSeed: rand(),
+    };
+  };
+  stock(22, 23, "carp", 0.72);
+  stock(21, 23, "trout", 0.35);
 
   const seeds = emptyRecord(CROP_IDS, 0);
   Object.assign(seeds, { turnip: 6, carrot: 4, wheat: 4, sunflower: 2, tomato: 2 });
@@ -259,6 +405,8 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     unlockedParcels: ["homestead"],
     tiles,
     animals,
+    farmers: [makeStarterFarmer()],
+    plans: [],
     player: {
       x: 16.5,
       z: 17.5,
@@ -268,6 +416,7 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
       workAnimTimer: 0,
       ridingTractor: false,
       controlMode: "mouse",
+      autonomous: true,
       activeTask: null,
       taskQueue: [],
       path: [],
@@ -285,8 +434,10 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     },
     inventory: {
       seeds,
+      fishFry: { carp: 3, trout: 1, koi: 0 },
       harvest: emptyRecord(HARVEST_ITEM_IDS, 0),
       machinery: emptyRecord(MACHINERY_IDS, 0),
+      feed: 24,
     },
     market: { ...market, refreshesAt: nowMs + MARKET_REFRESH_MS },
     enclosure: { closedPenCount: 0, totalPenTiles: 0, openGaps: [], escapedAnimalIds: [], damagedFences: [] },
@@ -312,10 +463,22 @@ interface StepStats {
   coinsFromWindmill: number;
   productsReady: number;
   animalsEscaped: number;
+  babiesBorn: number;
+  fishGrown: number;
 }
 
 function emptyStats(): StepStats {
-  return { rainEvents: 0, cropsRipened: 0, pestsArrived: 0, wildflowersGrown: 0, coinsFromWindmill: 0, productsReady: 0, animalsEscaped: 0 };
+  return {
+    rainEvents: 0,
+    cropsRipened: 0,
+    pestsArrived: 0,
+    wildflowersGrown: 0,
+    coinsFromWindmill: 0,
+    productsReady: 0,
+    animalsEscaped: 0,
+    babiesBorn: 0,
+    fishGrown: 0,
+  };
 }
 
 function refreshMarketIfDue(state: FarmState, nowMs: number): void {
@@ -341,6 +504,8 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   const a = tickAnimals(state, dt, nowMs);
   acc.productsReady += a.productsReady;
   acc.animalsEscaped += a.animalsEscaped;
+  acc.babiesBorn += a.babiesBorn;
+  acc.fishGrown += tickPondFish(state, dt, nowMs).fishGrown;
   refreshMarketIfDue(state, nowMs);
   state.lastSimulatedAt = nowMs;
 }
@@ -361,6 +526,7 @@ function advanceChunked(state: FarmState, totalSeconds: number, endMs: number, a
 /** Real-time tick. Long hiccups (e.g. a backgrounded tab) are chunked for stability. */
 export function tickSimulation(state: FarmState, dtSeconds: number, nowMs: number = Date.now()): void {
   if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) return;
+  ensureFarmStateUpgraded(state);
   const acc = emptyStats();
   if (dtSeconds > 2) advanceChunked(state, Math.min(dtSeconds, MAX_OFFLINE_MS / 1000), nowMs, acc);
   else stepSimulation(state, dtSeconds, nowMs, acc);
@@ -368,6 +534,7 @@ export function tickSimulation(state: FarmState, dtSeconds: number, nowMs: numbe
 
 /** Catch the farm up from `lastSimulatedAt` to now, organically. */
 export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.now()): WelcomeBackSummary {
+  ensureFarmStateUpgraded(state);
   const elapsedMs = Math.max(0, nowMs - (state.lastSimulatedAt || nowMs));
   const acc = emptyStats();
   const simulateMs = Math.min(elapsedMs, MAX_OFFLINE_MS);
@@ -386,6 +553,8 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
     animalsEscaped: acc.animalsEscaped,
     wildflowersGrown: acc.wildflowersGrown,
     coinsFromWindmill: acc.coinsFromWindmill,
+    babiesBorn: acc.babiesBorn,
+    fishGrown: acc.fishGrown,
   };
 }
 
@@ -430,8 +599,8 @@ function earn(state: FarmState, amount: number): void {
 }
 
 /** Adjacent tiles affected by the tractor's wider swath (3-tile line). */
-function tractorSwath(state: FarmState, x: number, z: number): Array<[number, number]> {
-  if (!state.player.ridingTractor) return [];
+function tractorSwath(riding: boolean, x: number, z: number): Array<[number, number]> {
+  if (!riding) return [];
   // The tractor works a 3-tile line centred on the target tile.
   return [
     [x - 1, z],
@@ -470,7 +639,7 @@ function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): { qty:
   const def = CROP_CATALOG[crop.id];
   let qty = def.yieldMin + Math.floor(rng() * (def.yieldMax - def.yieldMin + 1));
   if (crop.nibbled) qty = Math.max(1, qty - 1);
-  state.inventory.harvest[crop.id] = (state.inventory.harvest[crop.id] ?? 0) + qty;
+  // The caller decides whether the goods go into a farmer's arms or the Warehouse.
   state.stats.totalHarvested += qty;
   const id = crop.id;
   if (def.regrows) {
@@ -522,14 +691,67 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
   return { x: 17.5, z: 17.5 };
 }
 
-function uniqueAnimalName(state: FarmState, species: AnimalSpecies, rng: () => number): string {
-  const used = new Set(state.animals.map((a) => a.name));
-  const pool = ANIMAL_NAMES[species];
-  const free = pool.filter((n) => !used.has(n));
-  if (free.length > 0) return free[Math.floor(rng() * free.length)];
-  let i = 2;
-  while (used.has(`${pool[0]} ${i}`)) i++;
-  return `${pool[0]} ${i}`;
+/* Plans, demolition & crew helpers --------------------------------- */
+
+const PERMANENT_STRUCTURES: ReadonlySet<StructureType> = new Set<StructureType>(["barn", "coop"]);
+let planCounter = 0;
+
+function isMachinery(type: StructureType): type is MachineryId {
+  return (MACHINERY_IDS as string[]).includes(type);
+}
+
+/** Does the tile hold anything a demolish could clear (never the barn/coop)? */
+function hasDemolishable(tile: FarmTile): boolean {
+  if (tile.structure) return !PERMANENT_STRUCTURES.has(tile.structure.type);
+  return tile.ground === "soil" || !!tile.crop || !!tile.pest;
+}
+
+/** Release any farmer (and the synced player) working on one of these plans. */
+function releasePlanTasks(state: FarmState, planIds: ReadonlySet<string> | null): void {
+  const matches = (planId: string | undefined) => !!planId && (planIds === null || planIds.has(planId));
+  for (const f of state.farmers ?? []) {
+    if (!matches(f.activeTask?.planId)) continue;
+    f.activeTask = null;
+    f.path = [];
+    f.working = false;
+    f.status = "Tending the farm";
+  }
+  const p = state.player;
+  if (matches(p.activeTask?.planId)) {
+    p.activeTask = null;
+    p.path = [];
+    p.working = false;
+  }
+  p.taskQueue = p.taskQueue.filter((t) => !matches(t.planId));
+}
+
+function removePlansAt(state: FarmState, x: number, z: number): number {
+  const removed = state.plans.filter((p) => p.x === x && p.z === z);
+  if (removed.length === 0) return 0;
+  state.plans = state.plans.filter((p) => !(p.x === x && p.z === z));
+  releasePlanTasks(state, new Set(removed.map((p) => p.id)));
+  return removed.length;
+}
+
+function isFarmerWalkable(state: FarmState, t: FarmTile | null): t is FarmTile {
+  if (!t || !isUnlocked(state, t) || t.ground === "water") return false;
+  const s = t.structure;
+  return !s || (s.type === "gate" && !!s.isOpen) || (s.type === "fence" && !!s.damaged);
+}
+
+function findFarmerSpawn(state: FarmState): { x: number; z: number } {
+  const cx = Math.floor(FARMER_SPAWN.x);
+  const cz = Math.floor(FARMER_SPAWN.z);
+  for (let r = 0; r < 10; r++) {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const t = getTile(state, cx + dx, cz + dz);
+        if (isFarmerWalkable(state, t)) return { x: t.x + (FARMER_SPAWN.x - cx), z: t.z + (FARMER_SPAWN.z - cz) };
+      }
+    }
+  }
+  return { ...FARMER_SPAWN };
 }
 
 const SPECIES_SOUND: Record<AnimalSpecies, NonNullable<ActionResult["sound"]>> = {
@@ -548,8 +770,106 @@ function cleanName(name: string, fallback: string, max: number): string {
   return n.length > 0 ? n : fallback;
 }
 
+/* Warehouse logistics helpers ------------------------------------- */
+
+/** Crops a farmer can grind into feed sacks at the Warehouse. */
+export const FEED_CRAFT_CROPS: ReadonlySet<CropId> = new Set<CropId>(["turnip", "carrot", "wheat", "cabbage"]);
+/** Feed sacks made from one crop at the Warehouse. */
+export const FEED_PER_CRAFTED_CROP = 3;
+/** Flour milled from one wheat at the windmill. */
+export const FLOUR_PER_WHEAT = 2;
+const TROUGH_ACTIVE_MS = 240_000;
+const SPRINKLER_ACTIVE_MS = 150_000;
+const WINDMILL_ACTIVE_MS = 120_000;
+const TRACTOR_ACTIVE_MS = 180_000;
+const GUARDIAN_ACTIVE_MS = 300_000;
+const LANTERN_ACTIVE_MS = 360_000;
+
+function findFarmer(state: FarmState, farmerId: string | undefined): FarmerAgent | undefined {
+  if (!farmerId) return undefined;
+  return state.farmers.find((f) => f.id === farmerId);
+}
+
+function itemName(id: HarvestItemId): string {
+  return HARVEST_ITEMS[id]?.name ?? id;
+}
+
+function addHarvest(state: FarmState, id: HarvestItemId, qty: number): void {
+  state.inventory.harvest[id] = (state.inventory.harvest[id] ?? 0) + qty;
+}
+
+/** Put whatever the farmer is carrying back into Warehouse stock. */
+function stashCarry(state: FarmState, farmer: FarmerAgent): { label: string; qty: number } | null {
+  const c = farmer.carrying;
+  farmer.carrying = null;
+  if (!c || !(c.quantity > 0)) return null;
+  if (c.kind === "harvest") {
+    addHarvest(state, c.itemId, c.quantity);
+    return { label: itemName(c.itemId), qty: c.quantity };
+  }
+  if (c.kind === "feed") {
+    state.inventory.feed = (state.inventory.feed ?? 0) + c.quantity;
+    return { label: c.quantity === 1 ? "feed sack" : "feed sacks", qty: c.quantity };
+  }
+  addHarvest(state, "wheat", c.quantity);
+  return { label: itemName("wheat"), qty: c.quantity };
+}
+
+/**
+ * Hand freshly gathered goods to a farmer to carry to the Warehouse.
+ * Without a farmer they go straight into stock. Items are never lost: a farmer
+ * already holding a different harvest drops it in stock first, and one holding
+ * feed or wheat for the mill sends the new goods straight to stock.
+ */
+function giveHarvest(state: FarmState, farmer: FarmerAgent | undefined, itemId: HarvestItemId, qty: number): "carried" | "stored" {
+  if (qty <= 0) return "stored";
+  if (!farmer) {
+    addHarvest(state, itemId, qty);
+    return "stored";
+  }
+  const c = farmer.carrying;
+  if (c?.kind === "harvest" && c.itemId === itemId) {
+    c.quantity += qty;
+    return "carried";
+  }
+  if (c && c.kind !== "harvest" && c.quantity > 0) {
+    addHarvest(state, itemId, qty);
+    return "stored";
+  }
+  if (c) stashCarry(state, farmer);
+  farmer.carrying = { kind: "harvest", itemId, quantity: qty };
+  return "carried";
+}
+
+/** Use one feed sack: from the farmer's arms first, else straight from Warehouse stock. */
+function consumeFeed(state: FarmState, farmer: FarmerAgent | undefined): "carried" | "stock" | null {
+  const c = farmer?.carrying;
+  if (farmer && c?.kind === "feed" && c.quantity > 0) {
+    c.quantity -= 1;
+    if (c.quantity <= 0) farmer.carrying = null;
+    return "carried";
+  }
+  if ((state.inventory.feed ?? 0) >= 1) {
+    state.inventory.feed -= 1;
+    return "stock";
+  }
+  return null;
+}
+
+const NO_FEED = "No feed sacks — buy feed or grind crops into feed at the Warehouse.";
+
+function forTilesInRadius(state: FarmState, cx: number, cz: number, r: number, fn: (t: FarmTile) => void): void {
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const t = getTile(state, cx + dx, cz + dz);
+      if (t && isUnlocked(state, t)) fn(t);
+    }
+  }
+}
+
 /** Applies one player action, mutating `state`. Every PlayerAction case is handled. */
 export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs: number = Date.now()): ActionResult {
+  ensureFarmStateUpgraded(state);
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), state.stats.totalHarvested, state.coins));
 
   switch (action.type) {
@@ -559,7 +879,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const err = tillOne(tile);
       if (err) return fail(err);
       let extra = 0;
-      for (const [x, z] of tractorSwath(state, tile.x, tile.z)) {
+      for (const [x, z] of tractorSwath(state.player.ridingTractor, tile.x, tile.z)) {
         const t = getTile(state, x, z);
         if (t && isUnlocked(state, t) && t.ground !== "soil" && !tillOne(t)) extra++;
       }
@@ -596,16 +916,227 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     case "harvest": {
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
+      if (!tile.crop && tile.fish) return applyPlayerAction(state, { type: "harvest_fish", x: tile.x, z: tile.z, farmerId: action.farmerId }, nowMs);
+      const farmer = findFarmer(state, action.farmerId);
+      const riding = farmer ? farmer.ridingTractor : state.player.ridingTractor;
       const res = harvestOne(state, tile, rng);
       if (typeof res === "string") return fail(res);
       let total = res.qty;
-      for (const [x, z] of tractorSwath(state, tile.x, tile.z)) {
+      let primary = res.qty;
+      for (const [x, z] of tractorSwath(riding, tile.x, tile.z)) {
         const t = getTile(state, x, z);
         if (!t || !isUnlocked(state, t) || !t.crop || t.crop.growth < 1) continue;
         const r = harvestOne(state, t, rng);
-        if (typeof r !== "string") total += r.qty;
+        if (typeof r === "string") continue;
+        total += r.qty;
+        // The tractor hopper sends other crops straight to the Warehouse.
+        if (r.id === res.id) primary += r.qty;
+        else addHarvest(state, r.id, r.qty);
       }
-      return { ok: true, message: `Harvested ${total} ${cropName(res.id)}${total > res.qty ? " and more" : ""}!`, sound: "harvest" };
+      const where = giveHarvest(state, farmer, res.id, primary);
+      const base = `Harvested ${total} ${cropName(res.id)}${total > res.qty ? " and more" : ""}!`;
+      return {
+        ok: true,
+        message: where === "carried" && farmer ? `${base} ${farmer.name} is carrying it to the Warehouse.` : base,
+        sound: "harvest",
+      };
+    }
+
+    case "stock_fish": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const def = FISH_CATALOG[action.species];
+      if (!def) return fail("Unknown fish.");
+      if (tile.ground !== "water") return fail("Fish fry need pond water.");
+      if (tile.fish) return fail("Fish are already growing in this patch of pond.");
+      if ((state.inventory.fishFry[action.species] ?? 0) <= 0) return fail(`No ${def.name} fry — buy some at the market.`);
+      state.inventory.fishFry[action.species] -= 1;
+      tile.fish = { species: action.species, stockedAt: nowMs, growth: 0.05, fedBoost: 0.4, variantSeed: rng() };
+      return { ok: true, message: `Released ${def.name} fry into the pond.`, sound: "water" };
+    }
+
+    case "harvest_fish": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const fish = tile.fish;
+      if (!fish) return fail("No fish swimming here.");
+      const def = FISH_CATALOG[fish.species];
+      if (fish.growth < 1) return fail(`${def.name} isn't fully grown yet (${Math.floor(fish.growth * 100)}%).`);
+      const qty = def.yieldMin + Math.floor(rng() * (def.yieldMax - def.yieldMin + 1));
+      tile.fish = null;
+      state.stats.totalHarvested += qty;
+      const farmer = findFarmer(state, action.farmerId);
+      const where = giveHarvest(state, farmer, fish.species, qty);
+      const base = `Netted ${qty} ${def.name}!`;
+      return {
+        ok: true,
+        message: where === "carried" && farmer ? `${base} ${farmer.name} is carrying the catch to the Warehouse.` : base,
+        sound: "harvest",
+      };
+    }
+
+    case "feed_fish": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      if (!tile.fish) return fail("No fish to feed here.");
+      const used = consumeFeed(state, findFarmer(state, action.farmerId));
+      if (!used) return fail(NO_FEED);
+      tile.fish.fedBoost = 1;
+      return { ok: true, message: `Scattered feed for the ${FISH_CATALOG[tile.fish.species].name}.`, sound: "water" };
+    }
+
+    case "fill_trough": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const trough = tile.structure;
+      if (trough?.type !== "trough") return fail("There's no trough here.");
+      const used = consumeFeed(state, findFarmer(state, action.farmerId));
+      if (!used) return fail(NO_FEED);
+      trough.feedLevel = 1;
+      trough.charge = 1;
+      trough.lastOperatedAt = nowMs;
+      trough.activeUntil = nowMs + TROUGH_ACTIVE_MS;
+      const r = MACHINERY_CATALOG.trough.radius;
+      for (const a of state.animals) {
+        if (Math.abs(Math.floor(a.x) - tile.x) > r || Math.abs(Math.floor(a.z) - tile.z) > r) continue;
+        a.happiness = clamp(a.happiness + 4, 0, 100);
+      }
+      return { ok: true, message: "Refilled the Hay & Water Trough!", sound: "plant" };
+    }
+
+    case "feed_animal": {
+      const a = state.animals.find((x) => x.id === action.animalId);
+      if (!a) return fail("That animal isn't here.");
+      const used = consumeFeed(state, findFarmer(state, action.farmerId));
+      if (!used) return fail(NO_FEED);
+      a.hunger = 100;
+      a.happiness = clamp(a.happiness + 10, 0, 100);
+      return { ok: true, message: `${a.name} munches happily on fresh feed.`, sound: SPECIES_SOUND[a.species] };
+    }
+
+    case "deposit_warehouse": {
+      const farmer = findFarmer(state, action.farmerId);
+      if (!farmer) return fail("That farmer isn't on the farm.");
+      const stored = stashCarry(state, farmer);
+      if (!stored) return fail(`${farmer.name} has nothing to store.`);
+      return { ok: true, message: `${farmer.name} stored ${stored.qty} ${stored.label} in the Warehouse.`, sound: "coin" };
+    }
+
+    case "pickup_feed": {
+      const farmer = findFarmer(state, action.farmerId);
+      if (!farmer) return fail("That farmer isn't on the farm.");
+      if (farmer.carrying?.kind === "feed" && farmer.carrying.quantity > 0) {
+        return { ok: true, message: `${farmer.name} already has a feed sack.`, sound: "plant" };
+      }
+      if ((state.inventory.feed ?? 0) < 1) return fail(NO_FEED);
+      stashCarry(state, farmer); // drop off any cargo while at the Warehouse
+      state.inventory.feed -= 1;
+      farmer.carrying = { kind: "feed", quantity: 1 };
+      return { ok: true, message: `${farmer.name} shouldered a feed sack from the Warehouse.`, sound: "plant" };
+    }
+
+    case "pickup_wheat_for_mill": {
+      const farmer = findFarmer(state, action.farmerId);
+      if (!farmer) return fail("That farmer isn't on the farm.");
+      if (farmer.carrying?.kind === "wheat_to_mill" && farmer.carrying.quantity > 0) {
+        return { ok: true, message: `${farmer.name} is already carrying wheat to the windmill.`, sound: "plant" };
+      }
+      stashCarry(state, farmer); // drop off any cargo first (may include wheat)
+      if ((state.inventory.harvest.wheat ?? 0) < 1) return fail("No wheat in the Warehouse to mill.");
+      state.inventory.harvest.wheat -= 1;
+      farmer.carrying = { kind: "wheat_to_mill", quantity: 1 };
+      return { ok: true, message: `${farmer.name} picked up wheat for the windmill.`, sound: "plant" };
+    }
+
+    case "operate_machine": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const s = tile.structure;
+      if (!s || !isMachinery(s.type)) return fail("There's no machine to operate here.");
+      const farmer = findFarmer(state, action.farmerId);
+      const def = MACHINERY_CATALOG[s.type];
+      switch (s.type) {
+        case "trough":
+          return applyPlayerAction(state, { type: "fill_trough", x: tile.x, z: tile.z, farmerId: action.farmerId }, nowMs);
+        case "warehouse": {
+          s.lastOperatedAt = nowMs;
+          if (farmer?.carrying) return applyPlayerAction(state, { type: "deposit_warehouse", farmerId: farmer.id }, nowMs);
+          const stock = HARVEST_ITEM_IDS.reduce((n, id) => n + (state.inventory.harvest[id] ?? 0), 0);
+          return { ok: true, message: `Warehouse tidy: ${stock} goods & ${state.inventory.feed} feed sacks in stock.`, sound: "coin" };
+        }
+        case "sprinkler": {
+          s.charge = 1;
+          s.activeUntil = nowMs + SPRINKLER_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          let watered = 0;
+          forTilesInRadius(state, tile.x, tile.z, SPRINKLER_BOOSTED_RADIUS, (t) => {
+            if (t.ground !== "soil") return;
+            t.moisture = Math.max(t.moisture, 0.95);
+            watered++;
+          });
+          return { ok: true, message: `Opened the ${def.name} valve — misting ${watered} plots in a 7×7 spray!`, sound: "water" };
+        }
+        case "windmill": {
+          s.charge = 1;
+          s.activeUntil = nowMs + WINDMILL_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          const carried = farmer?.carrying?.kind === "wheat_to_mill" ? farmer.carrying.quantity : 0;
+          if (farmer && carried > 0) {
+            const flour = carried * FLOUR_PER_WHEAT;
+            farmer.carrying = { kind: "harvest", itemId: "flour", quantity: flour };
+            pushFarmEvent(state, `${farmer.name} milled ${flour} Artisan Flour at the windmill!`, "success", nowMs, "mill");
+            return { ok: true, message: `${farmer.name} milled ${flour} Artisan Flour — off to the Warehouse!`, sound: "harvest" };
+          }
+          if (!farmer && (state.inventory.harvest.wheat ?? 0) >= 1) {
+            state.inventory.harvest.wheat -= 1;
+            addHarvest(state, "flour", FLOUR_PER_WHEAT);
+            return { ok: true, message: `Milled ${FLOUR_PER_WHEAT} Artisan Flour from fresh wheat!`, sound: "harvest" };
+          }
+          return { ok: true, message: "Tuned the windmill sails: +35% growth for nearby crops.", sound: "harvest" };
+        }
+        case "tractor": {
+          s.lastOperatedAt = nowMs;
+          s.activeUntil = nowMs + TRACTOR_ACTIVE_MS;
+          const driver = farmer ?? state.farmers[0];
+          if (!driver) {
+            state.player.ridingTractor = !state.player.ridingTractor;
+          } else {
+            driver.ridingTractor = !driver.ridingTractor;
+            if (driver === state.farmers[0]) state.player.ridingTractor = driver.ridingTractor;
+          }
+          const riding = driver ? driver.ridingTractor : state.player.ridingTractor;
+          const who = driver?.name ?? "You";
+          return {
+            ok: true,
+            message: riding ? `${who} boarded the ${def.name} — tilling & harvesting wider swaths!` : `${who} parked the ${def.name}.`,
+            sound: "till",
+          };
+        }
+        case "scarecrow":
+        case "ladybug_box":
+        case "owl_perch": {
+          s.charge = 1;
+          s.activeUntil = nowMs + GUARDIAN_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          let cleared = 0;
+          forTilesInRadius(state, tile.x, tile.z, def.radius + GUARDIAN_BOOST_RADIUS, (t) => {
+            if (!t.pest) return;
+            t.pest = null;
+            cleared++;
+          });
+          state.stats.pestsCleared += cleared;
+          const tail = cleared > 0 ? ` Cleared ${cleared} pest${cleared === 1 ? "" : "s"}!` : "";
+          return { ok: true, message: `Tended the ${def.name} — wider protection for a while.${tail}`, sound: "spray" };
+        }
+        case "lantern": {
+          s.charge = 1;
+          s.activeUntil = nowMs + LANTERN_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          return { ok: true, message: "Trimmed the wick — the lantern glows warm and golden.", sound: "coin" };
+        }
+        default:
+          return fail("That machine can't be operated.");
+      }
     }
 
     case "place_fence": {
@@ -686,6 +1217,108 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       return { ok: true, message: structureChanged(state, before, base), sound: s.type === "gate" ? "gate" : "fence" };
     }
 
+    case "demolish": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const s = tile.structure;
+      if (s && PERMANENT_STRUCTURES.has(s.type)) return fail("The farmhouse and coop stay put.");
+      if (s) {
+        const before = snapshotEnclosure(state);
+        tile.structure = null;
+        let base: string;
+        if (isMachinery(s.type)) {
+          state.inventory.machinery[s.type] = (state.inventory.machinery[s.type] ?? 0) + 1;
+          base = `${MACHINERY_CATALOG[s.type].name} packed back into storage.`;
+        } else if (s.type === "wild_tree") base = "Cleared the wild tree.";
+        else if (s.type === "rock") base = "Hauled the rock away.";
+        else base = s.type === "gate" ? "Gate taken down." : "Fence post taken down.";
+        return { ok: true, message: structureChanged(state, before, base), sound: "fence" };
+      }
+      if (tile.crop || tile.ground === "soil" || tile.pest) {
+        tile.crop = null;
+        tile.pest = null;
+        if (tile.ground === "soil") {
+          tile.ground = "grass";
+          tile.moisture = 0.25;
+        }
+        return { ok: true, message: "Cleared plot back to meadow.", sound: "till" };
+      }
+      return fail("Nothing to demolish here.");
+    }
+
+    case "add_plans": {
+      let added = 0;
+      let cancelled = 0;
+      for (const raw of action.plans ?? []) {
+        const x = Math.floor(raw.x);
+        const z = Math.floor(raw.z);
+        const tile = getTile(state, x, z);
+        if (!tile || !isUnlocked(state, tile)) continue;
+        if (raw.kind === "stock_fish") {
+          // Fry only go into open pond water.
+          if (tile.ground !== "water" || tile.fish) continue;
+          if (raw.fishSpecies && !FISH_CATALOG[raw.fishSpecies]) continue;
+        } else if (tile.ground === "water") continue;
+        if (raw.kind === "operate_machine" && !(tile.structure && isMachinery(tile.structure.type))) continue;
+        const hasPlan = state.plans.some((p) => p.x === x && p.z === z);
+        if (raw.kind === "demolish") {
+          if (hasPlan) {
+            removePlansAt(state, x, z);
+            cancelled++;
+            continue;
+          }
+          if (!hasDemolishable(tile)) continue;
+        }
+        if (raw.kind === "plant" && raw.cropId && !CROP_CATALOG[raw.cropId]) continue;
+        if (raw.kind === "place_machinery" && (!raw.machineryId || !MACHINERY_CATALOG[raw.machineryId])) continue;
+        removePlansAt(state, x, z);
+        const plan: FarmPlan = {
+          id: `plan-${Math.floor(nowMs).toString(36)}-${(planCounter = (planCounter + 1) % 1_000_000).toString(36)}-${Math.floor(rng() * 1e6).toString(36)}`,
+          kind: raw.kind,
+          x,
+          z,
+          createdAt: nowMs,
+          claimedByFarmerId: null,
+        };
+        if (raw.cropId) plan.cropId = raw.cropId;
+        if (raw.machineryId) plan.machineryId = raw.machineryId;
+        if (raw.fishSpecies) plan.fishSpecies = raw.fishSpecies;
+        state.plans.push(plan);
+        added++;
+      }
+      if (added === 0 && cancelled === 0) return fail("No valid spots for those plans.");
+      const parts: string[] = [];
+      if (added > 0) parts.push(`Added ${added} plan${added === 1 ? "" : "s"} for your farm crew.`);
+      if (cancelled > 0) parts.push(`Cancelled ${cancelled} unbuilt plan${cancelled === 1 ? "" : "s"}.`);
+      return { ok: true, message: parts.join(" "), sound: cancelled > 0 && added === 0 ? "fence" : "plant" };
+    }
+
+    case "cancel_plan": {
+      const removed = removePlansAt(state, Math.floor(action.x), Math.floor(action.z));
+      if (removed === 0) return fail("There's no plan on that spot.");
+      return { ok: true, message: "Plan cancelled." };
+    }
+
+    case "clear_all_plans": {
+      const count = state.plans.length;
+      state.plans = [];
+      releasePlanTasks(state, null);
+      return { ok: true, message: count > 0 ? `Cleared ${count} plan${count === 1 ? "" : "s"}.` : "No plans to clear." };
+    }
+
+    case "hire_farmer": {
+      const count = state.farmers.length;
+      const cost = getNextFarmerHireCost(count);
+      const entry = FARMER_ROSTER[count];
+      if (cost === null || !entry) return fail("Your farm crew is full!");
+      if (!spend(state, cost)) return fail(`Hiring ${entry.name} costs ${cost} coins.`);
+      const spot = findFarmerSpawn(state);
+      const farmer = makeFarmer(count, spot.x, spot.z);
+      state.farmers.push(farmer);
+      pushFarmEvent(state, `${entry.name} joined your farm crew!`, "success", nowMs, "hire");
+      return { ok: true, message: `${entry.name} joined your farm crew!`, sound: "expand", coinsDelta: -cost };
+    }
+
     case "place_machinery": {
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
@@ -696,7 +1329,10 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (tile.structure) return fail("Something is already built here.");
       if (tile.crop) return fail("Harvest or clear the crop first.");
       state.inventory.machinery[action.machineryId] -= 1;
-      if (action.machineryId === "tractor" && state.inventory.machinery.tractor <= 0) state.player.ridingTractor = false;
+      if (action.machineryId === "tractor" && state.inventory.machinery.tractor <= 0) {
+        state.player.ridingTractor = false;
+        if (state.farmers[0]) state.farmers[0].ridingTractor = false;
+      }
       tile.structure = { type: action.machineryId, placedAt: nowMs, variantSeed: rng() };
       if (tile.ground === "meadow_flower") tile.wildflower = Math.min(tile.wildflower, 0.4);
       recomputeEnclosures(state);
@@ -721,7 +1357,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       const def = ANIMAL_CATALOG[a.species];
       const parts: string[] = [];
       if (a.productReady) {
-        state.inventory.harvest[def.productId] = (state.inventory.harvest[def.productId] ?? 0) + 1;
+        giveHarvest(state, findFarmer(state, action.farmerId), def.productId, 1);
         a.productReady = false;
         a.productProgress = 0;
         state.stats.animalsCollected++;
@@ -750,6 +1386,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (tile.structure?.type === "gate") return applyPlayerAction(state, { type: "toggle_gate", x, z }, nowMs);
       if (tile.structure?.type === "fence" && tile.structure.damaged) return applyPlayerAction(state, { type: "repair_fence", x, z }, nowMs);
       if (tile.crop && tile.crop.growth >= 1) return applyPlayerAction(state, { type: "harvest", x, z }, nowMs);
+      if (tile.fish && tile.fish.growth >= 1) return applyPlayerAction(state, { type: "harvest_fish", x, z }, nowMs);
       const ready = state.animals.find((a) => a.productReady && Math.floor(a.x) === x && Math.floor(a.z) === z);
       if (ready) return applyPlayerAction(state, { type: "interact_animal", animalId: ready.id }, nowMs);
       if (tile.crop) {
@@ -766,6 +1403,17 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if ((tile.ground === "grass" || tile.ground === "meadow_flower") && !tile.structure) {
         return applyPlayerAction(state, { type: "till", x, z }, nowMs);
       }
+      if (tile.structure && isMachinery(tile.structure.type)) {
+        return applyPlayerAction(state, { type: "operate_machine", x, z }, nowMs);
+      }
+      if (tile.fish) {
+        if (tile.fish.fedBoost < 0.3 && (state.inventory.feed ?? 0) >= 1) return applyPlayerAction(state, { type: "feed_fish", x, z }, nowMs);
+        return { ok: true, message: `${FISH_CATALOG[tile.fish.species].name} growing (${Math.floor(tile.fish.growth * 100)}%).` };
+      }
+      if (tile.ground === "water") {
+        const species = FISH_SPECIES_LIST.find((sp) => (state.inventory.fishFry[sp] ?? 0) > 0);
+        if (species) return applyPlayerAction(state, { type: "stock_fish", x, z, species }, nowMs);
+      }
       return fail("Nothing to do here.");
     }
 
@@ -778,6 +1426,35 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (!spend(state, cost)) return fail(`You need ${cost} coins for ${qty} ${def.name} seeds.`);
       state.inventory.seeds[action.cropId] = (state.inventory.seeds[action.cropId] ?? 0) + qty;
       return { ok: true, message: `Bought ${qty} ${def.name} seed${qty > 1 ? "s" : ""}.`, sound: "coin", coinsDelta: -cost };
+    }
+
+    case "buy_fish_fry": {
+      const def = FISH_CATALOG[action.species];
+      if (!def) return fail("Unknown fish.");
+      const qty = Math.floor(clamp(Number(action.quantity) || 0, 0, 99));
+      if (qty <= 0) return fail("Choose how many fry to buy.");
+      const cost = def.fryCost * qty;
+      if (!spend(state, cost)) return fail(`You need ${cost} coins for ${qty} ${def.name} fry.`);
+      state.inventory.fishFry[action.species] = (state.inventory.fishFry[action.species] ?? 0) + qty;
+      return { ok: true, message: `Bought ${qty} ${def.name} fry.`, sound: "coin", coinsDelta: -cost };
+    }
+
+    case "buy_feed": {
+      const bundles = Math.floor(clamp(Number(action.quantity) || 0, 0, 99));
+      if (bundles <= 0) return fail("Choose how many feed bundles to buy.");
+      const cost = FEED_BUNDLE_COST * bundles;
+      if (!spend(state, cost)) return fail(`You need ${cost} coins for ${bundles} feed bundle${bundles > 1 ? "s" : ""}.`);
+      const sacks = FEED_BUNDLE_SIZE * bundles;
+      state.inventory.feed = (state.inventory.feed ?? 0) + sacks;
+      return { ok: true, message: `Stocked ${sacks} feed sacks in the Warehouse.`, sound: "coin", coinsDelta: -cost };
+    }
+
+    case "craft_feed": {
+      if (!FEED_CRAFT_CROPS.has(action.cropId)) return fail("Only turnips, carrots, wheat or cabbage make good feed.");
+      if ((state.inventory.harvest[action.cropId] ?? 0) < 1) return fail(`No ${cropName(action.cropId)} in the Warehouse.`);
+      state.inventory.harvest[action.cropId] -= 1;
+      state.inventory.feed = (state.inventory.feed ?? 0) + FEED_PER_CRAFTED_CROP;
+      return { ok: true, message: `Ground ${cropName(action.cropId)} into ${FEED_PER_CRAFTED_CROP} feed sacks.`, sound: "plant" };
     }
 
     case "buy_animal": {
@@ -867,8 +1544,11 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     case "toggle_tractor": {
       const owns =
         (state.inventory.machinery.tractor ?? 0) > 0 || state.tiles.some((t) => t.structure?.type === "tractor");
-      if (!state.player.ridingTractor && !owns) return fail("You need a Vintage Tractor first.");
-      state.player.ridingTractor = !state.player.ridingTractor;
+      const lead = state.farmers[0];
+      const riding = lead ? lead.ridingTractor || state.player.ridingTractor : state.player.ridingTractor;
+      if (!riding && !owns) return fail("You need a Vintage Tractor first.");
+      state.player.ridingTractor = !riding;
+      if (lead) lead.ridingTractor = state.player.ridingTractor;
       return {
         ok: true,
         message: state.player.ridingTractor ? "Hopped onto the tractor — tilling & harvesting a wider swath!" : "Parked the tractor.",

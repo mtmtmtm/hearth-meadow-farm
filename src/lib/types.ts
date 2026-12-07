@@ -27,9 +27,14 @@ export type AnimalSpecies = "cow" | "sheep" | "chicken" | "duck";
 
 export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
 
-export type HarvestItemId = CropId | AnimalProductId;
+export type FishSpecies = "carp" | "trout" | "koi";
+
+export type ArtisanProductId = "flour";
+
+export type HarvestItemId = CropId | AnimalProductId | FishSpecies | ArtisanProductId;
 
 export type MachineryId =
+  | "warehouse"
   | "sprinkler"
   | "trough"
   | "scarecrow"
@@ -53,17 +58,44 @@ export type PestType = "crow" | "aphids" | "slugs";
 export type WeatherType = "sunny" | "breezy" | "rain" | "storm";
 
 export type ToolMode =
-  | "auto"
+  | "none"
   | "till"
   | "plant"
   | "water"
   | "harvest"
+  | "fish"
   | "fence"
   | "gate"
   | "herd"
   | "spray"
   | "machinery"
-  | "remove";
+  | "demolish";
+
+export type PlanKind =
+  | "till"
+  | "plant"
+  | "water"
+  | "harvest"
+  | "stock_fish"
+  | "fence"
+  | "gate"
+  | "herd"
+  | "spray"
+  | "place_machinery"
+  | "operate_machine"
+  | "demolish";
+
+export interface FarmPlan {
+  id: string;
+  kind: PlanKind;
+  x: number;
+  z: number;
+  cropId?: CropId;
+  fishSpecies?: FishSpecies;
+  machineryId?: MachineryId;
+  createdAt: number;
+  claimedByFarmerId?: string | null;
+}
 
 export interface CropInstance {
   id: CropId;
@@ -75,6 +107,16 @@ export interface CropInstance {
   nibbled: boolean;
 }
 
+export interface PondFishInstance {
+  species: FishSpecies;
+  stockedAt: number;
+  /** 0..1 where 1 means mature & ready to net/harvest */
+  growth: number;
+  /** 0..1 fed boost from warehouse fish feed */
+  fedBoost: number;
+  variantSeed: number;
+}
+
 export interface StructureInstance {
   type: StructureType;
   placedAt: number;
@@ -83,6 +125,14 @@ export interface StructureInstance {
   /** Fences can be loosened by severe storms, creating a gap */
   damaged?: boolean;
   variantSeed: number;
+  /** Operational boost window (ms timestamp) for operated machines */
+  activeUntil?: number;
+  /** 0..1 feed level for Hay & Water Trough (filled by farmers from Warehouse) */
+  feedLevel?: number;
+  /** 0..1 operational charge/freshness (sprinkler pressure, eco-guardian charge, windmill) */
+  charge?: number;
+  /** Last timestamp (ms) a farmer operated or tended this machine */
+  lastOperatedAt?: number;
 }
 
 export interface PestInstance {
@@ -101,6 +151,8 @@ export interface FarmTile {
   grazed: number; // 0..1
   wildflower: number; // 0..1
   crop: CropInstance | null;
+  /** Pond fish growing on water tiles */
+  fish?: PondFishInstance | null;
   structure: StructureInstance | null;
   pest: PestInstance | null;
   /** null means open to farm border; >= 1 means enclosed pasture region id */
@@ -139,6 +191,12 @@ export interface AnimalInstance {
   lastPetAt: number;
   stateTimer: number;
   variantSeed: number;
+  /** True while this animal is a baby growing up */
+  isBaby?: boolean;
+  /** 0..1 maturity progress; 1 = mature adult */
+  maturity?: number;
+  /** Timestamp (ms) after which this mature adult may give birth again */
+  breedReadyAt?: number;
 }
 
 export interface WorldClock {
@@ -154,6 +212,11 @@ export interface WorldClock {
   lightningFlash: number; // 0..1 transient flash
 }
 
+export type FarmerCarry =
+  | { kind: "harvest"; itemId: HarvestItemId; quantity: number }
+  | { kind: "feed"; quantity: number }
+  | { kind: "wheat_to_mill"; quantity: number };
+
 export interface QueuedTask {
   id: string;
   kind:
@@ -162,19 +225,49 @@ export interface QueuedTask {
     | "plant"
     | "water"
     | "harvest"
+    | "stock_fish"
+    | "harvest_fish"
+    | "feed_fish"
     | "fence"
     | "gate"
     | "herd"
     | "spray"
     | "place_machinery"
-    | "remove"
+    | "operate_machine"
+    | "fill_trough"
+    | "deposit_warehouse"
+    | "pickup_feed"
+    | "pickup_wheat_for_mill"
+    | "feed_animal"
+    | "demolish"
     | "pet_animal"
     | "move";
   tx: number;
   tz: number;
   cropId?: CropId;
+  fishSpecies?: FishSpecies;
   machineryId?: MachineryId;
   animalId?: string;
+  planId?: string;
+}
+
+export interface FarmerAgent {
+  id: string;
+  name: string;
+  accentColor: string;
+  x: number;
+  z: number;
+  facing: -1 | 1;
+  moving: boolean;
+  working: boolean;
+  workAnimTimer: number;
+  ridingTractor: boolean;
+  activeTask: QueuedTask | null;
+  path: Array<{ x: number; z: number }>;
+  status: string;
+  restTimer: number;
+  /** Physical cargo carried in the farmer's hands between fields/pens/ponds and Warehouse */
+  carrying?: FarmerCarry | null;
 }
 
 export interface PlayerState {
@@ -195,8 +288,11 @@ export interface PlayerState {
 
 export interface Inventory {
   seeds: Record<CropId, number>;
+  fishFry: Record<FishSpecies, number>;
   harvest: Record<HarvestItemId, number>;
   machinery: Record<MachineryId, number>;
+  /** Animal & pond fish feed sacks stored in Warehouse */
+  feed: number;
 }
 
 export interface MarketState {
@@ -248,6 +344,10 @@ export interface FarmState {
   unlockedParcels: ParcelId[];
   tiles: FarmTile[]; // row-major: index = z * WORLD_SIZE + x
   animals: AnimalInstance[];
+  /** Always-hands-off farmer crew (farmers[0] is synced to player) */
+  farmers: FarmerAgent[];
+  /** Blueprints placed by the user for farmers to walk over and finish */
+  plans: FarmPlan[];
   player: PlayerState;
   clock: WorldClock;
   inventory: Inventory;
@@ -268,6 +368,8 @@ export interface WelcomeBackSummary {
   animalsEscaped: number;
   wildflowersGrown: number;
   coinsFromWindmill: number;
+  babiesBorn: number;
+  fishGrown: number;
 }
 
 export interface NeighborFarmSummary {
@@ -287,18 +389,35 @@ export type PlayerAction =
   | { type: "till"; x: number; z: number }
   | { type: "plant"; x: number; z: number; cropId: CropId }
   | { type: "water"; x: number; z: number }
-  | { type: "harvest"; x: number; z: number }
+  | { type: "harvest"; x: number; z: number; farmerId?: string }
+  | { type: "stock_fish"; x: number; z: number; species: FishSpecies }
+  | { type: "harvest_fish"; x: number; z: number; farmerId?: string }
+  | { type: "feed_fish"; x: number; z: number; farmerId?: string }
   | { type: "place_fence"; x: number; z: number }
   | { type: "place_gate"; x: number; z: number }
   | { type: "toggle_gate"; x: number; z: number }
   | { type: "repair_fence"; x: number; z: number }
   | { type: "remove_structure"; x: number; z: number }
+  | { type: "demolish"; x: number; z: number }
   | { type: "place_machinery"; x: number; z: number; machineryId: MachineryId }
+  | { type: "operate_machine"; x: number; z: number; farmerId?: string }
+  | { type: "fill_trough"; x: number; z: number; farmerId?: string }
+  | { type: "deposit_warehouse"; farmerId: string }
+  | { type: "pickup_feed"; farmerId: string }
+  | { type: "pickup_wheat_for_mill"; farmerId: string }
+  | { type: "feed_animal"; animalId: string; farmerId?: string }
   | { type: "spray_pest"; x: number; z: number }
-  | { type: "interact_animal"; animalId: string }
+  | { type: "interact_animal"; animalId: string; farmerId?: string }
   | { type: "herd_bell"; x: number; z: number }
   | { type: "auto_interact"; x: number; z: number; preferredCropId?: CropId }
+  | { type: "add_plans"; plans: Array<Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId">> }
+  | { type: "cancel_plan"; x: number; z: number }
+  | { type: "clear_all_plans" }
+  | { type: "hire_farmer" }
   | { type: "buy_seed"; cropId: CropId; quantity: number }
+  | { type: "buy_fish_fry"; species: FishSpecies; quantity: number }
+  | { type: "buy_feed"; quantity: number }
+  | { type: "craft_feed"; cropId: CropId }
   | { type: "buy_animal"; species: AnimalSpecies; x?: number; z?: number }
   | { type: "sell_animal"; animalId: string }
   | { type: "buy_machinery"; machineryId: MachineryId }

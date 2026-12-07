@@ -4,13 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FarmSoundscape } from "@/audio/soundscape";
 import FarmCanvas from "@/components/FarmCanvas";
 import FarmHUD from "@/components/hud/FarmHUD";
-import {
-  enqueueMouseTasks,
-  findNearestInteractable,
-  stepAutonomousFarmer,
-  stepPlayerController,
-  type InputKeys,
-} from "@/controls/playerController";
+import { stepFarmersCrew } from "@/controls/playerController";
 import {
   fetchRemoteFarm,
   loadFarmFromLocal,
@@ -21,8 +15,12 @@ import {
 import {
   getTile,
   type CropId,
+  type FarmerAgent,
+  type FarmPlan,
   type FarmState,
+  type FishSpecies,
   type MachineryId,
+  type PlanKind,
   type PlayerAction,
   type QueuedTask,
   type ToolMode,
@@ -31,6 +29,7 @@ import {
 import {
   applyPlayerAction,
   createInitialFarmState,
+  ensureFarmStateUpgraded,
   recomputeEnclosures,
   simulateOfflineElapsed,
   tickSimulation,
@@ -40,20 +39,52 @@ interface FarmGameProps {
   initialVisitId?: string;
 }
 
-function makeTaskId(): string {
-  return `task-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
+const OPERABLE_MACHINES = new Set<string>([
+  "warehouse",
+  "sprinkler",
+  "trough",
+  "scarecrow",
+  "tractor",
+  "windmill",
+  "ladybug_box",
+  "owl_perch",
+  "lantern",
+]);
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+function toolToPlanKind(mode: ToolMode): PlanKind | null {
+  switch (mode) {
+    case "till":
+      return "till";
+    case "plant":
+      return "plant";
+    case "water":
+      return "water";
+    case "harvest":
+      return "harvest";
+    case "fish":
+      return "stock_fish";
+    case "fence":
+      return "fence";
+    case "gate":
+      return "gate";
+    case "herd":
+      return "herd";
+    case "spray":
+      return "spray";
+    case "machinery":
+      return "place_machinery";
+    case "demolish":
+      return "demolish";
+    default:
+      return null;
+  }
 }
 
 export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.Element {
   const [ready, setReady] = useState(false);
-  const [toolMode, setToolMode] = useState<ToolMode>("auto");
+  const [toolMode, setToolMode] = useState<ToolMode>("none");
   const [selectedCrop, setSelectedCrop] = useState<CropId>("turnip");
+  const [selectedFish, setSelectedFish] = useState<FishSpecies>("carp");
   const [selectedMachinery, setSelectedMachinery] = useState<MachineryId>("sprinkler");
   const [hoveredTile, setHoveredTile] = useState<{ x: number; z: number } | null>(null);
   const [muted, setMuted] = useState(false);
@@ -74,13 +105,14 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const visitingFarmIdRef = useRef<string | null>(null);
   const visitorWateredRef = useRef(0);
   const soundscapeRef = useRef<FarmSoundscape | null>(null);
-  const keysRef = useRef<InputKeys>({ up: false, down: false, left: false, right: false });
   const toolModeRef = useRef<ToolMode>(toolMode);
   const selectedCropRef = useRef<CropId>(selectedCrop);
+  const selectedFishRef = useRef<FishSpecies>(selectedFish);
   const selectedMachineryRef = useRef<MachineryId>(selectedMachinery);
 
   toolModeRef.current = toolMode;
   selectedCropRef.current = selectedCrop;
+  selectedFishRef.current = selectedFish;
   selectedMachineryRef.current = selectedMachinery;
   isVisitingRef.current = isVisiting;
 
@@ -115,14 +147,23 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         saveFarmToLocal(homeStateRef.current);
       }
       bumpHud();
+      return result;
     },
     [bumpHud, ensureAudioUnlocked]
   );
 
   const handleExecuteTask = useCallback(
-    (task: QueuedTask) => {
+    (farmer: FarmerAgent, task: QueuedTask) => {
       const state = activeStateRef.current;
       const visitorName = homeStateRef.current.ownerName || "Neighbor";
+
+      // Remove fulfilled blueprint plan right away so another farmer never re-claims it
+      if (task.planId) {
+        const idx = state.plans.findIndex((p) => p.id === task.planId);
+        if (idx >= 0) {
+          state.plans.splice(idx, 1);
+        }
+      }
 
       if (isVisitingRef.current) {
         if (task.kind === "pet_animal" && task.animalId) {
@@ -147,12 +188,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           break;
         case "pet_animal":
           if (task.animalId) {
-            handleAction({ type: "interact_animal", animalId: task.animalId });
+            handleAction({ type: "interact_animal", animalId: task.animalId, farmerId: farmer.id });
           }
           break;
         case "interact":
           if (task.animalId) {
-            handleAction({ type: "interact_animal", animalId: task.animalId });
+            handleAction({ type: "interact_animal", animalId: task.animalId, farmerId: farmer.id });
           } else {
             handleAction({
               type: "auto_interact",
@@ -176,8 +217,28 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         case "water":
           handleAction({ type: "water", x: task.tx, z: task.tz });
           break;
-        case "harvest":
-          handleAction({ type: "harvest", x: task.tx, z: task.tz });
+        case "harvest": {
+          const tile = getTile(state, task.tx, task.tz);
+          if (tile?.fish && tile.fish.growth >= 1) {
+            handleAction({ type: "harvest_fish", x: task.tx, z: task.tz, farmerId: farmer.id });
+          } else {
+            handleAction({ type: "harvest", x: task.tx, z: task.tz, farmerId: farmer.id });
+          }
+          break;
+        }
+        case "stock_fish":
+          handleAction({
+            type: "stock_fish",
+            x: task.tx,
+            z: task.tz,
+            species: task.fishSpecies ?? selectedFishRef.current,
+          });
+          break;
+        case "harvest_fish":
+          handleAction({ type: "harvest_fish", x: task.tx, z: task.tz, farmerId: farmer.id });
+          break;
+        case "feed_fish":
+          handleAction({ type: "feed_fish", x: task.tx, z: task.tz, farmerId: farmer.id });
           break;
         case "fence": {
           const tile = getTile(state, task.tx, task.tz);
@@ -199,7 +260,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         }
         case "herd":
           if (task.animalId) {
-            handleAction({ type: "interact_animal", animalId: task.animalId });
+            handleAction({ type: "interact_animal", animalId: task.animalId, farmerId: farmer.id });
           } else {
             handleAction({ type: "herd_bell", x: task.tx, z: task.tz });
           }
@@ -215,80 +276,46 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             machineryId: task.machineryId ?? selectedMachineryRef.current,
           });
           break;
-        case "remove":
-          handleAction({ type: "remove_structure", x: task.tx, z: task.tz });
+        case "operate_machine":
+          handleAction({ type: "operate_machine", x: task.tx, z: task.tz, farmerId: farmer.id });
+          break;
+        case "fill_trough":
+          handleAction({ type: "fill_trough", x: task.tx, z: task.tz, farmerId: farmer.id });
+          break;
+        case "deposit_warehouse":
+          handleAction({ type: "deposit_warehouse", farmerId: farmer.id });
+          break;
+        case "pickup_feed":
+          handleAction({ type: "pickup_feed", farmerId: farmer.id });
+          break;
+        case "pickup_wheat_for_mill":
+          handleAction({ type: "pickup_wheat_for_mill", farmerId: farmer.id });
+          break;
+        case "feed_animal":
+          if (task.animalId) {
+            handleAction({ type: "feed_animal", animalId: task.animalId, farmerId: farmer.id });
+          }
+          break;
+        case "demolish":
+          handleAction({ type: "demolish", x: task.tx, z: task.tz });
           break;
       }
     },
     [handleAction]
   );
 
-  const buildTaskForTool = useCallback(
-    (x: number, z: number, animalId?: string): QueuedTask => {
-      const mode = toolModeRef.current;
-
-      if (isVisitingRef.current) {
-        if (animalId || mode === "herd") {
-          if (animalId) {
-            return { id: makeTaskId(), kind: "pet_animal", tx: x, tz: z, animalId };
-          }
-          return { id: makeTaskId(), kind: "move", tx: x, tz: z };
-        }
-        if (mode === "water") {
-          return { id: makeTaskId(), kind: "water", tx: x, tz: z };
-        }
-        const tile = getTile(activeStateRef.current, x, z);
-        if (tile?.crop && tile.moisture < 0.8) {
-          return { id: makeTaskId(), kind: "water", tx: x, tz: z };
-        }
-        return { id: makeTaskId(), kind: "move", tx: x, tz: z };
-      }
-
-      if (animalId && (mode === "auto" || mode === "herd")) {
-        return { id: makeTaskId(), kind: "pet_animal", tx: x, tz: z, animalId };
-      }
-
-      switch (mode) {
-        case "auto": {
-          const tile = getTile(activeStateRef.current, x, z);
-          if (tile && tile.ground === "path" && !tile.structure && !tile.pest && !tile.crop) {
-            return { id: makeTaskId(), kind: "move", tx: x, tz: z };
-          }
-          return {
-            id: makeTaskId(),
-            kind: "interact",
-            tx: x,
-            tz: z,
-            cropId: selectedCropRef.current,
-          };
-        }
-        case "till":
-          return { id: makeTaskId(), kind: "till", tx: x, tz: z };
-        case "plant":
-          return { id: makeTaskId(), kind: "plant", tx: x, tz: z, cropId: selectedCropRef.current };
-        case "water":
-          return { id: makeTaskId(), kind: "water", tx: x, tz: z };
-        case "harvest":
-          return { id: makeTaskId(), kind: "harvest", tx: x, tz: z };
-        case "fence":
-          return { id: makeTaskId(), kind: "fence", tx: x, tz: z };
-        case "gate":
-          return { id: makeTaskId(), kind: "gate", tx: x, tz: z };
-        case "herd":
-          return { id: makeTaskId(), kind: "herd", tx: x, tz: z };
-        case "spray":
-          return { id: makeTaskId(), kind: "spray", tx: x, tz: z };
-        case "machinery":
-          return {
-            id: makeTaskId(),
-            kind: "place_machinery",
-            tx: x,
-            tz: z,
-            machineryId: selectedMachineryRef.current,
-          };
-        case "remove":
-          return { id: makeTaskId(), kind: "remove", tx: x, tz: z };
-      }
+  const buildPlanSpec = useCallback(
+    (x: number, z: number): Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId"> | null => {
+      const kind = toolToPlanKind(toolModeRef.current);
+      if (!kind) return null;
+      return {
+        kind,
+        x,
+        z,
+        cropId: kind === "plant" ? selectedCropRef.current : undefined,
+        fishSpecies: kind === "stock_fish" ? selectedFishRef.current : undefined,
+        machineryId: kind === "place_machinery" ? selectedMachineryRef.current : undefined,
+      };
     },
     []
   );
@@ -296,22 +323,104 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const handleTileClick = useCallback(
     (x: number, z: number, animalId?: string) => {
       ensureAudioUnlocked();
-      const task = buildTaskForTool(x, z, animalId);
-      enqueueMouseTasks(activeStateRef.current, [task], true);
-      bumpHud();
+      const state = activeStateRef.current;
+      const mode = toolModeRef.current;
+      const visitorName = homeStateRef.current.ownerName || "Neighbor";
+
+      if (isVisitingRef.current) {
+        if (animalId || mode === "herd") {
+          if (animalId) {
+            handleAction({ type: "visitor_pet", animalId, visitorName });
+          }
+          return;
+        }
+        if (mode === "water") {
+          handleAction({ type: "add_plans", plans: [{ kind: "water", x, z }] });
+          return;
+        }
+        const tile = getTile(state, x, z);
+        if (tile?.crop) {
+          handleAction({ type: "add_plans", plans: [{ kind: "water", x, z }] });
+        }
+        return;
+      }
+
+      // When no planning tool is selected, clicking directly interacts with gates, machines, or ripe fish
+      if (mode === "none") {
+        const tile = getTile(state, x, z);
+        if (tile?.structure?.type === "gate") {
+          handleAction({ type: "toggle_gate", x, z });
+          return;
+        }
+        if (tile?.structure && OPERABLE_MACHINES.has(tile.structure.type)) {
+          handleAction({ type: "add_plans", plans: [{ kind: "operate_machine", x, z }] });
+          return;
+        }
+        if (tile?.structure?.type === "fence" && tile.structure.damaged) {
+          handleAction({ type: "add_plans", plans: [{ kind: "fence", x, z }] });
+          return;
+        }
+        if (tile?.fish && tile.fish.growth >= 1) {
+          handleAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] });
+          return;
+        }
+        if (animalId) {
+          handleAction({ type: "interact_animal", animalId });
+          return;
+        }
+        return;
+      }
+
+      const plan = buildPlanSpec(x, z);
+      if (plan) {
+        handleAction({ type: "add_plans", plans: [plan] });
+      }
     },
-    [buildTaskForTool, bumpHud, ensureAudioUnlocked]
+    [buildPlanSpec, ensureAudioUnlocked, handleAction]
+  );
+
+  const handleRightClick = useCallback(
+    (tile: { x: number; z: number } | null) => {
+      ensureAudioUnlocked();
+      if (toolModeRef.current !== "none") {
+        setToolMode("none");
+        return;
+      }
+      if (tile && !isVisitingRef.current) {
+        const hasPlan = activeStateRef.current.plans.some((p) => p.x === tile.x && p.z === tile.z);
+        if (hasPlan) {
+          handleAction({ type: "cancel_plan", x: tile.x, z: tile.z });
+        }
+      }
+    },
+    [ensureAudioUnlocked, handleAction]
   );
 
   const handleTileDragPaint = useCallback(
     (tiles: Array<{ x: number; z: number }>) => {
       ensureAudioUnlocked();
       if (tiles.length === 0) return;
-      const tasks = tiles.map((pt) => buildTaskForTool(pt.x, pt.z));
-      enqueueMouseTasks(activeStateRef.current, tasks, true);
-      bumpHud();
+
+      if (isVisitingRef.current) {
+        if (toolModeRef.current === "water") {
+          handleAction({
+            type: "add_plans",
+            plans: tiles.map((pt) => ({ kind: "water" as const, x: pt.x, z: pt.z })),
+          });
+        }
+        return;
+      }
+
+      const plans: Array<Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId">> = [];
+      for (const pt of tiles) {
+        const plan = buildPlanSpec(pt.x, pt.z);
+        if (plan) plans.push(plan);
+      }
+      if (plans.length > 0) {
+        handleAction({ type: "add_plans", plans });
+      }
     },
-    [buildTaskForTool, bumpHud, ensureAudioUnlocked]
+    [buildPlanSpec, ensureAudioUnlocked, handleAction]
   );
 
   const handleVisitFarm = useCallback(
@@ -322,27 +431,24 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       const remote = await fetchRemoteFarm(farmId);
       if (!remote) return;
 
+      ensureFarmStateUpgraded(remote);
       simulateOfflineElapsed(remote, Date.now());
       recomputeEnclosures(remote);
-      remote.player = {
-        ...remote.player,
-        x: 17.5,
-        z: 19.5,
-        moving: false,
-        working: false,
-        workAnimTimer: 0,
-        ridingTractor: false,
-        activeTask: null,
-        taskQueue: [],
-        path: [],
-      };
+
+      if (remote.farmers.length > 0) {
+        remote.farmers[0].x = 17.5;
+        remote.farmers[0].z = 19.5;
+        remote.farmers[0].activeTask = null;
+        remote.farmers[0].path = [];
+        remote.farmers[0].carrying = null;
+      }
 
       activeStateRef.current = remote;
       visitingFarmIdRef.current = farmId;
       visitorWateredRef.current = 0;
       setIsVisiting(true);
       setVisitingFarmLabel(`${remote.name} · by ${remote.ownerName}`);
-      setToolMode("auto");
+      setToolMode("none");
       setCameraResetSignal((n) => n + 1);
       bumpHud();
     },
@@ -352,6 +458,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const handleReturnHome = useCallback(() => {
     ensureAudioUnlocked();
     const home = homeStateRef.current;
+    ensureFarmStateUpgraded(home);
     simulateOfflineElapsed(home, Date.now());
     recomputeEnclosures(home);
 
@@ -360,7 +467,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     visitorWateredRef.current = 0;
     setIsVisiting(false);
     setVisitingFarmLabel(undefined);
-    setToolMode("auto");
+    setToolMode("none");
     setCameraResetSignal((n) => n + 1);
     saveFarmToLocal(home);
     bumpHud();
@@ -388,32 +495,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     setFocusTargetSignal((prev) => ({ x, z, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
-  const handleToggleAutonomous = useCallback(() => {
-    ensureAudioUnlocked();
-    const state = activeStateRef.current;
-    const next = !Boolean(state.player.autonomous);
-    state.player.autonomous = next;
-    if (!next) {
-      state.player.autonomousStatus = undefined;
-      state.player.activeTask = null;
-      state.player.taskQueue = [];
-      state.player.path = [];
-      state.player.moving = false;
-    } else {
-      state.player.controlMode = "mouse";
-      state.player.autonomousStatus = "Looking around the farm";
-    }
-    if (!isVisitingRef.current) {
-      saveFarmToLocal(homeStateRef.current);
-    }
-    bumpHud();
-  }, [bumpHud, ensureAudioUnlocked]);
-
   // Initialize farm state, offline catch-up, URL ?visit param, and soundscape
   useEffect(() => {
     const now = Date.now();
     const loaded = loadFarmFromLocal();
     if (loaded) {
+      ensureFarmStateUpgraded(loaded);
       const summary = simulateOfflineElapsed(loaded, now);
       recomputeEnclosures(loaded);
       homeStateRef.current = loaded;
@@ -421,6 +508,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         summary.elapsedMs >= 60_000 &&
         (summary.cropsRipened > 0 ||
           summary.productsReady > 0 ||
+          summary.fishGrown > 0 ||
+          summary.babiesBorn > 0 ||
           summary.rainEvents > 0 ||
           summary.pestsArrived > 0 ||
           summary.animalsEscaped > 0 ||
@@ -441,7 +530,6 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     setReady(true);
     bumpHud();
 
-    // Support direct visit link (/?visit=id or /visit/[id])
     const params = new URLSearchParams(window.location.search);
     const visitParam = initialVisitId || params.get("visit");
     if (visitParam) {
@@ -486,53 +574,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     };
   }, [bumpHud]);
 
-  // Keyboard controls (WASD / Arrows + Space/E interact)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableTarget(e.target)) return;
-      ensureAudioUnlocked();
-
-      const key = e.key.toLowerCase();
-      if (key === "w" || e.key === "ArrowUp") keysRef.current.up = true;
-      else if (key === "s" || e.key === "ArrowDown") keysRef.current.down = true;
-      else if (key === "a" || e.key === "ArrowLeft") keysRef.current.left = true;
-      else if (key === "d" || e.key === "ArrowRight") keysRef.current.right = true;
-      else if (key === " " || key === "e") {
-        e.preventDefault();
-        const state = activeStateRef.current;
-        const target = findNearestInteractable(state);
-        if (target) {
-          const task = buildTaskForTool(target.x, target.z, target.animalId);
-          handleExecuteTask(task);
-          state.player.working = true;
-          state.player.workAnimTimer = 0.32;
-        }
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      const key = e.key.toLowerCase();
-      if (key === "w" || e.key === "ArrowUp") keysRef.current.up = false;
-      else if (key === "s" || e.key === "ArrowDown") keysRef.current.down = false;
-      else if (key === "a" || e.key === "ArrowLeft") keysRef.current.left = false;
-      else if (key === "d" || e.key === "ArrowRight") keysRef.current.right = false;
-    };
-
-    const onBlur = () => {
-      keysRef.current = { up: false, down: false, left: false, right: false };
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, [buildTaskForTool, ensureAudioUnlocked, handleExecuteTask]);
-
-  // Main 60fps simulation + player controller + ambient sound loop
+  // Main 60fps simulation + cooperative multi-farmer crew + ambient sound loop
   useEffect(() => {
     if (!ready) return;
 
@@ -547,12 +589,13 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       const nowMs = Date.now();
 
       const state = activeStateRef.current;
-      stepPlayerController(state, keysRef.current, dt, handleExecuteTask);
-      stepAutonomousFarmer(state, {
+      stepFarmersCrew(state, {
         preferredCropId: selectedCropRef.current,
+        preferredFishSpecies: selectedFishRef.current,
         isVisiting: isVisitingRef.current,
         nowMs,
         dtSeconds: dt,
+        onExecuteTask: handleExecuteTask,
       });
       tickSimulation(state, dt, nowMs);
 
@@ -596,11 +639,13 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         stateRef={activeStateRef}
         toolMode={toolMode}
         selectedCrop={selectedCrop}
+        selectedFish={selectedFish}
         selectedMachinery={selectedMachinery}
         isVisiting={isVisiting}
         hoveredTile={hoveredTile}
         onHoverTile={setHoveredTile}
         onTileClick={handleTileClick}
+        onRightClick={handleRightClick}
         onTileDragPaint={handleTileDragPaint}
         cameraResetSignal={cameraResetSignal}
         focusTargetSignal={focusTargetSignal}
@@ -612,6 +657,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onToolModeChange={setToolMode}
         selectedCrop={selectedCrop}
         onSelectedCropChange={setSelectedCrop}
+        selectedFish={selectedFish}
+        onSelectedFishChange={setSelectedFish}
         selectedMachinery={selectedMachinery}
         onSelectedMachineryChange={setSelectedMachinery}
         hoveredTile={hoveredTile}
@@ -627,8 +674,6 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onFocusCoord={handleFocusCoord}
         welcomeBack={welcomeBack}
         onDismissWelcomeBack={() => setWelcomeBack(null)}
-        autonomous={Boolean(activeStateRef.current.player.autonomous)}
-        onToggleAutonomous={handleToggleAutonomous}
       />
     </main>
   );

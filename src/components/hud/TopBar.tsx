@@ -1,5 +1,6 @@
 "use client";
 
+import { MAX_FARMERS } from "@/lib/catalog";
 import type { FarmState, PlayerAction, WeatherType } from "@/lib/types";
 import {
   CloudLightning,
@@ -8,13 +9,13 @@ import {
   House,
   Locate,
   PenLine,
-  Sparkles,
   Store,
   Sun,
   Tractor,
   Users,
   Volume2,
   VolumeX,
+  Wheat,
   Wind,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -44,8 +45,8 @@ export interface TopBarProps {
   onFocusCoord?: (x: number, z: number) => void;
   onReturnHome: () => void;
   onLeaveNote: () => void;
-  autonomous?: boolean;
-  onToggleAutonomous?: () => void;
+  onOpenFarmers: () => void;
+  onOpenFeed: () => void;
 }
 
 function clockParts(timeOfDay: number): { name: string; clock: string } {
@@ -101,8 +102,8 @@ export function TopBar({
   onFocusCoord,
   onReturnHome,
   onLeaveNote,
-  autonomous = false,
-  onToggleAutonomous,
+  onOpenFarmers,
+  onOpenFeed,
 }: TopBarProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.name);
@@ -115,6 +116,10 @@ export function TopBar({
   const alarm = escaped > 0 || gaps > 0;
   const secure = !alarm && state.enclosure.closedPenCount > 0 && damaged === 0;
   const ownerLabel = visitingFarmLabel?.trim() || "a neighbor";
+  const crewCount = state.farmers.length;
+  const crewLabel = crewCount === 1 ? "1 Farmer" : `${crewCount} Farmers`;
+  const feedCount = state.inventory.feed ?? 0;
+  const feedLow = feedCount <= 3;
 
   useEffect(() => {
     if (!editing) setDraft(state.name);
@@ -257,24 +262,31 @@ export function TopBar({
         </div>
 
         <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
-          <button
-            type="button"
-            className={
-              autonomous
-                ? "ink-btn inline-flex items-center gap-1.5 rounded-full bg-[var(--forest)] px-2.5 py-1 text-xs text-[var(--cream)]"
-                : chip
-            }
-            aria-pressed={autonomous}
-            title="Hand off controls — let the farmer tend the farm automatically (H)"
-            onClick={() => onToggleAutonomous?.()}
-          >
-            {autonomous ? (
-              <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-[var(--wheat)]" aria-hidden />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5" strokeWidth={2.25} />
-            )}
-            {autonomous ? "Hands-Off: ON" : "Hands-Off"}
-          </button>
+          {!isVisiting && (
+            <button
+              type="button"
+              className="ink-btn inline-flex items-center gap-1.5 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-xs"
+              onClick={onOpenFarmers}
+              title={crewCount < MAX_FARMERS ? "Open Farmhands and hire help" : "Your farm crew"}
+            >
+              <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
+              {crewLabel}
+              {crewCount < MAX_FARMERS && <span className="text-[10px] text-[var(--forest)]">+ Hire</span>}
+            </button>
+          )}
+          {!isVisiting && (
+            <button
+              type="button"
+              className={`ink-btn inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${
+                feedLow ? "bg-[#f6c453] text-[var(--ink)]" : "bg-[var(--cream)] text-[var(--ink)]"
+              }`}
+              onClick={onOpenFeed}
+              title="Buy or craft warehouse feed"
+            >
+              <Wheat className="h-3.5 w-3.5" strokeWidth={2.25} />
+              {feedCount} Feed
+            </button>
+          )}
           {!isVisiting && (
             <button type="button" className={chip} onClick={onOpenShop}>
               <Store className="h-3.5 w-3.5" strokeWidth={2.25} />

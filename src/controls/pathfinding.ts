@@ -11,6 +11,7 @@ const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "wild_tree",
   "rock",
   "windmill",
+  "warehouse",
   "sprinkler",
   "trough",
   "scarecrow",

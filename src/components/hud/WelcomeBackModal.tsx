@@ -47,6 +47,9 @@ export function WelcomeBackModal({ summary, onDismiss }: WelcomeBackModalProps) 
   if (summary.coinsFromWindmill > 0) {
     lines.push(`The windmill milled ${summary.coinsFromWindmill} coin${summary.coinsFromWindmill === 1 ? "" : "s"}.`);
   }
+  if ((summary.fishGrown ?? 0) > 0) {
+    lines.push(`${summary.fishGrown} pond fish grew full size while you were away!`);
+  }
 
   return (
     <div className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[rgba(73,51,43,0.32)] p-4">
@@ -66,8 +69,13 @@ export function WelcomeBackModal({ summary, onDismiss }: WelcomeBackModalProps) 
               <li key={line}>{line}</li>
             ))}
           </ul>
-        ) : (
+        ) : summary.babiesBorn > 0 ? null : (
           <p className="mt-3 text-sm">The meadow stayed peaceful while you were gone.</p>
+        )}
+        {summary.babiesBorn > 0 && (
+          <p className="mt-3 rounded-2xl bg-[var(--wheat)] px-3 py-2 text-sm text-[var(--ink)]">
+            {summary.babiesBorn} baby animal{summary.babiesBorn === 1 ? "" : "s"} born while you were away!
+          </p>
         )}
         {summary.animalsEscaped > 0 && (
           <p className="mt-3 rounded-2xl bg-[var(--terracotta)] px-3 py-2 text-sm text-[var(--cream)]">

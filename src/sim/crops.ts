@@ -1,9 +1,27 @@
-import type { CropId, FarmState, FarmTile, MachineryId, PestType, StructureType } from "../lib/types";
+import type { CropId, FarmState, FarmTile, MachineryId, PestType, StructureInstance, StructureType } from "../lib/types";
 import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG } from "../lib/catalog";
 import { clamp, createRng, hash32, isNightTime, isRainy } from "./weather";
 
 /** Moisture threshold above which soil counts as "watered". */
 export const WATERED_THRESHOLD = 0.35;
+
+/** Seconds for a fully-charged sprinkler (charge = 1) to run dry without a farmer opening its valve. */
+export const SPRINKLER_DRAIN_SECONDS = 300;
+/** Charge assumed for sprinklers placed before charge was tracked. */
+export const SPRINKLER_DEFAULT_CHARGE = 0.6;
+/** Below this charge an untended sprinkler stops misting. */
+export const SPRINKLER_MIN_CHARGE = 0.1;
+/** Radius of an operated (valve-boosted) sprinkler: 7×7. */
+export const SPRINKLER_BOOSTED_RADIUS = 3;
+/** Extra pest-guard radius while a farmer-tended eco-guardian is active. */
+export const GUARDIAN_BOOST_RADIUS = 2;
+export const WINDMILL_PASSIVE_GROWTH = 1.25;
+export const WINDMILL_ACTIVE_GROWTH = 1.35;
+
+/** True while a farmer-operated machine's boost window is running. */
+export function isMachineActive(s: StructureInstance | null | undefined, nowMs: number): boolean {
+  return !!s && typeof s.activeUntil === "number" && s.activeUntil > nowMs;
+}
 
 const LEAFY_CROPS: ReadonlySet<CropId> = new Set<CropId>([
   "turnip",
@@ -44,18 +62,71 @@ function radiusOf(id: MachineryId): number {
   return MACHINERY_CATALOG[id].radius;
 }
 
-/** Is a pest of `type` at (x,z) kept away by eco-friendly pest control? */
+/**
+ * Is a pest of `type` at (x,z) kept away by eco-friendly pest control?
+ * `boosted` holds eco-guardians a farmer recently tended (+2 radius).
+ */
 export function isPestGuarded(
   structures: Map<StructureType, Point[]>,
   type: PestType,
   x: number,
   z: number,
-  night: boolean
+  night: boolean,
+  boosted?: Map<StructureType, Point[]>
 ): boolean {
   const owlRadius = night ? radiusOf("owl_perch") : Math.ceil(radiusOf("owl_perch") * 0.6);
   if (withinRadius(structures.get("owl_perch"), x, z, owlRadius)) return true;
-  if (type === "crow") return withinRadius(structures.get("scarecrow"), x, z, radiusOf("scarecrow"));
-  return withinRadius(structures.get("ladybug_box"), x, z, radiusOf("ladybug_box"));
+  if (boosted && withinRadius(boosted.get("owl_perch"), x, z, owlRadius + GUARDIAN_BOOST_RADIUS)) return true;
+  const guard: MachineryId = type === "crow" ? "scarecrow" : "ladybug_box";
+  if (withinRadius(structures.get(guard), x, z, radiusOf(guard))) return true;
+  return !!boosted && withinRadius(boosted.get(guard), x, z, radiusOf(guard) + GUARDIAN_BOOST_RADIUS);
+}
+
+interface MachineContext {
+  /** Sprinklers currently misting, with their effective radius. */
+  sprinklers: Array<{ x: number; z: number; r: number }>;
+  activeWindmills: Point[];
+  boostedGuardians: Map<StructureType, Point[]>;
+}
+
+/** Drain sprinkler pressure and gather which machines are currently boosted. */
+function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: Set<string>): MachineContext {
+  const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map() };
+  for (const t of state.tiles) {
+    const s = t.structure;
+    if (!s || !unlocked.has(t.parcelId)) continue;
+    switch (s.type) {
+      case "sprinkler": {
+        const charge = Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
+        s.charge = charge;
+        if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
+        else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
+        break;
+      }
+      case "windmill":
+        if (isMachineActive(s, nowMs)) ctx.activeWindmills.push([t.x, t.z]);
+        break;
+      case "scarecrow":
+      case "ladybug_box":
+      case "owl_perch":
+        if (isMachineActive(s, nowMs)) {
+          const list = ctx.boostedGuardians.get(s.type) ?? [];
+          list.push([t.x, t.z]);
+          ctx.boostedGuardians.set(s.type, list);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return ctx;
+}
+
+function inSprinklerSpray(sprinklers: MachineContext["sprinklers"], x: number, z: number): boolean {
+  for (const sp of sprinklers) {
+    if (Math.abs(sp.x - x) <= sp.r && Math.abs(sp.z - z) <= sp.r) return true;
+  }
+  return false;
 }
 
 function choosePest(tile: FarmTile, rng: () => number): PestType | null {
@@ -86,8 +157,9 @@ export function tickCropsAndFlora(
   const clock = state.clock;
   const unlocked = new Set(state.unlockedParcels);
   const structures = collectStructures(state);
-  const sprinklers = structures.get("sprinkler");
   const windmills = structures.get("windmill");
+  const machines = prepareMachines(state, dt, nowMs, unlocked);
+  const boosted = machines.boostedGuardians;
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0xc0ffee));
   const night = isNightTime(clock.timeOfDay);
   const rainy = isRainy(clock.weather) || clock.rainIntensity > 0.15;
@@ -101,7 +173,6 @@ export function tickCropsAndFlora(
   if (clock.weather === "sunny") weatherMult = 1.15;
   else if (clock.weather === "rain") weatherMult = 1.1;
 
-  const sprinklerRadius = MACHINERY_CATALOG.sprinkler.radius;
   const windmillRadius = MACHINERY_CATALOG.windmill.radius;
 
   for (const tile of state.tiles) {
@@ -115,7 +186,7 @@ export function tickCropsAndFlora(
     let m = tile.moisture;
     if (clock.rainIntensity > 0.05) m += clock.rainIntensity * dt * 0.02;
     else m -= dryRate * dt;
-    if (sprinklers && withinRadius(sprinklers, tile.x, tile.z, sprinklerRadius) && m < 0.92) {
+    if (m < 0.92 && machines.sprinklers.length > 0 && inSprinklerSpray(machines.sprinklers, tile.x, tile.z)) {
       m = Math.min(0.92, m + dt * 0.06);
     }
 
@@ -148,7 +219,7 @@ export function tickCropsAndFlora(
       // Pests: eco-control clears them, otherwise they linger and slow growth.
       if (tile.pest) {
         const p = tile.pest;
-        if (isPestGuarded(structures, p.type, tile.x, tile.z, night)) {
+        if (isPestGuarded(structures, p.type, tile.x, tile.z, night, boosted)) {
           const owlBoost = withinRadius(structures.get("owl_perch"), tile.x, tile.z, radiusOf("owl_perch"));
           p.severity -= dt * (owlBoost && night ? 0.25 : 0.12);
           if (p.severity <= 0) {
@@ -162,7 +233,7 @@ export function tickCropsAndFlora(
         const chance = (dt / 5000) * (night ? 1.2 : 1);
         if (rng() < chance) {
           const type = choosePest(tile, rng);
-          if (type && !isPestGuarded(structures, type, tile.x, tile.z, night)) {
+          if (type && !isPestGuarded(structures, type, tile.x, tile.z, night, boosted)) {
             tile.pest = { type, spawnedAt: nowMs, severity: 0.25 };
             result.pestsArrived++;
           }
@@ -175,7 +246,8 @@ export function tickCropsAndFlora(
         let mult = m > WATERED_THRESHOLD ? 1.35 : 0.65;
         mult *= weatherMult;
         mult *= 1 + (PARCEL_CATALOG[tile.parcelId]?.growthBonus ?? 0);
-        if (windmills && withinRadius(windmills, tile.x, tile.z, windmillRadius)) mult *= 1.25;
+        if (withinRadius(machines.activeWindmills, tile.x, tile.z, windmillRadius)) mult *= WINDMILL_ACTIVE_GROWTH;
+        else if (windmills && withinRadius(windmills, tile.x, tile.z, windmillRadius)) mult *= WINDMILL_PASSIVE_GROWTH;
         if (tile.pest) mult *= 0.35;
         const prev = crop.growth;
         crop.growth = Math.min(1, prev + (dt / Math.max(1, duration)) * mult);

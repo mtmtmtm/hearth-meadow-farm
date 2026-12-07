@@ -1,32 +1,29 @@
 # Hearth Meadow — Organic Isometric Farm Simulation
 
-A cozy browser-based farm simulation built collaboratively by four providers (**Codex**, **Claude**, **Grok Build**, and **Antigravity**) in **Style B — Hand-Inked Cozy Indie** (2D illustrated billboard art living inside a sculpted 3D isometric Three.js world), ready to deploy on **Vercel**.
+A cozy browser-based **always-hands-off** planning farm simulation built collaboratively by four providers (**Codex**, **Claude**, **Grok Build**, and **Antigravity**) in **Style B — Hand-Inked Cozy Indie** (2D illustrated billboard art living inside a sculpted 3D isometric Three.js world), deployed live on **Vercel**.
 
 ## Highlights
 
-- **Dual Playable Controls**: Walk directly with **WASD / Arrow keys** (`Space` / `E` to interact), or **click / drag with the mouse** and watch your farmer pathfind organically and auto-work queued tasks.
-- **Living Crops & Orchards**: Till organic feathered soil beds, grow 10 vegetables, grains, and regrowing fruit trees (Turnips, Carrots, Wheat, Cabbage, Sunflowers, Tomatoes, Strawberries, Pumpkins, Apple & Peach Trees), harvest, and sell at the dynamic market.
-- **Animal Farm & Closed-Fence Enclosures**: Raise Cows, Sheep, Chickens, and Ducks. Build wooden fences and gates—if a pen isn't a complete closed loop (or a storm loosens a post / a gate is left open), animals organically spot the gap, wander out, and nibble crops until you herd them back with the bell and seal the pen.
-- **Machinery, Organic Pest Control & Farm Expansion**: Buy Brass Sprinklers, Hay & Water Troughs, Scarecrows, Ladybug Habitats, Barn Owl Perches, Timber Windmills, Post Lanterns, and a rideable Vintage Tractor. Unlock 4 neighboring biomes (*Duck Creek Meadow*, *Sunny Orchard Slope*, *Golden River Valley*, *Whispering Pines Pasture*).
-- **Continuous Offline Growth**: Close the browser and come back later—crops ripen, rain waters fields, sprinklers mist soil, animals produce milk/wool/eggs, and a **Welcome Back** summary greets you on return.
-- **Dynamic Weather & Day/Night Cycle**: Smooth sunrise, sunlit meadow, golden hour, lantern-lit starry nights with fireflies, gentle rain with duck puddles, and thunderstorms.
-- **Visit Other Players' Farms**: Stroll through 4 curated neighbor farms or publish a shareable farm URL to invite friends (supports Vercel KV / Upstash Redis via `KV_REST_API_URL` + `KV_REST_API_TOKEN`, with zero-config fallback).
+- **Always Hands-Off Planning & Blueprints**: Plan fields, seeds, pond fish, fences, gates, machinery, and demolitions by clicking or dragging—your farmers walk over via A* pathfinding to finish the build, then organically tend the rest of the farm on their own. Right-click (or `Esc`) to deselect; right-drag or WASD/Arrows to pan; scroll to zoom.
+- **Hire a Multi-Farmer Crew**: Hire up to 6 distinct farmhands (Rowan, Clara, Milo, Juniper, Pip, Bram) with individual scarf colors who cooperate without duplicating chores.
+- **Farm Warehouses & Physical Logistics**: Farmers physically haul harvested crops, netted fish, milk/wool/eggs, and milled Artisan Flour to the nearest **Farm Warehouse**, and fetch **Animal & Fish Feed** sacks from the Warehouse to refill Hay Troughs, feed hungry animals, and feed pond fish.
+- **Every Machine Functional & Farmer-Operated**:
+  - **Brass Sprinkler** (farmers prime pressure for boosted 7×7 watering mist)
+  - **Hay & Water Trough** (farmers haul feed from the Warehouse to keep it stocked)
+  - **Timber Windmill** (farmers haul Wheat from the Warehouse to grind prized Artisan Flour & boost nearby growth)
+  - **Vintage Tractor** (farmers board it to till & harvest 3-tile swaths)
+  - **Straw Scarecrow / Ladybug Habitat / Barn Owl Perch** (farmers tend them to widen pest protection)
+  - **Post Lantern** (farmers trim and light it at dusk for extra warm glow)
+- **Pond Fish Farming**: Stock **Golden Carp**, **Brook Trout**, and **Sunburst Koi** fry in ponds; fish swim, grow (including offline), benefit from warehouse feed, and are netted and carried to the Warehouse when mature.
+- **Living Animal Pens & Baby Animals**: Raise Cows, Sheep, Chickens, and Ducks. Enclose them in complete fence loops (gaps, open gates, or storm-loosened posts let animals escape until herded home). Happy mature pairs inside closed pens naturally give birth to growing calves, lambs, chicks, and ducklings!
+- **Continuous Offline Growth & Neighbor Visits**: Close the browser and return later to a **Welcome Back** report covering ripened crops, grown fish, newborn animals, rain, and windmill earnings. Visit 4 curated neighbor farms or share your own farm link.
 
-## Run Locally
+## Run Locally & Verify
 
 ```bash
 npm install
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000).
-
-## Verify & Deploy to Vercel
-
-```bash
 npm run typecheck
 npm run test:sim
 npm run build
+npm run dev
 ```
-
-Deploy directly with `vercel` or connect the repository in Vercel (Next.js App Router auto-detected). Optionally add `KV_REST_API_URL` and `KV_REST_API_TOKEN` for persistent cross-instance community farm sharing.

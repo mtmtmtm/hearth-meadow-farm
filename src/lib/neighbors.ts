@@ -1,6 +1,7 @@
 import {
   ANIMAL_NAMES,
   CROP_IDS,
+  FISH_SPECIES_LIST,
   HARVEST_ITEM_IDS,
   MACHINERY_IDS,
 } from "./catalog";
@@ -15,6 +16,7 @@ import {
   type CropId,
   type FarmState,
   type FarmTile,
+  type FishSpecies,
   type HarvestItemId,
   type MachineryId,
   type NeighborFarmSummary,
@@ -253,9 +255,26 @@ export function buildCuratedNeighborFarm(farmId: string, nowMs = Date.now()): Fa
     }
   }
 
-  // Place farmhouse barn & animal coop
+  // Place farmhouse barn, warehouse & animal coop
   tiles[tileIndex(17, 10)].structure = { type: "barn", placedAt: nowMs - 86400_000, variantSeed: 0.4 };
+  tiles[tileIndex(15, 11)].structure = { type: "warehouse", placedAt: nowMs - 86400_000, variantSeed: 0.5 };
   tiles[tileIndex(23, 16)].structure = { type: "coop", placedAt: nowMs - 86400_000, variantSeed: 0.7 };
+
+  // Stock a couple of pond fish in neighbor ponds so visiting feels extra lively!
+  tiles[tileIndex(22, 23)].fish = {
+    species: bp.id === "neighbor-sora-duck-creek" ? "koi" : "carp",
+    stockedAt: nowMs - 180_000,
+    growth: 0.85,
+    fedBoost: 0.6,
+    variantSeed: 0.31,
+  };
+  tiles[tileIndex(21, 23)].fish = {
+    species: "trout",
+    stockedAt: nowMs - 140_000,
+    growth: 0.55,
+    fedBoost: 0.4,
+    variantSeed: 0.77,
+  };
 
   for (const c of bp.crops) {
     const t = tiles[tileIndex(c.x, c.z)];
@@ -316,9 +335,13 @@ export function buildCuratedNeighborFarm(farmId: string, nowMs = Date.now()): Fa
     lastPetAt: 0,
     stateTimer: 2 + rand() * 3,
     variantSeed: rand(),
+    isBaby: bp.id === "neighbor-maren-orchard" && idx === 1,
+    maturity: bp.id === "neighbor-maren-orchard" && idx === 1 ? 0.35 : 1,
+    breedReadyAt: 0,
   }));
 
   const seeds = Object.fromEntries(CROP_IDS.map((id) => [id, 4])) as Record<CropId, number>;
+  const fishFry = Object.fromEntries(FISH_SPECIES_LIST.map((s) => [s, 2])) as Record<FishSpecies, number>;
   const harvest = Object.fromEntries(HARVEST_ITEM_IDS.map((id) => [id, 0])) as Record<
     HarvestItemId,
     number
@@ -344,6 +367,25 @@ export function buildCuratedNeighborFarm(farmId: string, nowMs = Date.now()): Fa
     unlockedParcels: [...bp.unlockedParcels],
     tiles,
     animals,
+    farmers: [
+      {
+        id: `${bp.id}-farmer-0`,
+        name: bp.ownerName,
+        accentColor: "#B84B3D",
+        x: 17,
+        z: 19,
+        facing: 1,
+        moving: false,
+        working: false,
+        workAnimTimer: 0,
+        ridingTractor: false,
+        activeTask: null,
+        path: [],
+        status: "Tending the farm",
+        restTimer: 0.4,
+      },
+    ],
+    plans: [],
     player: {
       x: 17,
       z: 19,
@@ -368,7 +410,7 @@ export function buildCuratedNeighborFarm(farmId: string, nowMs = Date.now()): Fa
       rainIntensity: bp.weather === "rain" ? 0.72 : 0,
       lightningFlash: 0,
     },
-    inventory: { seeds, harvest, machinery },
+    inventory: { seeds, fishFry, harvest, machinery, feed: 20 },
     market: {
       multipliers,
       featuredItem: "tomato",

@@ -23,7 +23,9 @@ registerHooks({
 });
 
 const engine: typeof import("../engine") = await import("../engine");
-const { applyPlayerAction, createInitialFarmState, recomputeEnclosures, simulateOfflineElapsed, tickSimulation } = engine;
+const { applyPlayerAction, createInitialFarmState, ensureFarmStateUpgraded, recomputeEnclosures, simulateOfflineElapsed, tickSimulation } = engine;
+const catalog: typeof import("../../lib/catalog") = await import("../../lib/catalog");
+const { BABY_GROW_SECONDS, FARMER_ROSTER, MAX_FARMERS } = catalog;
 const typesMod: typeof import("../../lib/types") = await import("../../lib/types");
 const { getTile } = typesMod;
 
@@ -112,12 +114,12 @@ test("starter homestead layout", () => {
   assert.ok(s.tiles.every((t) => Number.isFinite(t.elevation)));
 });
 
-test("closed starter pen encloses all 4 animals", () => {
+test("closed starter pen encloses all 5 animals", () => {
   const s = createInitialFarmState(T0);
   assert.ok(s.enclosure.closedPenCount >= 1);
   assert.equal(s.enclosure.totalPenTiles, 15, "4x4 interior minus the coop");
-  assert.deepEqual(s.animals.map((a) => a.name).sort(), ["Clover", "Ginger", "Puddle", "Woolly"]);
-  assert.deepEqual(s.animals.map((a) => a.species).sort(), ["chicken", "cow", "duck", "sheep"]);
+  assert.deepEqual(s.animals.map((a) => a.name).sort(), ["Clover", "Ginger", "Pippin", "Puddle", "Woolly"]);
+  assert.deepEqual(s.animals.map((a) => a.species).sort(), ["chicken", "cow", "duck", "sheep", "sheep"]);
   for (const a of s.animals) {
     assert.equal(a.enclosed, true, `${a.name} enclosed`);
     assert.ok(a.enclosureId !== null);
@@ -275,7 +277,8 @@ test("very long absence is capped at 72h and stays stable", () => {
   const s = createInitialFarmState(T0);
   s.coins = 5000;
   act(s, { type: "buy_machinery", machineryId: "windmill" });
-  act(s, { type: "place_machinery", x: 15, z: 11, machineryId: "windmill" });
+  // (15,11) is the starter Warehouse now; the windmill goes beside it.
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" }).ok);
   act(s, { type: "buy_machinery", machineryId: "trough" });
   act(s, { type: "place_machinery", x: 21, z: 17, machineryId: "trough" });
   const coins = s.coins;
@@ -399,14 +402,14 @@ test("buy & sell animals", () => {
   const r = act(s, { type: "buy_animal", species: "sheep" });
   assert.ok(r.ok, r.message);
   assert.equal(s.coins, 1000 - 145);
-  assert.equal(s.animals.length, 5);
-  const lamb = s.animals[4];
+  assert.equal(s.animals.length, 6);
+  const lamb = s.animals[5];
   assert.equal(lamb.enclosed, true, "new animal placed into the pen");
-  assert.ok(!["Woolly"].includes(lamb.name), "unique name");
+  assert.ok(!["Woolly", "Pippin"].includes(lamb.name), "unique name");
   const coins = s.coins;
   const sell = act(s, { type: "sell_animal", animalId: lamb.id });
   assert.ok(sell.ok);
-  assert.equal(s.animals.length, 4);
+  assert.equal(s.animals.length, 5);
   assert.ok(s.coins - coins >= Math.round(115 * 0.85) && s.coins - coins <= Math.round(115 * 1.15));
   const poor = createInitialFarmState(T0);
   assert.equal(act(poor, { type: "buy_animal", species: "cow" }).ok, true, "240 coins buys a cow (210)");
@@ -647,6 +650,841 @@ test("state round-trips through JSON", () => {
   const copy = JSON.parse(JSON.stringify(s)) as FarmState;
   tickSimulation(copy, 0.1, T0 + 5 * 60_000 + 100);
   simulateOfflineElapsed(copy, T0 + 15 * 60_000);
+  assertSane(copy);
+});
+
+/* ---------------------------------------------------------------- */
+console.log("\nFarm crew & save upgrades");
+test("starter farm: one farmer (Rowan), no plans, hands-off, 2 breed-ready sheep", () => {
+  const s = createInitialFarmState(T0);
+  assert.equal(s.farmers.length, 1);
+  assert.equal(s.farmers[0].name, "Rowan");
+  assert.equal(s.farmers[0].accentColor, FARMER_ROSTER[0].accentColor);
+  assert.equal(s.farmers[0].x, 16.5);
+  assert.equal(s.farmers[0].z, 17.5);
+  assert.equal(s.farmers[0].status, "Tending the farm");
+  assert.equal(s.plans.length, 0);
+  assert.equal(s.player.autonomous, true);
+  const sheep = s.animals.filter((a) => a.species === "sheep");
+  assert.deepEqual(sheep.map((a) => a.name).sort(), ["Pippin", "Woolly"]);
+  for (const a of sheep) {
+    assert.equal(a.isBaby, false);
+    assert.equal(a.maturity, 1);
+    assert.ok((a.breedReadyAt ?? 0) <= T0, `${a.name} ready to breed`);
+    assert.ok(a.enclosed && a.enclosureId === sheep[0].enclosureId);
+  }
+});
+
+test("ensureFarmStateUpgraded migrates an older save", () => {
+  const s = createInitialFarmState(T0);
+  const old = JSON.parse(JSON.stringify(s)) as Record<string, unknown> & FarmState;
+  delete (old as Partial<FarmState>).farmers;
+  delete (old as Partial<FarmState>).plans;
+  old.player.x = 13.5;
+  for (const a of old.animals) {
+    delete a.isBaby;
+    delete a.maturity;
+  }
+  ensureFarmStateUpgraded(old);
+  assert.deepEqual(old.plans, []);
+  assert.equal(old.farmers.length, 1);
+  assert.equal(old.farmers[0].name, "Rowan");
+  assert.equal(old.farmers[0].accentColor, "#B84B3D");
+  assert.equal(old.farmers[0].x, 13.5, "seeded from player position");
+  assert.ok(old.animals.every((a) => a.isBaby === false && a.maturity === 1));
+  // A tick on a legacy save also upgrades it.
+  const legacy = JSON.parse(JSON.stringify(s)) as FarmState;
+  delete (legacy as Partial<FarmState>).farmers;
+  tickSimulation(legacy, 0.1, T0 + 100);
+  assert.equal(legacy.farmers.length, 1);
+});
+
+test("hire_farmer grows the crew, costs coins, respects MAX_FARMERS", () => {
+  const poor = createInitialFarmState(T0);
+  poor.coins = 50;
+  assert.equal(act(poor, { type: "hire_farmer" }).ok, false, "can't afford Clara");
+  assert.equal(poor.farmers.length, 1);
+
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const r = act(s, { type: "hire_farmer" });
+  assert.ok(r.ok, r.message);
+  assert.equal(r.sound, "expand");
+  assert.equal(r.coinsDelta, -FARMER_ROSTER[1].hireCost);
+  assert.equal(s.coins, 5000 - FARMER_ROSTER[1].hireCost);
+  assert.equal(s.farmers.length, 2);
+  const clara = s.farmers[1];
+  assert.equal(clara.name, "Clara");
+  assert.equal(clara.accentColor, FARMER_ROSTER[1].accentColor);
+  assert.ok(Math.hypot(clara.x - 17.5, clara.z - 12.5) < 2, "spawned by the barn footpath");
+  const t = getTile(s, Math.floor(clara.x), Math.floor(clara.z))!;
+  assert.ok(t.ground !== "water" && !t.structure, "spawned on walkable ground");
+  assert.ok(s.recentEvents.some((e) => e.text === "Clara joined your farm crew!"));
+  while (s.farmers.length < MAX_FARMERS) assert.ok(act(s, { type: "hire_farmer" }).ok);
+  assert.equal(new Set(s.farmers.map((f) => f.id)).size, MAX_FARMERS, "unique farmer ids");
+  const coins = s.coins;
+  const full = act(s, { type: "hire_farmer" });
+  assert.equal(full.ok, false);
+  assert.equal(full.message, "Your farm crew is full!");
+  assert.equal(s.coins, coins);
+});
+
+test("toggle_tractor syncs the head farmer and player", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  act(s, { type: "buy_machinery", machineryId: "tractor" });
+  assert.ok(act(s, { type: "toggle_tractor" }).ok);
+  assert.equal(s.farmers[0].ridingTractor, true);
+  assert.equal(s.player.ridingTractor, true);
+  assert.ok(act(s, { type: "toggle_tractor" }).ok);
+  assert.equal(s.farmers[0].ridingTractor, false);
+  assert.equal(s.player.ridingTractor, false);
+});
+
+/* ---------------------------------------------------------------- */
+console.log("\nBlueprint plans & demolish");
+test("add_plans dedupes by tile and skips water / locked land", () => {
+  const s = createInitialFarmState(T0);
+  const r = act(s, {
+    type: "add_plans",
+    plans: [
+      { kind: "till", x: 10, z: 21 },
+      { kind: "till", x: 11, z: 21 },
+      { kind: "till", x: 22, z: 23 }, // pond
+      { kind: "till", x: 20, z: 30 }, // locked valley
+      { kind: "till", x: -1, z: 4 }, // off the map
+    ],
+  });
+  assert.ok(r.ok, r.message);
+  assert.equal(s.plans.length, 2);
+  for (const p of s.plans) {
+    assert.ok(p.id);
+    assert.equal(p.createdAt, T0);
+    assert.equal(p.claimedByFarmerId, null);
+  }
+  const replaced = act(s, { type: "add_plans", plans: [{ kind: "plant", x: 10, z: 21, cropId: "carrot" }] });
+  assert.ok(replaced.ok);
+  assert.equal(s.plans.length, 2, "replaces instead of stacking");
+  const p = s.plans.find((q) => q.x === 10 && q.z === 21)!;
+  assert.equal(p.kind, "plant");
+  assert.equal(p.cropId, "carrot");
+  assert.equal(new Set(s.plans.map((q) => q.id)).size, 2, "unique ids");
+  assert.equal(act(s, { type: "add_plans", plans: [{ kind: "till", x: 22, z: 23 }] }).ok, false, "only invalid tiles");
+});
+
+test("demolish plans: cancel unbuilt plans, skip empty tiles & barn/coop", () => {
+  const s = createInitialFarmState(T0);
+  act(s, { type: "add_plans", plans: [{ kind: "fence", x: 12, z: 26 }] });
+  const cancel = act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 12, z: 26 }] });
+  assert.ok(cancel.ok, cancel.message);
+  assert.equal(s.plans.length, 0, "demolish over an unbuilt plan cancels it");
+
+  assert.equal(act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 12, z: 24 }] }).ok, false, "plain grass");
+  assert.equal(act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 17, z: 10 }] }).ok, false, "barn");
+  assert.equal(act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 23, z: 16 }] }).ok, false, "coop");
+  assert.equal(s.plans.length, 0);
+
+  const ok = act(s, {
+    type: "add_plans",
+    plans: [
+      { kind: "demolish", x: 19, z: 17 }, // fence
+      { kind: "demolish", x: 13, z: 16 }, // tilled soil
+      { kind: "demolish", x: 11, z: 13 }, // turnip
+      { kind: "demolish", x: 16, z: 15 }, // lantern
+    ],
+  });
+  assert.ok(ok.ok);
+  assert.equal(s.plans.length, 4);
+  assert.ok(s.plans.every((p) => p.kind === "demolish"));
+});
+
+test("cancel_plan & clear_all_plans release farmer tasks", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  act(s, { type: "hire_farmer" });
+  act(s, {
+    type: "add_plans",
+    plans: [
+      { kind: "till", x: 10, z: 21 },
+      { kind: "till", x: 11, z: 21 },
+      { kind: "water", x: 13, z: 16 },
+    ],
+  });
+  const [p1, p2] = s.plans;
+  s.farmers[0].activeTask = { id: "t1", kind: "till", tx: p1.x, tz: p1.z, planId: p1.id };
+  s.farmers[0].path = [{ x: 10.5, z: 21.5 }];
+  s.farmers[1].activeTask = { id: "t2", kind: "till", tx: p2.x, tz: p2.z, planId: p2.id };
+  s.player.activeTask = { id: "t1", kind: "till", tx: p1.x, tz: p1.z, planId: p1.id };
+
+  const c = act(s, { type: "cancel_plan", x: 10, z: 21 });
+  assert.ok(c.ok);
+  assert.equal(s.plans.length, 2);
+  assert.equal(s.farmers[0].activeTask, null);
+  assert.deepEqual(s.farmers[0].path, []);
+  assert.equal(s.player.activeTask, null);
+  assert.equal(s.farmers[1].activeTask?.planId, p2.id, "other farmer keeps working");
+  assert.equal(act(s, { type: "cancel_plan", x: 10, z: 21 }).ok, false, "nothing left there");
+
+  const clr = act(s, { type: "clear_all_plans" });
+  assert.ok(clr.ok);
+  assert.equal(s.plans.length, 0);
+  assert.equal(s.farmers[1].activeTask, null);
+});
+
+test("demolish: fences/machinery removed & refunded, soil back to meadow, barn/coop protected", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  assert.equal(act(s, { type: "demolish", x: 17, z: 10 }).message, "The farmhouse and coop stay put.");
+  assert.equal(act(s, { type: "demolish", x: 23, z: 16 }).ok, false);
+  assert.equal(getTile(s, 17, 10)!.structure!.type, "barn");
+  assert.equal(getTile(s, 23, 16)!.structure!.type, "coop");
+
+  const f = act(s, { type: "demolish", x: 19, z: 17 });
+  assert.ok(f.ok);
+  assert.equal(f.sound, "fence");
+  assert.equal(getTile(s, 19, 17)!.structure, null);
+  assert.equal(s.enclosure.closedPenCount, 0, "pen recomputed: now open");
+
+  act(s, { type: "buy_machinery", machineryId: "sprinkler" });
+  act(s, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" });
+  assert.equal(s.inventory.machinery.sprinkler, 0);
+  const m = act(s, { type: "demolish", x: 15, z: 16 });
+  assert.ok(m.ok);
+  assert.equal(getTile(s, 15, 16)!.structure, null);
+  assert.equal(s.inventory.machinery.sprinkler, 1, "machinery refunded to storage");
+  assert.equal(act(s, { type: "demolish", x: 16, z: 15 }).ok, true, "starter lantern too");
+  assert.equal(s.inventory.machinery.lantern, 1);
+
+  const soil = getTile(s, 13, 16)!;
+  const d = act(s, { type: "demolish", x: 13, z: 16 });
+  assert.ok(d.ok);
+  assert.equal(d.sound, "till");
+  assert.equal(d.message, "Cleared plot back to meadow.");
+  assert.equal(soil.ground, "grass");
+  assert.equal(soil.moisture, 0.25);
+
+  const crop = getTile(s, 11, 13)!;
+  crop.pest = { type: "aphids", spawnedAt: T0, severity: 0.3 };
+  assert.ok(act(s, { type: "demolish", x: 11, z: 13 }).ok);
+  assert.equal(crop.crop, null);
+  assert.equal(crop.pest, null);
+  assert.equal(crop.ground, "grass");
+
+  assert.equal(act(s, { type: "demolish", x: 12, z: 24 }).message, "Nothing to demolish here.");
+  assert.equal(act(s, { type: "demolish", x: 20, z: 30 }).ok, false, "locked land");
+});
+
+/* ---------------------------------------------------------------- */
+console.log("\nAnimal births & babies");
+test("happy pen-mates welcome a newborn baby that grows up", () => {
+  const s = createInitialFarmState(T0);
+  let now = T0;
+  let baby: AnimalInstance | undefined;
+  for (let i = 0; i < 30 * 60 && !baby; i++) {
+    now += 1000;
+    tickSimulation(s, 1, now);
+    baby = s.animals.find((a) => a.isBaby);
+  }
+  assert.ok(baby, "a baby was born within 30 minutes of live play");
+  console.log(`    ${baby.name} the ${baby.species} born after ${Math.round((now - T0) / 1000)}s`);
+  assert.equal(baby.species, "sheep", "only the sheep have a breeding pair");
+  assert.ok(baby.maturity! < 1);
+  assert.equal(baby.enclosed, true);
+  assert.equal(baby.productReady, false);
+  assert.ok(insidePen(baby), "born inside the pen");
+  assert.ok(!["Woolly", "Pippin"].includes(baby.name), "fresh name");
+  assert.ok(s.recentEvents.some((e) => e.tone === "success" && e.text.includes(`newborn lamb named ${baby!.name}`)));
+  const parents = s.animals.filter((a) => a.species === "sheep" && !a.isBaby);
+  assert.ok(parents.every((p) => (p.breedReadyAt ?? 0) >= now + 300_000), "parents rest before breeding again");
+
+  // Babies never produce while growing.
+  now = runFor(s, 60, now, 0.5);
+  assert.equal(baby.productProgress, 0);
+  assert.ok(baby.maturity! > 0 && baby.maturity! < 1);
+  assertSane(s);
+
+  const summary = simulateOfflineElapsed(s, now + (BABY_GROW_SECONDS.sheep + 60) * 1000);
+  assert.equal(baby.isBaby, false, "grew up");
+  assert.equal(baby.maturity, 1);
+  assert.ok((baby.breedReadyAt ?? 0) > now, "young adult waits before breeding");
+  assert.equal(s.animals.length, 6, "pen capacity respected (15 tiles -> max 6 residents)");
+  assert.equal(summary.babiesBorn, 0, "no extra births past pen capacity");
+  assertSane(s);
+});
+
+test("offline catch-up reports babiesBorn", () => {
+  const s = createInitialFarmState(T0);
+  const summary = simulateOfflineElapsed(s, T0 + 25 * 60_000);
+  assert.ok(summary.babiesBorn >= 1, `babiesBorn=${summary.babiesBorn}`);
+  assert.equal(s.animals.length, 5 + summary.babiesBorn);
+  const babies = s.animals.filter((a) => a.id.startsWith("animal-baby"));
+  assert.equal(babies.length, summary.babiesBorn);
+  assertSane(s);
+});
+
+test("no births without a ready pair, on cooldown, in a full pen, or outside a closed pen", () => {
+  const solo = createInitialFarmState(T0);
+  solo.animals = solo.animals.filter((a) => a.name !== "Pippin");
+  assert.equal(simulateOfflineElapsed(solo, T0 + 30 * 60_000).babiesBorn, 0, "a lone sheep can't breed");
+
+  const cooling = createInitialFarmState(T0);
+  for (const a of cooling.animals) a.breedReadyAt = T0 + 3600_000;
+  assert.equal(simulateOfflineElapsed(cooling, T0 + 30 * 60_000).babiesBorn, 0, "cooldown respected");
+
+  const full = createInitialFarmState(T0);
+  assert.ok(act(full, { type: "buy_animal", species: "chicken" }).ok);
+  assert.equal(full.animals.length, 6);
+  assert.equal(simulateOfflineElapsed(full, T0 + 30 * 60_000).babiesBorn, 0, "pen at capacity");
+
+  const open = createInitialFarmState(T0);
+  act(open, { type: "toggle_gate", x: 21, z: 20 });
+  assert.equal(simulateOfflineElapsed(open, T0 + 10 * 60_000).babiesBorn, 0, "no births outside a closed pen");
+});
+
+/* ---------------------------------------------------------------- */
+const fishMod: typeof import("../fish") = await import("../fish");
+const cropsMod: typeof import("../crops") = await import("../crops");
+const enclosureMod: typeof import("../enclosure") = await import("../enclosure");
+const { FEED_BUNDLE_COST, FEED_BUNDLE_SIZE, FISH_CATALOG } = catalog;
+const ROWAN = "farmer-rowan";
+
+function rowan(s: FarmState) {
+  return s.farmers.find((f) => f.id === ROWAN)!;
+}
+
+console.log("\nPond fish farming");
+test("starter farm: Warehouse, stocked trough, pond fish, fry & feed", () => {
+  const s = createInitialFarmState(T0);
+  const wh = getTile(s, 15, 11)!;
+  assert.equal(wh.structure?.type, "warehouse");
+  assert.equal(wh.structure?.placedAt, T0 - 86_400_000);
+  assert.ok(enclosureMod.isAnimalBarrier(wh), "warehouse walls block animals");
+  assert.equal(wh.enclosureId, null);
+  const trough = getTile(s, 20, 16)!.structure!;
+  assert.equal(trough.type, "trough");
+  assert.equal(trough.feedLevel, 0.55);
+  assert.equal(getTile(s, 20, 16)!.enclosureId, s.animals[0].enclosureId, "trough sits inside the starter pen");
+  const carp = getTile(s, 22, 23)!.fish!;
+  const trout = getTile(s, 21, 23)!.fish!;
+  assert.deepEqual([carp.species, carp.growth, trout.species, trout.growth], ["carp", 0.72, "trout", 0.35]);
+  assert.deepEqual(s.inventory.fishFry, { carp: 3, trout: 1, koi: 0 });
+  assert.equal(s.inventory.feed, 24);
+  for (const id of ["carp", "trout", "koi", "flour"] as const) {
+    assert.equal(s.inventory.harvest[id], 0);
+    assert.equal(typeof s.market.multipliers[id], "number");
+  }
+  assert.equal(s.inventory.machinery.warehouse, 0);
+});
+
+test("buy fry -> stock pond -> feed from Warehouse -> net -> carry -> deposit", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 1000;
+  const buy = act(s, { type: "buy_fish_fry", species: "koi", quantity: 2 });
+  assert.ok(buy.ok, buy.message);
+  assert.equal(buy.coinsDelta, -2 * FISH_CATALOG.koi.fryCost);
+  assert.equal(s.coins, 1000 - 2 * FISH_CATALOG.koi.fryCost);
+  assert.equal(s.inventory.fishFry.koi, 2);
+  assert.equal(act(s, { type: "buy_fish_fry", species: "koi", quantity: 0 }).ok, false);
+  const poor = createInitialFarmState(T0);
+  poor.coins = 10;
+  assert.equal(act(poor, { type: "buy_fish_fry", species: "koi", quantity: 1 }).ok, false, "can't afford");
+
+  const st = act(s, { type: "stock_fish", x: 23, z: 24, species: "koi" });
+  assert.ok(st.ok, st.message);
+  assert.equal(st.sound, "water");
+  assert.equal(s.inventory.fishFry.koi, 1);
+  const koi = getTile(s, 23, 24)!.fish!;
+  assert.deepEqual([koi.species, koi.stockedAt, koi.growth, koi.fedBoost], ["koi", T0, 0.05, 0.4]);
+  assert.equal(act(s, { type: "stock_fish", x: 23, z: 24, species: "koi" }).ok, false, "already stocked");
+  assert.equal(act(s, { type: "stock_fish", x: 12, z: 24, species: "koi" }).ok, false, "dry land");
+  assert.equal(act(s, { type: "stock_fish", x: 30, z: 17, species: "koi" }).ok, false, "locked creek");
+  assert.ok(act(s, { type: "stock_fish", x: 21, z: 22, species: "trout" }).ok);
+  assert.equal(act(s, { type: "stock_fish", x: 22, z: 22, species: "trout" }).ok, false, "out of trout fry");
+
+  // Farmer hauls a feed sack from the Warehouse to the pond.
+  const f = rowan(s);
+  const pick = act(s, { type: "pickup_feed", farmerId: ROWAN });
+  assert.ok(pick.ok);
+  assert.equal(pick.sound, "plant");
+  assert.equal(s.inventory.feed, 23);
+  assert.deepEqual(f.carrying, { kind: "feed", quantity: 1 });
+  const fed = act(s, { type: "feed_fish", x: 23, z: 24, farmerId: ROWAN });
+  assert.ok(fed.ok);
+  assert.equal(fed.sound, "water");
+  assert.equal(koi.fedBoost, 1);
+  assert.equal(f.carrying, null, "sack used up");
+  assert.equal(s.inventory.feed, 23, "carried sack, not stock");
+  assert.equal(act(s, { type: "feed_fish", x: 12, z: 24 }).ok, false, "no fish there");
+
+  // Fed fish grow faster than unfed fish.
+  const unfed = getTile(s, 21, 22)!.fish!;
+  unfed.fedBoost = 0;
+  const k0 = koi.growth;
+  const u0 = unfed.growth;
+  runFor(s, 10, T0, 0.5);
+  const kd = (koi.growth - k0) * FISH_CATALOG.koi.growSeconds;
+  const ud = (unfed.growth - u0) * FISH_CATALOG.trout.growSeconds;
+  assert.ok(kd > ud * 1.4, `fed ${kd.toFixed(3)} vs unfed ${ud.toFixed(3)}`);
+  assert.ok(koi.fedBoost < 1 && koi.fedBoost > 0.9, "fed boost slowly fades");
+
+  assert.equal(act(s, { type: "harvest_fish", x: 23, z: 24, farmerId: ROWAN }).ok, false, "not grown yet");
+  koi.growth = 1;
+  const harvested = s.stats.totalHarvested;
+  const net = act(s, { type: "harvest_fish", x: 23, z: 24, farmerId: ROWAN });
+  assert.ok(net.ok, net.message);
+  assert.equal(net.sound, "harvest");
+  assert.equal(getTile(s, 23, 24)!.fish, null);
+  // Re-read through rowan(): strict asserts above narrowed `f.carrying` to null.
+  const cargo = rowan(s).carrying;
+  const carried = cargo?.kind === "harvest" ? cargo : null;
+  assert.ok(carried && carried.itemId === "koi" && carried.quantity >= 1 && carried.quantity <= 2);
+  assert.equal(s.inventory.harvest.koi, 0, "still in the farmer's arms");
+  assert.equal(s.stats.totalHarvested, harvested + carried!.quantity);
+
+  const dep = act(s, { type: "deposit_warehouse", farmerId: ROWAN });
+  assert.ok(dep.ok);
+  assert.equal(dep.sound, "coin");
+  assert.equal(dep.message, `Rowan stored ${carried!.quantity} Sunburst Koi in the Warehouse.`);
+  assert.equal(s.inventory.harvest.koi, carried!.quantity);
+  assert.equal(f.carrying, null);
+  assert.equal(act(s, { type: "deposit_warehouse", farmerId: ROWAN }).ok, false, "empty hands");
+  assert.equal(act(s, { type: "deposit_warehouse", farmerId: "nobody" }).ok, false);
+
+  // Without a farmer the catch goes straight to the Warehouse.
+  getTile(s, 22, 23)!.fish!.growth = 1;
+  assert.ok(act(s, { type: "harvest_fish", x: 22, z: 23 }).ok);
+  assert.ok(s.inventory.harvest.carp >= 1);
+  const sale = act(s, { type: "sell_all_harvest" });
+  assert.ok(sale.ok, "fish sell at market");
+});
+
+test("rain speeds pond fish growth (x1.25), storm x1.15, capped at 1", () => {
+  const mk = (weather: "sunny" | "rain" | "storm") => {
+    const s = createInitialFarmState(T0);
+    s.clock.weather = weather;
+    const fish = getTile(s, 21, 23)!.fish!;
+    fish.fedBoost = 0;
+    fish.growth = 0.1;
+    fishMod.tickPondFish(s, 10, T0);
+    return fish.growth - 0.1;
+  };
+  const sunny = mk("sunny");
+  assert.ok(Math.abs(sunny - 10 / FISH_CATALOG.trout.growSeconds) < 1e-9);
+  assert.ok(Math.abs(mk("rain") / sunny - 1.25) < 1e-9);
+  assert.ok(Math.abs(mk("storm") / sunny - 1.15) < 1e-9);
+  const s = createInitialFarmState(T0);
+  const r = fishMod.tickPondFish(s, 10_000, T0);
+  assert.equal(r.fishGrown, 2);
+  assert.equal(getTile(s, 22, 23)!.fish!.growth, 1);
+  assert.equal(fishMod.tickPondFish(s, 10, T0).fishGrown, 0, "already mature fish aren't recounted");
+});
+
+test("pond fish grow live and offline (WelcomeBackSummary.fishGrown)", () => {
+  const live = createInitialFarmState(T0);
+  runFor(live, 60, T0, 0.5);
+  assert.equal(getTile(live, 22, 23)!.fish!.growth, 1, "carp matured within a minute");
+  assert.ok(getTile(live, 21, 23)!.fish!.growth < 1, "trout still growing");
+
+  const s = createInitialFarmState(T0);
+  const summary = simulateOfflineElapsed(s, T0 + 20 * 60_000);
+  assert.equal(summary.fishGrown, 2, JSON.stringify(summary));
+  assert.equal(getTile(s, 21, 23)!.fish!.growth, 1);
+  const none = simulateOfflineElapsed(s, T0 + 30 * 60_000);
+  assert.equal(none.fishGrown, 0);
+  assertSane(s);
+});
+
+/* ---------------------------------------------------------------- */
+console.log("\nWarehouse logistics");
+test("farmer harvests go into their arms; deposit stores them; nothing is lost", () => {
+  const s = createInitialFarmState(T0);
+  const f = rowan(s);
+  assert.equal(f.carrying ?? null, null);
+  const h1 = act(s, { type: "harvest", x: 11, z: 13, farmerId: ROWAN });
+  assert.ok(h1.ok, h1.message);
+  assert.match(h1.message ?? "", /Rowan is carrying it to the Warehouse/);
+  assert.equal(s.inventory.harvest.turnip, 0, "not stored yet");
+  assert.equal(f.carrying?.kind, "harvest");
+  const q1 = f.carrying!.quantity;
+  act(s, { type: "harvest", x: 12, z: 13, farmerId: ROWAN }); // another turnip stacks
+  assert.equal(f.carrying!.kind === "harvest" && f.carrying!.itemId, "turnip");
+  const turnips = f.carrying!.quantity;
+  assert.ok(turnips > q1);
+  act(s, { type: "harvest", x: 13, z: 13, farmerId: ROWAN }); // carrot: turnips dropped in stock first
+  assert.equal(s.inventory.harvest.turnip, turnips);
+  assert.equal(f.carrying!.kind === "harvest" && f.carrying!.itemId, "carrot");
+  const dep = act(s, { type: "deposit_warehouse", farmerId: ROWAN });
+  assert.ok(dep.ok);
+  assert.match(dep.message ?? "", /^Rowan stored \d Honey Carrot in the Warehouse\.$/);
+  assert.equal(s.inventory.harvest.turnip + s.inventory.harvest.carrot, s.stats.totalHarvested, "every item accounted for");
+
+  // Unknown farmer id => legacy direct-to-Warehouse behaviour.
+  assert.ok(act(s, { type: "harvest", x: 14, z: 13, farmerId: "ghost" }).ok);
+  assert.equal(f.carrying, null);
+  assert.equal(s.inventory.harvest.turnip + s.inventory.harvest.carrot, s.stats.totalHarvested);
+
+  // A farmer hauling feed sends fresh produce straight to stock and keeps the sack.
+  act(s, { type: "pickup_feed", farmerId: ROWAN });
+  s.inventory.harvest.apple_tree = 0;
+  assert.ok(act(s, { type: "harvest", x: 11, z: 11, farmerId: ROWAN }).ok);
+  assert.deepEqual(f.carrying, { kind: "feed", quantity: 1 });
+  assert.ok(s.inventory.harvest.apple_tree >= 2);
+});
+
+test("animal products ride in the farmer's arms to the Warehouse", () => {
+  const s = createInitialFarmState(T0);
+  const f = rowan(s);
+  const cow = s.animals.find((a) => a.species === "cow")!;
+  const sheep = s.animals.find((a) => a.species === "sheep")!;
+  cow.productReady = true;
+  sheep.productReady = true;
+  const r = act(s, { type: "interact_animal", animalId: cow.id, farmerId: ROWAN });
+  assert.ok(r.ok);
+  assert.deepEqual(f.carrying, { kind: "harvest", itemId: "milk", quantity: 1 });
+  assert.equal(s.inventory.harvest.milk, 0);
+  assert.equal(s.stats.animalsCollected, 1);
+  act(s, { type: "interact_animal", animalId: sheep.id, farmerId: ROWAN });
+  assert.equal(s.inventory.harvest.milk, 1, "milk dropped off before carrying wool");
+  assert.deepEqual(f.carrying, { kind: "harvest", itemId: "wool", quantity: 1 });
+  assert.ok(act(s, { type: "operate_machine", x: 15, z: 11, farmerId: ROWAN }).ok, "warehouse accepts deposits");
+  assert.equal(s.inventory.harvest.wool, 1);
+  assert.equal(f.carrying, null);
+});
+
+test("pickup_feed -> fill_trough / feed_animal; out of feed fails cleanly", () => {
+  const s = createInitialFarmState(T0);
+  const f = rowan(s);
+  const trough = getTile(s, 20, 16)!.structure!;
+  const hen = s.animals.find((a) => a.species === "chicken")!;
+  hen.happiness = 50;
+  assert.ok(act(s, { type: "pickup_feed", farmerId: ROWAN }).ok);
+  const again = act(s, { type: "pickup_feed", farmerId: ROWAN });
+  assert.ok(again.ok, "already holding a sack");
+  assert.equal(s.inventory.feed, 23, "only one sack taken");
+  const fill = act(s, { type: "fill_trough", x: 20, z: 16, farmerId: ROWAN });
+  assert.ok(fill.ok);
+  assert.equal(fill.message, "Refilled the Hay & Water Trough!");
+  assert.equal(fill.sound, "plant");
+  assert.equal(trough.feedLevel, 1);
+  assert.equal(trough.lastOperatedAt, T0);
+  assert.equal(trough.activeUntil, T0 + 240_000);
+  assert.equal(f.carrying, null);
+  assert.equal(s.inventory.feed, 23);
+  assert.ok(hen.happiness > 50, "nearby animals perk up");
+  assert.ok(act(s, { type: "fill_trough", x: 20, z: 16 }).ok, "direct fill uses Warehouse stock");
+  assert.equal(s.inventory.feed, 22);
+  assert.equal(act(s, { type: "fill_trough", x: 12, z: 24 }).ok, false, "no trough there");
+  assert.ok(act(s, { type: "operate_machine", x: 20, z: 16 }).ok, "operating a trough refills it");
+  assert.equal(s.inventory.feed, 21);
+
+  const cow = s.animals.find((a) => a.species === "cow")!;
+  cow.hunger = 20;
+  cow.happiness = 50;
+  act(s, { type: "pickup_feed", farmerId: ROWAN });
+  const feed = act(s, { type: "feed_animal", animalId: cow.id, farmerId: ROWAN });
+  assert.ok(feed.ok);
+  assert.equal(feed.sound, "cow");
+  assert.equal(cow.hunger, 100);
+  assert.equal(cow.happiness, 60);
+  assert.equal(f.carrying, null);
+  assert.equal(s.inventory.feed, 20);
+  assert.equal(act(s, { type: "feed_animal", animalId: "nope" }).ok, false);
+
+  s.inventory.feed = 0;
+  assert.equal(act(s, { type: "pickup_feed", farmerId: ROWAN }).ok, false);
+  assert.equal(act(s, { type: "fill_trough", x: 20, z: 16, farmerId: ROWAN }).ok, false);
+  assert.equal(act(s, { type: "feed_animal", animalId: cow.id }).ok, false);
+  assert.equal(act(s, { type: "feed_fish", x: 22, z: 23 }).ok, false);
+  assert.equal(s.inventory.feed, 0);
+});
+
+test("buy_feed bundles, craft_feed from crops", () => {
+  const s = createInitialFarmState(T0);
+  const b = act(s, { type: "buy_feed", quantity: 2 });
+  assert.ok(b.ok);
+  assert.equal(s.inventory.feed, 24 + 2 * FEED_BUNDLE_SIZE);
+  assert.equal(s.coins, 240 - 2 * FEED_BUNDLE_COST);
+  assert.equal(b.coinsDelta, -2 * FEED_BUNDLE_COST);
+  assert.equal(act(s, { type: "buy_feed", quantity: 0 }).ok, false);
+  assert.equal(act(s, { type: "buy_feed", quantity: 99 }).ok, false, "too expensive");
+  assert.equal(act(s, { type: "craft_feed", cropId: "turnip" }).ok, false, "no turnips stored");
+  s.inventory.harvest.turnip = 1;
+  s.inventory.harvest.pumpkin = 1;
+  const c = act(s, { type: "craft_feed", cropId: "turnip" });
+  assert.ok(c.ok);
+  assert.equal(s.inventory.harvest.turnip, 0);
+  assert.equal(s.inventory.feed, 24 + 2 * FEED_BUNDLE_SIZE + 3);
+  assert.equal(act(s, { type: "craft_feed", cropId: "pumpkin" }).ok, false, "pumpkins aren't feed");
+});
+
+test("troughs feed animals only while stocked, and drain as they eat", () => {
+  const run = (feedLevel: number | undefined) => {
+    const s = createInitialFarmState(T0);
+    for (const t of s.tiles) if (t.enclosureId !== null) t.grazed = 1; // pen grass eaten down
+    const trough = getTile(s, 20, 16)!.structure!;
+    trough.feedLevel = feedLevel;
+    for (const a of s.animals) a.hunger = 30;
+    runFor(s, 20, T0, 0.5);
+    return { s, trough, hunger: s.animals.map((a) => a.hunger) };
+  };
+  const full = run(1);
+  assert.ok(full.hunger.every((h) => h > 35), `stocked trough fed everyone: ${full.hunger.map(Math.round)}`);
+  assert.ok(full.trough.feedLevel! < 1 && full.trough.feedLevel! > 0.3, `trough drained to ${full.trough.feedLevel}`);
+  const empty = run(0);
+  assert.ok(empty.hunger.every((h) => h < 30), `empty trough feeds nobody: ${empty.hunger.map(Math.round)}`);
+  assert.equal(empty.trough.feedLevel, 0);
+  const legacy = run(undefined);
+  assert.ok(legacy.hunger.every((h) => h < 30), "an unfilled (legacy) trough is empty");
+  assertSane(full.s);
+});
+
+test("Warehouse: animal barrier, buildable, old saves gain one, demolish packs it away", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 1000;
+  assert.ok(act(s, { type: "buy_machinery", machineryId: "warehouse" }).ok);
+  assert.ok(act(s, { type: "place_machinery", x: 12, z: 24, machineryId: "warehouse" }).ok);
+  assert.equal(s.tiles.filter((t) => t.structure?.type === "warehouse").length, 2);
+
+  const old = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
+  getTile(old, 15, 11)!.structure = null;
+  const inv = old.inventory as unknown as Record<string, unknown>;
+  delete inv.feed;
+  delete inv.fishFry;
+  delete (old.inventory.harvest as Partial<FarmState["inventory"]["harvest"]>).carp;
+  delete (old.inventory.harvest as Partial<FarmState["inventory"]["harvest"]>).flour;
+  delete (old.inventory.machinery as Partial<FarmState["inventory"]["machinery"]>).warehouse;
+  delete (old.market.multipliers as Partial<FarmState["market"]["multipliers"]>).koi;
+  ensureFarmStateUpgraded(old);
+  assert.equal(getTile(old, 15, 11)!.structure?.type, "warehouse");
+  assert.equal(old.inventory.feed, 18);
+  assert.deepEqual(old.inventory.fishFry, { carp: 0, trout: 0, koi: 0 });
+  assert.equal(old.inventory.harvest.carp, 0);
+  assert.equal(old.inventory.harvest.flour, 0);
+  assert.equal(old.inventory.machinery.warehouse, 0);
+  assert.equal(old.market.multipliers.koi, 1);
+  ensureFarmStateUpgraded(old);
+  assert.equal(old.tiles.filter((t) => t.structure?.type === "warehouse").length, 1, "idempotent");
+
+  const blocked = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
+  getTile(blocked, 15, 11)!.structure = { type: "rock", placedAt: T0, variantSeed: 0.5 };
+  ensureFarmStateUpgraded(blocked);
+  const spot = blocked.tiles.find((t) => t.structure?.type === "warehouse")!;
+  assert.ok(spot, "placed nearby instead");
+  assert.equal(spot.parcelId, "homestead");
+  assert.ok(Math.max(Math.abs(spot.x - 15), Math.abs(spot.z - 11)) <= 2, `at ${spot.x},${spot.z}`);
+
+  const d = createInitialFarmState(T0);
+  assert.ok(act(d, { type: "demolish", x: 15, z: 11 }).ok);
+  assert.equal(d.inventory.machinery.warehouse, 1);
+  tickSimulation(d, 0.1, T0 + 100);
+  assert.equal(d.tiles.some((t) => t.structure?.type === "warehouse"), false, "not auto-respawned while in storage");
+  assert.ok(act(d, { type: "place_machinery", x: 15, z: 11, machineryId: "warehouse" }).ok);
+});
+
+/* ---------------------------------------------------------------- */
+console.log("\nFarmer-operated machines");
+test("sprinkler: valve boost waters a 7×7 patch; pressure drains when untended", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 1000;
+  act(s, { type: "buy_machinery", machineryId: "sprinkler" });
+  assert.ok(act(s, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" }).ok);
+  const sp = getTile(s, 15, 16)!.structure!;
+  const near = getTile(s, 13, 15)!; // 2 tiles away
+  const edge = getTile(s, 12, 15)!; // 3 tiles away
+  const far = getTile(s, 11, 15)!; // 4 tiles away
+  near.moisture = edge.moisture = far.moisture = 0.1;
+  let now = runFor(s, 5, T0, 0.5);
+  assert.ok(near.moisture > 0.3, "passive 5×5 mist");
+  assert.ok(edge.moisture < 0.2, "edge outside passive range");
+  assert.ok(Math.abs(sp.charge! - (0.6 - 5 / 300)) < 1e-6, `charge drains: ${sp.charge}`);
+
+  for (const t of s.tiles) if (t.ground === "soil") t.moisture = 0.1;
+  const op = act(s, { type: "operate_machine", x: 15, z: 16, farmerId: ROWAN }, now);
+  assert.ok(op.ok, op.message);
+  assert.equal(op.sound, "water");
+  assert.equal(sp.charge, 1);
+  assert.equal(sp.activeUntil, now + 150_000);
+  assert.equal(sp.lastOperatedAt, now);
+  for (const t of s.tiles) {
+    if (t.ground !== "soil") continue;
+    const inRange = Math.abs(t.x - 15) <= 3 && Math.abs(t.z - 16) <= 3;
+    assert.equal(t.moisture >= 0.95, inRange, `soil ${t.x},${t.z} watered=${inRange}`);
+  }
+  edge.moisture = 0.1;
+  now = runFor(s, 5, now, 0.5);
+  assert.ok(edge.moisture > 0.3, "boosted 7×7 spray while active");
+
+  const dry = createInitialFarmState(T0);
+  dry.coins = 1000;
+  act(dry, { type: "buy_machinery", machineryId: "sprinkler" });
+  act(dry, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" });
+  getTile(dry, 15, 16)!.structure!.charge = 0.05;
+  getTile(dry, 13, 15)!.moisture = 0.1;
+  runFor(dry, 5, T0, 0.5);
+  assert.ok(getTile(dry, 13, 15)!.moisture < 0.2, "drained sprinkler stops misting");
+});
+
+test("windmill grinds carried wheat into 2 Artisan Flour for the Warehouse", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 1000;
+  const f = rowan(s);
+  act(s, { type: "buy_machinery", machineryId: "windmill" });
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" }).ok);
+  const mill = getTile(s, 14, 11)!.structure!;
+  assert.equal(act(s, { type: "pickup_wheat_for_mill", farmerId: ROWAN }).ok, false, "no wheat yet");
+  s.inventory.harvest.wheat = 2;
+  const pick = act(s, { type: "pickup_wheat_for_mill", farmerId: ROWAN });
+  assert.ok(pick.ok);
+  assert.equal(pick.sound, "plant");
+  assert.equal(s.inventory.harvest.wheat, 1);
+  assert.deepEqual(f.carrying, { kind: "wheat_to_mill", quantity: 1 });
+  const op = act(s, { type: "operate_machine", x: 14, z: 11, farmerId: ROWAN });
+  assert.ok(op.ok, op.message);
+  assert.equal(op.sound, "harvest");
+  assert.deepEqual(f.carrying, { kind: "harvest", itemId: "flour", quantity: 2 });
+  assert.equal(mill.charge, 1);
+  assert.equal(mill.activeUntil, T0 + 120_000);
+  assert.equal(mill.lastOperatedAt, T0);
+  assert.ok(act(s, { type: "deposit_warehouse", farmerId: ROWAN }).ok);
+  assert.equal(s.inventory.harvest.flour, 2);
+  assert.ok(act(s, { type: "operate_machine", x: 14, z: 11 }).ok, "direct milling uses stored wheat");
+  assert.equal(s.inventory.harvest.wheat, 0);
+  assert.equal(s.inventory.harvest.flour, 4);
+  const tune = act(s, { type: "operate_machine", x: 14, z: 11, farmerId: ROWAN });
+  assert.ok(tune.ok);
+  assert.match(tune.message ?? "", /\+35%/);
+  assert.equal(s.inventory.harvest.flour, 4);
+  const sold = act(s, { type: "sell_harvest", itemId: "flour", quantity: 4 });
+  assert.ok(sold.ok && (sold.coinsDelta ?? 0) > 0);
+});
+
+test("windmill growth aura: +25% passive, +35% while tended", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 1000;
+  act(s, { type: "buy_machinery", machineryId: "windmill" });
+  act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" });
+  const near = getTile(s, 13, 16)!; // within 6
+  act(s, { type: "till", x: 12, z: 24 });
+  const far = getTile(s, 12, 24)!; // 13 away
+  act(s, { type: "plant", x: 13, z: 16, cropId: "turnip" });
+  act(s, { type: "plant", x: 12, z: 24, cropId: "turnip" });
+  near.moisture = far.moisture = 0.9;
+  tickSimulation(s, 1, T0 + 1000);
+  assert.ok(Math.abs(near.crop!.growth / far.crop!.growth - 1.25) < 0.01, `passive ${near.crop!.growth / far.crop!.growth}`);
+  near.crop!.growth = far.crop!.growth = 0;
+  act(s, { type: "operate_machine", x: 14, z: 11 }, T0 + 1000);
+  tickSimulation(s, 1, T0 + 2000);
+  assert.ok(Math.abs(near.crop!.growth / far.crop!.growth - 1.35) < 0.01, `active ${near.crop!.growth / far.crop!.growth}`);
+});
+
+test("tractor: farmers board it via operate_machine; swath follows the driver", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  act(s, { type: "buy_machinery", machineryId: "tractor" });
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 22, machineryId: "tractor" }).ok);
+  act(s, { type: "hire_farmer" });
+  const clara = s.farmers[1];
+  const op = act(s, { type: "operate_machine", x: 14, z: 22, farmerId: clara.id });
+  assert.ok(op.ok);
+  assert.equal(op.sound, "till");
+  assert.equal(clara.ridingTractor, true);
+  assert.equal(s.player.ridingTractor, false, "player synced only to the head farmer");
+  const tr = getTile(s, 14, 22)!.structure!;
+  assert.equal(tr.activeUntil, T0 + 180_000);
+  assert.equal(tr.lastOperatedAt, T0);
+  assert.ok(act(s, { type: "operate_machine", x: 14, z: 22 }).ok);
+  assert.equal(s.farmers[0].ridingTractor, true, "defaults to the head farmer");
+  assert.equal(s.player.ridingTractor, true);
+
+  // Clara harvests a 3-tile swath: turnips in her arms, the carrot via the hopper.
+  const h = act(s, { type: "harvest", x: 12, z: 13, farmerId: clara.id });
+  assert.ok(h.ok);
+  assert.equal(getTile(s, 11, 13)!.crop, null);
+  assert.equal(getTile(s, 13, 13)!.crop, null);
+  assert.ok(clara.carrying?.kind === "harvest" && clara.carrying.itemId === "turnip" && clara.carrying.quantity >= 2);
+  assert.ok(s.inventory.harvest.carrot >= 1);
+  assert.ok(act(s, { type: "operate_machine", x: 14, z: 22, farmerId: ROWAN }).ok);
+  assert.equal(s.farmers[0].ridingTractor, false, "second operate parks it");
+  assert.equal(s.player.ridingTractor, false);
+});
+
+test("eco-guardians: tending clears pests in radius+2 and widens protection", () => {
+  for (const id of ["scarecrow", "ladybug_box", "owl_perch"] as const) {
+    const s = createInitialFarmState(T0);
+    s.coins = 1000;
+    act(s, { type: "buy_machinery", machineryId: id });
+    assert.ok(act(s, { type: "place_machinery", x: 15, z: 17, machineryId: id }).ok);
+    const r = catalog.MACHINERY_CATALOG[id].radius;
+    const inside = getTile(s, 15, 17 + r + 2)!;
+    const outside = getTile(s, 15, 17 + r + 3)!;
+    const east = getTile(s, 15 + r + 2, 17)!; // west would reach locked land for the owl
+    for (const t of [inside, outside, east]) t.pest = { type: "crow", spawnedAt: T0, severity: 0.5 };
+    const op = act(s, { type: "operate_machine", x: 15, z: 17, farmerId: ROWAN });
+    assert.ok(op.ok, op.message);
+    assert.equal(op.sound, "spray");
+    assert.equal(inside.pest, null, `${id} cleared r+2`);
+    assert.equal(east.pest, null);
+    assert.ok(outside.pest, `${id} leaves pests beyond r+2`);
+    assert.equal(s.stats.pestsCleared, 2);
+    const st = getTile(s, 15, 17)!.structure!;
+    assert.deepEqual([st.charge, st.activeUntil, st.lastOperatedAt], [1, T0 + 300_000, T0]);
+  }
+  const base = new Map([["scarecrow", [[15, 17] as const]]]) as Map<import("../../lib/types").StructureType, Array<readonly [number, number]>>;
+  assert.equal(cropsMod.isPestGuarded(base, "crow", 15, 23, false), false, "beyond base radius 4");
+  assert.equal(cropsMod.isPestGuarded(base, "crow", 15, 23, false, base), true, "tended: radius 6");
+  assert.equal(cropsMod.isPestGuarded(base, "crow", 15, 24, false, base), false);
+});
+
+test("lantern lights up; warehouse/other tiles; invalid operate targets", () => {
+  const s = createInitialFarmState(T0);
+  const op = act(s, { type: "operate_machine", x: 16, z: 15, farmerId: ROWAN });
+  assert.ok(op.ok);
+  assert.equal(op.sound, "coin");
+  const lamp = getTile(s, 16, 15)!.structure!;
+  assert.deepEqual([lamp.charge, lamp.activeUntil, lamp.lastOperatedAt], [1, T0 + 360_000, T0]);
+  const wh = act(s, { type: "operate_machine", x: 15, z: 11 });
+  assert.ok(wh.ok, "empty-handed warehouse visit is fine");
+  assert.equal(act(s, { type: "operate_machine", x: 19, z: 17 }).ok, false, "fence");
+  assert.equal(act(s, { type: "operate_machine", x: 12, z: 24 }).ok, false, "empty grass");
+  assert.equal(act(s, { type: "operate_machine", x: 17, z: 10 }).ok, false, "barn");
+});
+
+test("add_plans: stock_fish only on open pond water, operate_machine only on machines", () => {
+  const s = createInitialFarmState(T0);
+  const r = act(s, {
+    type: "add_plans",
+    plans: [
+      { kind: "stock_fish", x: 23, z: 24, fishSpecies: "carp" },
+      { kind: "stock_fish", x: 22, z: 23, fishSpecies: "carp" }, // already has fish
+      { kind: "stock_fish", x: 12, z: 24, fishSpecies: "carp" }, // dry land
+      { kind: "stock_fish", x: 30, z: 17, fishSpecies: "carp" }, // locked creek
+      { kind: "operate_machine", x: 16, z: 15 }, // lantern
+      { kind: "operate_machine", x: 15, z: 11 }, // warehouse
+      { kind: "operate_machine", x: 19, z: 17 }, // fence
+      { kind: "operate_machine", x: 12, z: 24 }, // grass
+      { kind: "water", x: 21, z: 22 }, // pond: still rejected for other kinds
+    ],
+  });
+  assert.ok(r.ok, r.message);
+  assert.deepEqual(
+    s.plans.map((p) => `${p.kind}@${p.x},${p.z}`).sort(),
+    ["operate_machine@15,11", "operate_machine@16,15", "stock_fish@23,24"]
+  );
+  assert.equal(s.plans.find((p) => p.kind === "stock_fish")!.fishSpecies, "carp");
+});
+
+test("auto_interact nets mature fish, stocks empty water, operates machines", () => {
+  const s = createInitialFarmState(T0);
+  getTile(s, 22, 23)!.fish!.growth = 1;
+  assert.equal(act(s, { type: "auto_interact", x: 22, z: 23 }).sound, "harvest");
+  assert.ok(s.inventory.harvest.carp >= 1);
+  assert.equal(act(s, { type: "auto_interact", x: 22, z: 23 }).sound, "water", "restocks with fry");
+  assert.equal(getTile(s, 22, 23)!.fish!.species, "carp");
+  assert.equal(act(s, { type: "auto_interact", x: 16, z: 15 }).sound, "coin", "lights the lantern");
+  const copy = JSON.parse(JSON.stringify(s)) as FarmState;
+  act(copy, { type: "pickup_feed", farmerId: ROWAN });
+  simulateOfflineElapsed(copy, T0 + 10 * 60_000);
+  assert.deepEqual(rowan(copy).carrying, { kind: "feed", quantity: 1 }, "carried cargo survives save/offline");
   assertSane(copy);
 });
 

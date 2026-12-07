@@ -1,8 +1,16 @@
-import type { AnimalBehaviorState, AnimalInstance, FarmState, FarmTile, StructureType } from "../lib/types";
+import type {
+  AnimalBehaviorState,
+  AnimalInstance,
+  AnimalSpecies,
+  FarmState,
+  FarmTile,
+  StructureInstance,
+  StructureType,
+} from "../lib/types";
 import { getTile, tileIndex, WORLD_SIZE } from "../lib/types";
-import { ANIMAL_CATALOG, MACHINERY_CATALOG } from "../lib/catalog";
+import { ANIMAL_CATALOG, ANIMAL_NAMES, BABY_GROW_SECONDS, BABY_LABELS, MACHINERY_CATALOG } from "../lib/catalog";
 import { DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
-import { collectStructures, withinRadius } from "./crops";
+import { collectStructures } from "./crops";
 import { clamp, createRng, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
 
 /** Seconds a herd bell keeps animals following the farmer. */
@@ -10,7 +18,27 @@ export const HERD_FOLLOW_SECONDS = 12;
 /** Distance from the nearest coop/barn beyond which a loose animal counts as escaped. */
 const HOME_RADIUS = 5.5;
 const MAX_MOVE_SECONDS_PER_TICK = 6;
+
+/* Organic birth tuning ------------------------------------------------ */
+/** Farm-wide animal cap; births pause once the farm holds this many animals. */
+export const MAX_FARM_ANIMALS = 24;
+/** Mean seconds until an eligible breeding pair welcomes a newborn. */
+export const BIRTH_MEAN_SECONDS_PER_PAIR = 240;
+/** Cooldown after a birth before either parent can breed again. */
+export const BIRTH_COOLDOWN_MS = 360_000;
+/** A freshly grown-up adult waits this long before its first litter. */
+export const GROWN_UP_BREED_DELAY_MS = 180_000;
+const BREED_MIN_HAPPINESS = 68;
+const BREED_MIN_HUNGER = 55;
 const MOVE_SUBSTEP = 0.25;
+
+/* Warehouse-fed troughs ------------------------------------------------ */
+/** A trough below this feed level is empty and feeds nobody. */
+export const TROUGH_EMPTY_LEVEL = 0.02;
+/** Hunger points per second an animal eats from a stocked trough. */
+const TROUGH_EAT_RATE = 0.5;
+/** Trough feedLevel consumed per hunger point eaten (a full trough ≈ 200 hunger points). */
+const TROUGH_FEED_PER_HUNGER = 0.005;
 
 const STATE_SPEED: Record<AnimalBehaviorState, number> = {
   grazing: 0.18,
@@ -25,10 +53,17 @@ const STATE_SPEED: Record<AnimalBehaviorState, number> = {
 
 type Point = readonly [number, number];
 
+interface TroughRef {
+  x: number;
+  z: number;
+  s: StructureInstance;
+}
+
 interface TickContext {
   state: FarmState;
   nowMs: number;
   structures: Map<StructureType, Point[]>;
+  troughs: TroughRef[];
   shelters: Point[];
   gapSet: Set<number>;
   night: boolean;
@@ -286,6 +321,9 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
     }
   }
 
+  // Babies like to stay close to a grown-up of their own kind.
+  if (a.isBaby && !a.escaped && r < 0.6 && chooseNearParent(ctx, a)) return;
+
   switch (a.species) {
     case "duck": {
       if (state.clock.rainIntensity > 0.4 && r < 0.6) {
@@ -374,7 +412,7 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
           (_i, t) =>
             DIRS4.some(([dx, dz]) => {
               const s = getTile(state, t.x + dx, t.z + dz)?.structure?.type;
-              return s === "wild_tree" || s === "barn" || s === "coop";
+              return s === "wild_tree" || s === "barn" || s === "coop" || s === "warehouse";
             }),
           5
         );
@@ -396,6 +434,39 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
       enterState(a, "wandering", 6 + ctx.rng() * 6);
     }
   }
+}
+
+/** Steer a baby gently toward the nearest adult of its species in the same pen. */
+function chooseNearParent(ctx: TickContext, a: AnimalInstance): boolean {
+  let best: AnimalInstance | null = null;
+  let bestD = Infinity;
+  for (const o of ctx.state.animals) {
+    if (o === a || o.isBaby || o.species !== a.species || o.enclosureId !== a.enclosureId) continue;
+    const d = Math.hypot(o.x - a.x, o.z - a.z);
+    if (d < bestD) {
+      bestD = d;
+      best = o;
+    }
+  }
+  if (!best || bestD > 12) return false;
+  if (bestD < 0.9) {
+    // Already snuggled up: graze right here beside them.
+    setTarget(a, a.x, a.z);
+    enterState(a, "grazing", 2 + ctx.rng() * 3);
+    return true;
+  }
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const ang = ctx.rng() * Math.PI * 2;
+    const dist = 0.5 + ctx.rng() * 0.6;
+    const tx = best.x + Math.cos(ang) * dist;
+    const tz = best.z + Math.sin(ang) * dist;
+    if (canAnimalOccupy(ctx.state, a, Math.floor(tx), Math.floor(tz))) {
+      setTarget(a, tx, tz);
+      enterState(a, "wandering", 2.5 + ctx.rng() * 3);
+      return true;
+    }
+  }
+  return false;
 }
 
 function decide(ctx: TickContext, a: AnimalInstance, dt: number): void {
@@ -526,6 +597,26 @@ function checkNibble(ctx: TickContext, a: AnimalInstance): void {
 /* Needs & products                                                    */
 /* ------------------------------------------------------------------ */
 
+/** Nearest trough within reach that still holds feed (or null). */
+function stockedTroughNear(ctx: TickContext, a: AnimalInstance): TroughRef | null {
+  if (ctx.troughs.length === 0) return null;
+  const ax = Math.floor(a.x);
+  const az = Math.floor(a.z);
+  const r = MACHINERY_CATALOG.trough.radius;
+  let best: TroughRef | null = null;
+  let bestD = Infinity;
+  for (const t of ctx.troughs) {
+    if ((t.s.feedLevel ?? 0) <= TROUGH_EMPTY_LEVEL) continue;
+    if (Math.abs(t.x - ax) > r || Math.abs(t.z - az) > r) continue;
+    const d = Math.abs(t.x - ax) + Math.abs(t.z - az);
+    if (d < bestD) {
+      bestD = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
 function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   const def = ANIMAL_CATALOG[a.species];
   const tile = getTile(ctx.state, Math.floor(a.x), Math.floor(a.z));
@@ -544,13 +635,18 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
     a.hunger += dt * graze;
     tile.grazed = clamp(tile.grazed + dt * wear, 0, 1);
   }
-  const nearTrough = withinRadius(
-    ctx.structures.get("trough"),
-    Math.floor(a.x),
-    Math.floor(a.z),
-    MACHINERY_CATALOG.trough.radius
-  );
-  if (nearTrough) a.hunger += dt * 0.5;
+  // Stocked troughs (refilled by farmers hauling feed from the Warehouse) top
+  // animals up; every mouthful lowers the trough's feed level.
+  const trough = stockedTroughNear(ctx, a);
+  const nearTrough = trough !== null;
+  a.hunger = clamp(a.hunger, 0, 100);
+  if (trough) {
+    const eaten = Math.min(dt * TROUGH_EAT_RATE, 100 - a.hunger);
+    if (eaten > 0) {
+      a.hunger += eaten;
+      trough.s.feedLevel = Math.max(0, (trough.s.feedLevel ?? 0) - eaten * TROUGH_FEED_PER_HUNGER);
+    }
+  }
   a.hunger = clamp(a.hunger, 0, 100);
 
   // Happiness drifts toward a mood target.
@@ -565,7 +661,12 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (a.escaped) target -= 4;
   a.happiness = clamp(a.happiness + (clamp(target, 0, 100) - a.happiness) * (1 - Math.exp(-dt / 90)), 0, 100);
 
-  // Product generation.
+  // Product generation (babies are too young to give milk, wool or eggs).
+  if (a.isBaby) {
+    a.productReady = false;
+    a.productProgress = 0;
+    return 0;
+  }
   if (a.productReady) return 0;
   let rate = a.hunger > 55 && a.happiness > 45 ? 1 : a.hunger > 25 ? 0.6 : 0.2;
   if (!a.enclosed) rate *= 0.4; // distracted wanderers produce slowly
@@ -586,13 +687,18 @@ export function tickAnimals(
   state: FarmState,
   dtSeconds: number,
   nowMs: number
-): { productsReady: number; animalsEscaped: number } {
+): { productsReady: number; animalsEscaped: number; babiesBorn: number } {
   const dt = Math.max(0, dtSeconds);
-  const out = { productsReady: 0, animalsEscaped: 0 };
+  const out = { productsReady: 0, animalsEscaped: 0, babiesBorn: 0 };
   if (dt === 0 || state.animals.length === 0) return out;
 
   const structures = collectStructures(state);
   const shelters = [...(structures.get("coop") ?? []), ...(structures.get("barn") ?? [])];
+  const troughs: TroughRef[] = [];
+  for (const [x, z] of structures.get("trough") ?? []) {
+    const s = getTile(state, x, z)?.structure;
+    if (s?.type === "trough") troughs.push({ x, z, s });
+  }
   const gapSet = new Set<number>(state.enclosure.openGaps.map((g) => tileIndex(g.x, g.z)));
   const counters = { escaped: 0 };
 
@@ -601,6 +707,7 @@ export function tickAnimals(
       state,
       nowMs,
       structures,
+      troughs,
       shelters,
       gapSet,
       night: isNightTime(state.clock.timeOfDay),
@@ -613,6 +720,7 @@ export function tickAnimals(
     }
 
     out.productsReady += updateNeeds(ctx, a, dt);
+    growBaby(state, a, dt, nowMs);
 
     const speed = ANIMAL_CATALOG[a.species].speed;
     let remaining = Math.min(dt, MAX_MOVE_SECONDS_PER_TICK);
@@ -631,8 +739,158 @@ export function tickAnimals(
   });
 
   out.animalsEscaped = counters.escaped;
+  if (state.clock.weather !== "storm") out.babiesBorn = tickBirths(state, dt, nowMs);
   state.enclosure.escapedAnimalIds = state.animals.filter((a) => a.escaped).map((a) => a.id);
   return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Babies & births                                                     */
+/* ------------------------------------------------------------------ */
+
+function growBaby(state: FarmState, a: AnimalInstance, dt: number, nowMs: number): void {
+  if (!a.isBaby) return;
+  a.maturity = clamp((a.maturity ?? 0) + dt / BABY_GROW_SECONDS[a.species], 0, 1);
+  if (a.maturity >= 1) {
+    a.isBaby = false;
+    a.maturity = 1;
+    a.breedReadyAt = nowMs + GROWN_UP_BREED_DELAY_MS;
+    pushFarmEvent(state, `${a.name} grew up into a full-grown ${ANIMAL_CATALOG[a.species].name}!`, "success", nowMs, "grownup");
+  }
+}
+
+/** A fresh name from the species pool not already used on this farm. */
+export function uniqueAnimalName(state: FarmState, species: AnimalSpecies, rng: () => number): string {
+  const used = new Set(state.animals.map((a) => a.name));
+  const pool = ANIMAL_NAMES[species];
+  const free = pool.filter((n) => !used.has(n));
+  if (free.length > 0) return free[Math.floor(rng() * free.length)];
+  let i = 2;
+  while (used.has(`${pool[0]} ${i}`)) i++;
+  return `${pool[0]} ${i}`;
+}
+
+function isBreedingReady(a: AnimalInstance, nowMs: number): boolean {
+  return (
+    !a.isBaby &&
+    a.enclosed &&
+    a.enclosureId !== null &&
+    !a.escaped &&
+    a.happiness >= BREED_MIN_HAPPINESS &&
+    a.hunger >= BREED_MIN_HUNGER &&
+    (a.breedReadyAt ?? 0) <= nowMs
+  );
+}
+
+/** Walkable dry tile beside the parent inside the same pen. */
+function findNurserySpot(state: FarmState, parent: AnimalInstance, rng: () => number): { x: number; z: number } | null {
+  const px = Math.floor(parent.x);
+  const pz = Math.floor(parent.z);
+  const candidates: Array<[number, number]> = [];
+  for (let r = 0; r <= 2 && candidates.length === 0; r++) {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const t = getTile(state, px + dx, pz + dz);
+        if (!t || t.enclosureId !== parent.enclosureId || isAnimalBarrier(t)) continue;
+        candidates.push([t.x, t.z]);
+      }
+    }
+  }
+  if (candidates.length === 0) return null;
+  const [tx, tz] = candidates[Math.floor(rng() * candidates.length)];
+  if (tx === px && tz === pz) {
+    // Same tile: nestle a little to one side of the parent.
+    const ang = rng() * Math.PI * 2;
+    return {
+      x: clamp(parent.x + Math.cos(ang) * 0.3, tx + 0.2, tx + 0.8),
+      z: clamp(parent.z + Math.sin(ang) * 0.3, tz + 0.2, tz + 0.8),
+    };
+  }
+  return { x: tx + 0.3 + rng() * 0.4, z: tz + 0.3 + rng() * 0.4 };
+}
+
+function tickBirths(state: FarmState, dt: number, nowMs: number): number {
+  if (state.animals.length >= MAX_FARM_ANIMALS) return 0;
+  const groups = new Map<string, AnimalInstance[]>();
+  for (const a of state.animals) {
+    if (!isBreedingReady(a, nowMs)) continue;
+    const key = `${a.enclosureId}|${a.species}`;
+    const list = groups.get(key);
+    if (list) list.push(a);
+    else groups.set(key, [a]);
+  }
+  if (groups.size === 0) return 0;
+
+  const rng = createRng(hash32(state.seed, Math.floor(nowMs), state.animals.length, 0xb1a7));
+  let born = 0;
+  let penTileCounts: Map<number, number> | null = null;
+
+  for (const parents of groups.values()) {
+    if (parents.length < 2 || state.animals.length >= MAX_FARM_ANIMALS) continue;
+    const pairs = Math.floor(parents.length / 2);
+    const chance = 1 - Math.exp(-(dt * pairs) / BIRTH_MEAN_SECONDS_PER_PAIR);
+    if (rng() >= chance) continue;
+
+    const enclosureId = parents[0].enclosureId as number;
+    if (!penTileCounts) {
+      penTileCounts = new Map();
+      for (const t of state.tiles) {
+        if (t.enclosureId === null || isAnimalBarrier(t)) continue;
+        penTileCounts.set(t.enclosureId, (penTileCounts.get(t.enclosureId) ?? 0) + 1);
+      }
+    }
+    const capacity = Math.max(4, Math.floor((penTileCounts.get(enclosureId) ?? 0) / 2.2));
+    const residents = state.animals.filter((a) => a.enclosureId === enclosureId).length;
+    if (residents >= capacity) continue;
+
+    const mother = parents[Math.floor(rng() * parents.length)];
+    const partner = parents.find((p) => p !== mother) as AnimalInstance;
+    const spot = findNurserySpot(state, mother, rng);
+    if (!spot) continue;
+
+    const species = mother.species;
+    const babyName = uniqueAnimalName(state, species, rng);
+    const variantSeed = rng();
+    const baby: AnimalInstance = {
+      id: `animal-baby-${Math.floor(nowMs).toString(36)}-${state.animals.length}-${Math.floor(rng() * 1e6).toString(36)}`,
+      species,
+      name: babyName,
+      x: spot.x,
+      z: spot.z,
+      vx: 0,
+      vz: 0,
+      facing: variantSeed > 0.5 ? 1 : -1,
+      targetX: spot.x,
+      targetZ: spot.z,
+      state: "grazing",
+      happiness: 85,
+      hunger: 85,
+      productProgress: 0,
+      productReady: false,
+      enclosed: true,
+      enclosureId,
+      escaped: false,
+      lastPetAt: 0,
+      stateTimer: 1 + variantSeed * 2,
+      variantSeed,
+      isBaby: true,
+      maturity: 0,
+      breedReadyAt: 0,
+    };
+    state.animals.push(baby);
+    mother.breedReadyAt = nowMs + BIRTH_COOLDOWN_MS;
+    partner.breedReadyAt = nowMs + BIRTH_COOLDOWN_MS;
+    born++;
+    pushFarmEvent(
+      state,
+      `${mother.name} welcomed a newborn ${BABY_LABELS[species].toLowerCase()} named ${babyName}!`,
+      "success",
+      nowMs,
+      "birth"
+    );
+  }
+  return born;
 }
 
 /**

@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import type { CropId, FarmState, MachineryId, PlayerAction, ToolMode, WelcomeBackSummary } from "@/lib/types";
+import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, ToolMode, WelcomeBackSummary } from "@/lib/types";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { NeighborsModal } from "@/components/hud/NeighborsModal";
-import { ShopModal } from "@/components/hud/ShopModal";
+import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
 import { TopBar } from "@/components/hud/TopBar";
 import { WelcomeBackModal } from "@/components/hud/WelcomeBackModal";
 
@@ -14,6 +14,8 @@ export interface FarmHUDProps {
   onToolModeChange: (mode: ToolMode) => void;
   selectedCrop: CropId;
   onSelectedCropChange: (crop: CropId) => void;
+  selectedFish?: FishSpecies;
+  onSelectedFishChange?: (species: FishSpecies) => void;
   selectedMachinery: MachineryId;
   onSelectedMachineryChange: (machinery: MachineryId) => void;
   hoveredTile: { x: number; z: number } | null;
@@ -55,17 +57,25 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onFocusCoord,
     welcomeBack,
     onDismissWelcomeBack,
-    onToggleAutonomous,
   } = props;
-  const autonomous = props.autonomous ?? state.player.autonomous ?? false;
+
+  const [fallbackFish, setFallbackFish] = useState<FishSpecies>(props.selectedFish ?? "carp");
+  const selectedFish = props.selectedFish ?? fallbackFish;
+  const onSelectedFishChange = props.onSelectedFishChange ?? setFallbackFish;
 
   const [shopOpen, setShopOpen] = useState(false);
+  const [shopTab, setShopTab] = useState<ShopTab>("market");
   const [neighborsOpen, setNeighborsOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
 
   const modalOpen = shopOpen || neighborsOpen || noteOpen || welcomeBack !== null;
+
+  const openShop = (tab: ShopTab) => {
+    setShopTab(tab);
+    setShopOpen(true);
+  };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -82,11 +92,38 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         setNeighborsOpen(false);
         return;
       }
-      if (welcomeBack) onDismissWelcomeBack();
+      if (welcomeBack) {
+        onDismissWelcomeBack();
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
+      ) {
+        return;
+      }
+      onToolModeChange("none");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [neighborsOpen, noteOpen, onDismissWelcomeBack, shopOpen, welcomeBack]);
+  }, [neighborsOpen, noteOpen, onDismissWelcomeBack, onToolModeChange, shopOpen, welcomeBack]);
+
+  useEffect(() => {
+    if (modalOpen) return;
+    const onContext = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
+      ) {
+        return;
+      }
+      onToolModeChange("none");
+    };
+    window.addEventListener("contextmenu", onContext);
+    return () => window.removeEventListener("contextmenu", onContext);
+  }, [modalOpen, onToolModeChange]);
 
   const freshEvents = state.recentEvents
     .filter((event) => !event.createdAt || Date.now() - event.createdAt < 7000)
@@ -101,14 +138,14 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         visitingFarmLabel={visitingFarmLabel}
         onToggleMute={onToggleMute}
         onAction={onAction}
-        onOpenShop={() => setShopOpen(true)}
+        onOpenShop={() => openShop("market")}
         onOpenNeighbors={() => setNeighborsOpen(true)}
         onCenterCamera={onCenterCamera}
         onFocusCoord={onFocusCoord}
         onReturnHome={onReturnHome}
         onLeaveNote={() => setNoteOpen(true)}
-        autonomous={autonomous}
-        onToggleAutonomous={onToggleAutonomous}
+        onOpenFarmers={() => openShop("farmers")}
+        onOpenFeed={() => openShop("animals")}
       />
 
       <div className="pointer-events-none absolute left-3 top-20 flex w-[min(18rem,80vw)] flex-col gap-1.5">
@@ -132,18 +169,26 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           onToolModeChange={onToolModeChange}
           selectedCrop={selectedCrop}
           onSelectedCropChange={onSelectedCropChange}
+          selectedFish={selectedFish}
+          onSelectedFishChange={onSelectedFishChange}
           selectedMachinery={selectedMachinery}
           onSelectedMachineryChange={onSelectedMachineryChange}
           hoveredTile={hoveredTile}
           isVisiting={isVisiting}
           shortcutsEnabled={!modalOpen}
-          onOpenShop={() => setShopOpen(true)}
-          autonomous={autonomous}
-          onToggleAutonomous={onToggleAutonomous}
+          onOpenShop={() => openShop("market")}
+          onOpenSupply={() => openShop("animals")}
+          onAction={onAction}
         />
       </div>
 
-      <ShopModal open={shopOpen} state={state} onClose={() => setShopOpen(false)} onAction={onAction} />
+      <ShopModal
+        open={shopOpen}
+        state={state}
+        onClose={() => setShopOpen(false)}
+        onAction={onAction}
+        initialTab={shopTab}
+      />
       <NeighborsModal
         open={neighborsOpen}
         state={state}

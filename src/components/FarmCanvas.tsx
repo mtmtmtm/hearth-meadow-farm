@@ -1,18 +1,20 @@
 "use client";
 
 import * as React from "react";
-import type { CropId, FarmState, MachineryId, ToolMode } from "@/lib/types";
+import type { CropId, FarmState, FishSpecies, MachineryId, ToolMode } from "@/lib/types";
 import { FarmScene } from "../renderer/FarmScene";
 
 export interface FarmCanvasProps {
   stateRef: React.MutableRefObject<FarmState>;
   toolMode: ToolMode;
   selectedCrop: CropId;
+  selectedFish?: FishSpecies;
   selectedMachinery: MachineryId;
   isVisiting: boolean;
   hoveredTile: { x: number; z: number } | null;
   onHoverTile: (tile: { x: number; z: number } | null) => void;
   onTileClick: (x: number, z: number, animalId?: string) => void;
+  onRightClick?: (tile: { x: number; z: number } | null) => void;
   onTileDragPaint: (tiles: Array<{ x: number; z: number }>) => void;
   cameraResetSignal?: number;
   focusTargetSignal?: { x: number; z: number; seq: number } | null;
@@ -37,10 +39,12 @@ export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
         getState: () => latest.current.stateRef.current,
         getTool: () => latest.current.toolMode,
         getCrop: () => latest.current.selectedCrop,
+        get selectedFish() { return latest.current.selectedFish; },
         getMachinery: () => latest.current.selectedMachinery,
         isVisiting: () => latest.current.isVisiting,
         onHoverTile: tile => latest.current.onHoverTile(tile),
         onTileClick: (x, z, animalId) => latest.current.onTileClick(x, z, animalId),
+        onRightClick: tile => latest.current.onRightClick?.(tile),
         onTileDragPaint: tiles => latest.current.onTileDragPaint(tiles),
       });
     } catch (error) {
