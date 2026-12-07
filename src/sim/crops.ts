@@ -8,10 +8,11 @@ import type {
   QualityTier,
   StructureInstance,
   StructureType,
+  WindDirection,
 } from "../lib/types";
 import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
-import { getTile, resolveStructureAnchor } from "../lib/types";
-import { clamp, createRng, currentSeason, hash01, hash32, isNightTime, isRainy, pushFarmEvent } from "./weather";
+import { getTile, resolveStructureAnchor, tileIndex } from "../lib/types";
+import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isRainy, pushFarmEvent } from "./weather";
 import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
 import { crewSkill, hasScrapbook } from "./progression";
 
@@ -138,7 +139,10 @@ function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: 
     switch (own.type) {
       case "sprinkler": {
         if (own.isPart) break;
-        const charge = Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
+        // A sprinkler fed by a wet irrigation ditch never loses pressure.
+        const charge = isDitchFedTile(state, t)
+          ? 1
+          : Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
         s.charge = charge;
         if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
         else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
@@ -346,6 +350,7 @@ function scanEcoNeighbors(state: FarmState, tile: FarmTile): { pollinators: bool
         const c = n.crop;
         if (c && POLLINATOR_CROPS.has(c.id) && c.growth >= POLLINATOR_BLOOM_GROWTH) pollinators = true;
         else if (n.wildflower > POLLINATOR_WILDFLOWER) pollinators = true;
+        else if (n.structure?.type === "hedgerow" && Math.max(Math.abs(dx), Math.abs(dz)) <= HEDGEROW_POLLINATOR_RADIUS) pollinators = true;
       }
     }
   }
@@ -405,9 +410,15 @@ export function computeCropEnvironment(
   if (tile.crop && CROP_CATALOG[tile.crop.id]?.bestSeasons?.includes(season)) {
     apply(SEASON_AFFINITY_GROWTH, `${SEASON_META[season].label} Affinity`);
   }
+  const lanternLit = withinRadius(env.structures.get("lantern"), tile.x, tile.z, LANTERN_WARMTH_RADIUS);
   if (season === "winter") {
-    if (withinRadius(env.structures.get("lantern"), tile.x, tile.z, LANTERN_WARMTH_RADIUS)) apply(1, "Lantern Warmth");
+    if (lanternLit) apply(1, "Lantern Warmth");
     else apply(WINTER_FROST_GROWTH, "Winter Frost");
+  }
+  // 6d. Gentle gusty frost: hedgerow windbreaks (or lantern warmth) keep beds cozy.
+  if (clock.gustyFrost) {
+    if (isWindbreakSheltered(state, tile.x, tile.z)) apply(1, "Hedgerow Shelter");
+    else if (!lanternLit) apply(GUSTY_FROST_GROWTH, "Gusty Frost");
   }
 
   // 7. Fertile parcel biome
@@ -476,6 +487,10 @@ export function tickCropsAndFlora(
   if (clock.weather === "sunny") dryRate = 0.0011;
   else if (clock.weather === "breezy") dryRate = 0.0016;
   dryRate *= (night ? 0.45 : 1) * (1 + clock.windStrength * 0.3);
+  const drySpell = !!clock.drySpell;
+  const season = currentSeason(state);
+  let clogCandidates: FarmTile[] | null = null;
+  let anyClogged = false;
 
   const envCtx: CropEnvironmentContext = {
     structures,
@@ -491,13 +506,33 @@ export function tickCropsAndFlora(
       continue;
     }
 
+    // ---- Irrigation ditches & hedgerows bookkeeping ----
+    if (tile.hasDitch) {
+      if (tile.ditchClogged) anyClogged = true;
+      else if (tile.ditchWet) (clogCandidates ??= []).push(tile);
+    }
+    if (tile.structure?.type === "hedgerow" && !tile.structure.isPart && !tile.structure.overgrown) {
+      if ((season === "spring" || season === "summer") && rng() < dt / HEDGEROW_OVERGROW_SECONDS) {
+        tile.structure.overgrown = true;
+        if (!hasRecentEvent(state, "hedge", 120_000, nowMs)) {
+          pushFarmEvent(state, "A hedgerow has grown a little wild — a light trim would tidy it.", "info", nowMs, "hedge");
+        }
+      }
+    }
+
     // ---- Moisture ----
     let m = tile.moisture;
+    const irrigated = tile.ground === "soil" && isDitchFedTile(state, tile);
     if (clock.rainIntensity > 0.05) m += clock.rainIntensity * dt * 0.02;
-    else m -= dryRate * dt;
+    else {
+      // Gentle summer dry spell: unirrigated, unsheltered beds dry out 1.8× faster.
+      const spell = drySpell && tile.ground === "soil" && !irrigated && !isWindbreakSheltered(state, tile.x, tile.z);
+      m -= dryRate * (spell ? DRY_SPELL_DRAIN : 1) * dt;
+    }
     if (m < 0.92 && machines.sprinklers.length > 0 && inSprinklerSpray(machines.sprinklers, tile.x, tile.z)) {
       m = Math.min(0.92, m + dt * 0.06);
     }
+    if (irrigated && m < DITCH_MOISTURE_TARGET) m = Math.min(DITCH_MOISTURE_TARGET, m + dt * DITCH_REFILL_RATE);
 
     // ---- Grass recovery & wildflowers ----
     if (tile.grazed > 0) {
@@ -582,6 +617,23 @@ export function tickCropsAndFlora(
     tile.moisture = clamp(m, tile.ground === "soil" ? 0.08 : 0.12, 1);
   }
 
+  // ---- Autumn leaves & storm silt occasionally clog one wet ditch ----
+  const candidates = clogCandidates as FarmTile[] | null;
+  if (!anyClogged && candidates && candidates.length > 0 && (season === "autumn" || clock.weather === "storm")) {
+    if (rng() < dt / DITCH_CLOG_SECONDS) {
+      const t = candidates[Math.floor(rng() * candidates.length)];
+      t.ditchClogged = true;
+      recomputeIrrigation(state);
+      pushFarmEvent(
+        state,
+        season === "autumn" ? "Fallen leaves clogged an irrigation ditch — clear it to restore the flow." : "Storm silt clogged an irrigation ditch — clear it to restore the flow.",
+        "warn",
+        nowMs,
+        "ditch-clog"
+      );
+    }
+  }
+
   // ---- Windmill artisan milling coins ----
   if (windmillCount > 0) {
     for (let i = 0; i < windmillCount; i++) {
@@ -597,4 +649,183 @@ export function tickCropsAndFlora(
   }
 
   return result;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* SimFarm Wave 2: pond-fed gravity irrigation & hedgerow windbreaks   */
+/* ------------------------------------------------------------------ */
+
+/** Water flows by gravity into a ditch at most this much higher than its source. */
+export const DITCH_GRAVITY_RISE = 0.045;
+/** A Shoreline Pump pushes ditch water up to this much higher per tile. */
+export const PUMP_PRESSURE_RISE = 0.22;
+/** Ditch-fed beds are gently topped up toward this moisture. */
+export const DITCH_MOISTURE_TARGET = 0.8;
+export const DITCH_REFILL_RATE = 0.05;
+/** Mean seconds between ditch clogs while autumn leaves fall or a storm blows. */
+export const DITCH_CLOG_SECONDS = 900;
+/** Moisture drain multiplier on exposed beds during a dry spell. */
+export const DRY_SPELL_DRAIN = 1.8;
+/** Growth multiplier on exposed beds during gusty frost. */
+export const GUSTY_FROST_GROWTH = 0.82;
+/** Tiles upwind a hedgerow can shelter. */
+export const WINDBREAK_REACH = 4;
+/** Hedgerows within this Chebyshev radius count as pollinator habitat. */
+export const HEDGEROW_POLLINATOR_RADIUS = 2;
+/** Mean seconds before a hedgerow grows wild in spring/summer. */
+export const HEDGEROW_OVERGROW_SECONDS = 7200;
+
+const ORTHO: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+/** Unit vector each prevailing wind blows toward. */
+export const WIND_VECTORS: Record<WindDirection, readonly [number, number]> = {
+  N: [0, -1],
+  E: [1, 0],
+  S: [0, 1],
+  W: [-1, 0],
+};
+
+/** A wet ditch that is not clogged carries water. */
+function flowingDitch(t: FarmTile | null | undefined): boolean {
+  return !!t && !!t.hasDitch && !!t.ditchWet && !t.ditchClogged;
+}
+
+/** Is this tile on (or orthogonally beside) a flowing irrigation ditch? */
+export function isDitchFedTile(state: FarmState, tile: FarmTile): boolean {
+  if (flowingDitch(tile)) return true;
+  for (const [dx, dz] of ORTHO) if (flowingDitch(getTile(state, tile.x + dx, tile.z + dz))) return true;
+  return false;
+}
+
+/**
+ * Pond-fed gravity irrigation. Water spreads from unlocked pond tiles into
+ * orthogonally connected, unclogged ditches that sit no more than +0.045
+ * higher than the tile feeding them. A Shoreline Pump beside pond water
+ * pressurizes the ditches it feeds (+0.22 per tile). Marks `ditchWet` on every
+ * ditch and returns how many ditches carry water.
+ */
+export function recomputeIrrigation(state: FarmState): number {
+  const tiles = state.tiles;
+  if (!Array.isArray(tiles)) return 0;
+  let anyDitch = false;
+  for (const t of tiles) {
+    if (!t) continue;
+    if (t.hasDitch) anyDitch = true;
+    else if (t.ditchWet !== undefined) delete t.ditchWet;
+  }
+  if (!anyDitch) return 0;
+  const unlocked = new Set(state.unlockedParcels);
+  const open = (t: FarmTile | null): t is FarmTile => !!t && unlocked.has(t.parcelId);
+  const canCarry = (t: FarmTile) => !!t.hasDitch && !t.ditchClogged && t.ground !== "water";
+  const idx = (t: FarmTile) => tileIndex(t.x, t.z);
+  // 0 = dry, 1 = gravity-fed, 2 = pump-pressurized
+  const mark = new Uint8Array(tiles.length);
+
+  // --- Pump-pressurized flow first ---
+  const pumped: FarmTile[] = [];
+  for (const t of tiles) {
+    if (t?.structure?.type !== "water_pump" || t.structure.isPart || !open(t)) continue;
+    const ns = ORTHO.map(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)).filter(open);
+    if (!ns.some((n) => n.ground === "water")) continue;
+    for (const n of ns) {
+      if (mark[idx(n)] === 2) continue;
+      if (n.ground === "water" || canCarry(n)) {
+        mark[idx(n)] = 2;
+        pumped.push(n);
+      }
+    }
+  }
+  for (let head = 0; head < pumped.length; head++) {
+    const u = pumped[head];
+    for (const [dx, dz] of ORTHO) {
+      const v = getTile(state, u.x + dx, u.z + dz);
+      if (!open(v) || !canCarry(v) || mark[idx(v)] === 2) continue;
+      if (v.elevation > u.elevation + PUMP_PRESSURE_RISE) continue;
+      mark[idx(v)] = 2;
+      pumped.push(v);
+    }
+  }
+
+  // --- Gravity flow from every unlocked pond tile ---
+  const queue: FarmTile[] = [];
+  for (const t of tiles) if (t && t.ground === "water" && open(t)) queue.push(t);
+  for (let head = 0; head < queue.length; head++) {
+    const u = queue[head];
+    for (const [dx, dz] of ORTHO) {
+      const v = getTile(state, u.x + dx, u.z + dz);
+      if (!open(v) || !canCarry(v) || mark[idx(v)] !== 0) continue;
+      if (v.elevation > u.elevation + DITCH_GRAVITY_RISE) continue;
+      mark[idx(v)] = 1;
+      queue.push(v);
+    }
+  }
+
+  let wet = 0;
+  for (const t of tiles) {
+    if (!t?.hasDitch) continue;
+    t.ditchWet = !t.ditchClogged && mark[idx(t)] > 0 && open(t);
+    if (t.ditchWet) wet++;
+  }
+  return wet;
+}
+
+/** Does a hedgerow stand within 4 tiles upwind of (x, z)? */
+export function isWindbreakSheltered(state: FarmState, x: number, z: number): boolean {
+  const [dx, dz] = WIND_VECTORS[state.clock?.windDirection ?? "E"] ?? WIND_VECTORS.E;
+  for (let k = 1; k <= WINDBREAK_REACH; k++) {
+    const t = getTile(state, x - dx * k, z - dz * k);
+    if (t?.structure?.type === "hedgerow") return true;
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* SimFarm Wave 3: tractor implements & bed rotation recipes           */
+/* ------------------------------------------------------------------ */
+
+/** Moldboard Plow: fresh soil turned from the tractor gains fertility. */
+export const PLOW_FERTILITY_BOOST = 0.08;
+/** Seed Drill: freshly sown furrows start pre-moistened. */
+export const SEED_DRILL_MOISTURE = 0.72;
+/** Gentle Reaper: chance to lift a harvest one quality tier. */
+export const REAPER_QUALITY_BOOST = 0.12;
+/** Below this fertility a rotation recipe rests the bed with its soil-restoring crop. */
+export const ROTATION_REST_FERTILITY = 0.45;
+
+/** Gentle Reaper quality lift (common → fine, fine → heirloom) for a roll in [0, 1). */
+export function reaperQualityBoost(quality: QualityTier, roll: number): QualityTier {
+  if (roll >= REAPER_QUALITY_BOOST) return quality;
+  if (quality === "common") return "fine";
+  if (quality === "fine") return "heirloom";
+  return quality;
+}
+
+/**
+ * After a non-regrowing harvest, step a bed's rotation recipe to its next crop
+ * (or straight to a soil-restoring crop when the soil is tired). Returns the
+ * newly planned crop, or null when the bed has no recipe.
+ */
+export function advanceRotation(tile: FarmTile): CropId | null {
+  const plan = tile.rotationPlan;
+  if (!Array.isArray(plan) || plan.length === 0) return null;
+  const cur = Number.isFinite(tile.rotationIndex) ? Math.max(0, Math.floor(tile.rotationIndex!)) : 0;
+  let next = (cur + 1) % plan.length;
+  if (fertilityOf(tile) < ROTATION_REST_FERTILITY) {
+    for (let i = 0; i < plan.length; i++) {
+      const j = (next + i) % plan.length;
+      if ((CROP_CATALOG[plan[j]]?.soilDelta ?? 0) > 0) {
+        next = j;
+        break;
+      }
+    }
+  }
+  tile.rotationIndex = next;
+  tile.plannedCrop = plan[next];
+  return plan[next];
 }

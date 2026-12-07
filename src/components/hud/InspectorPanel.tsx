@@ -3,14 +3,19 @@
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
+  ANIMAL_TRAIT_CATALOG,
   BABY_LABELS,
   COMPANION_CATALOG,
+  computeFarmhouseTier,
   CROP_CATALOG,
   CROP_IDS,
+  FARMHOUSE_TIERS,
   getStructureFootprint,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
   MACHINERY_CATALOG,
+  ROTATION_RECIPES,
+  TRACTOR_IMPLEMENTS,
 } from "@/lib/catalog";
 import {
   getTile,
@@ -30,6 +35,7 @@ import {
   type PlayerAction,
   type SelectedTarget,
   type StructureInstance,
+  type WindDirection,
 } from "@/lib/types";
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
@@ -358,6 +364,11 @@ function FarmerCard({
       {farmer.ridingTractor && (
         <p className="text-xs font-semibold text-[var(--forest)]">Driving Vintage Tractor</p>
       )}
+      {farmer.ridingTractor && farmer.hitchedImplement && (
+        <span className={`${statusPill} bg-[var(--wheat)] text-[var(--ink)]`}>
+          Hitched: {TRACTOR_IMPLEMENTS[farmer.hitchedImplement].name}
+        </span>
+      )}
       <CardSection>
         <span className={`${statusPill} max-w-full bg-[var(--wheat)] text-[var(--ink)]`}>{carryLabel(farmer)}</span>
         <Meter label="Mood" value={mood} tone="#e6a83a" />
@@ -414,6 +425,27 @@ function AnimalCard({
         <div className="min-w-0">
         <p className="font-serif-cozy text-base font-semibold">{animal.name}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">{def.name}</p>
+        {(animal.traits?.length ?? 0) > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {animal.traits?.map((trait) => {
+              const info = ANIMAL_TRAIT_CATALOG[trait];
+              return (
+                <span
+                  key={trait}
+                  className="ink-pill rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{ background: info.accentColor }}
+                  title={info.description}
+                >
+                  {info.label}
+                </span>
+              );
+            })}
+          </div>
+        )}
+        <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
+          Gen <span className="tabular-nums">{animal.generation ?? 1}</span>
+          {animal.parents ? ` · Parents: ${animal.parents[0]} & ${animal.parents[1]}` : ""}
+        </p>
         {animal.isBaby && (
           <div className="mt-1">
             <span className={`${statusPill} bg-[var(--wheat)] text-[var(--ink)]`}>
@@ -516,6 +548,33 @@ function contiguousSoilTiles(state: FarmState, x: number, z: number): Array<{ x:
   return tiles.length > 0 ? tiles : [{ x, z }];
 }
 
+const WIND_STEP: Record<WindDirection, readonly [number, number]> = {
+  N: [0, -1],
+  E: [1, 0],
+  S: [0, 1],
+  W: [-1, 0],
+};
+
+const WIND_WORD: Record<WindDirection, string> = {
+  N: "north",
+  E: "east",
+  S: "south",
+  W: "west",
+};
+
+/** A hedgerow shelters the four tiles on its downwind side. */
+function tileIsWindbreakSheltered(state: FarmState, x: number, z: number): boolean {
+  const wind = state.clock.windDirection ?? "E";
+  const step = WIND_STEP[wind];
+  const dx = step[0];
+  const dz = step[1];
+  for (let stepIndex = 1; stepIndex <= 4; stepIndex += 1) {
+    const hedge = getTile(state, x - dx * stepIndex, z - dz * stepIndex);
+    if (hedge?.structure?.type === "hedgerow") return true;
+  }
+  return false;
+}
+
 function fieldCropStatus(tile: FarmTile): string {
   if (!tile.crop) return "Empty Tilled Field";
   const name = CROP_CATALOG[tile.crop.id].name;
@@ -552,6 +611,19 @@ function FieldCard({
   const speed = Number.isFinite(environment.multiplier) ? environment.multiplier.toFixed(1) : "1.0";
   const assigned: CropId | "anything" = tile.plannedCrop && tile.plannedCrop !== "anything" ? tile.plannedCrop : "anything";
   const moisture = Math.round(Math.max(0, Math.min(1, tile.moisture)) * 100);
+  const rotation = tile.rotationPlan ?? null;
+  const rotationLength = rotation?.length ?? 0;
+  const rotationIndex = rotationLength > 0 ? ((tile.rotationIndex ?? 0) % rotationLength + rotationLength) % rotationLength : 0;
+  const rotationStep = rotation?.[rotationIndex];
+  const activeRecipe =
+    ROTATION_RECIPES.find(
+      (recipe) =>
+        !!rotation && recipe.steps.length === rotation.length && recipe.steps.every((cropId, index) => rotation[index] === cropId)
+    )?.id ?? "none";
+  const irrigated = tile.hasDitch === true && tile.ditchWet === true;
+  const sheltered = tileIsWindbreakSheltered(state, x, z);
+
+  const recipeTiles = () => (tileOnly ? [{ x, z }] : contiguousSoilTiles(state, x, z));
 
   const assign = (crop: CropId | "anything") => {
     if (isVisiting) return;
@@ -566,6 +638,16 @@ function FieldCard({
         <p className="text-[11px] text-[var(--ink-soft)]">
           Field plot · <span className="tabular-nums">{x}, {z}</span>
         </p>
+        {(irrigated || sheltered) && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {irrigated && <span className="ink-pill rounded-full bg-[#6FAAA0] px-2 py-0.5 text-[10px] font-semibold">Irrigated</span>}
+            {sheltered && (
+              <span className="ink-pill rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] font-semibold text-[var(--cream)]">
+                Windbreak Sheltered
+              </span>
+            )}
+          </div>
+        )}
       </div>
       <CardSection>
         <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
@@ -633,6 +715,47 @@ function FieldCard({
           {tileOnly ? "Changes this plot alone." : "Changes the whole connected tilled patch."}
         </p>
       </div>
+      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
+        <p className="text-[11px] font-semibold">Crop Rotation Recipe</p>
+        {rotationLength > 0 && (
+          <p className="text-[11px] text-[var(--ink-soft)]">
+            Step <span className="tabular-nums">{rotationIndex + 1}</span> of{" "}
+            <span className="tabular-nums">{rotationLength}</span>
+            {rotationStep ? ` · ${CROP_CATALOG[rotationStep].name}` : ""}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Crop rotation recipe">
+          <button
+            type="button"
+            aria-pressed={activeRecipe === "none"}
+            disabled={isVisiting}
+            className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+              activeRecipe === "none" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => onAction({ type: "set_rotation_recipe", tiles: recipeTiles(), recipe: null })}
+          >
+            None
+          </button>
+          {ROTATION_RECIPES.map((recipe) => {
+            const on = activeRecipe === recipe.id;
+            return (
+              <button
+                key={recipe.id}
+                type="button"
+                aria-pressed={on}
+                disabled={isVisiting}
+                title={recipe.tagline}
+                className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+                  on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+                onClick={() => onAction({ type: "set_rotation_recipe", tiles: recipeTiles(), recipe: recipe.steps })}
+              >
+                {recipe.name}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -690,6 +813,18 @@ function MachineStatus({ structure, description }: { structure: StructureInstanc
       {charge != null && <Meter label="Charge" value={charge} tone="#6faaa0" />}
       <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{description}</p>
     </div>
+  );
+}
+
+function FarmhouseTierNote({ state }: { state: FarmState }) {
+  const tier = state.farmhouseTier ?? computeFarmhouseTier(state);
+  const current = FARMHOUSE_TIERS.find((entry) => entry.tier === tier);
+  const next = FARMHOUSE_TIERS.find((entry) => entry.tier > tier);
+  return (
+    <p className="text-[11px]">
+      <span className="font-semibold">{current?.name ?? "Timber Cottage"}</span>
+      <span className="text-[var(--ink-soft)]">{next ? ` · Next: ${next.name}` : " · Fully grown"}</span>
+    </p>
   );
 }
 
@@ -872,6 +1007,7 @@ function BuildingCard({
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title="Farmhouse">
           <p className="pt-0.5 text-[11px]">{state.name}</p>
+          <FarmhouseTierNote state={state} />
           <p className="text-[11px] text-[var(--ink-soft)]">
             {state.farmers.length} {state.farmers.length === 1 ? "farmhand" : "farmhands"} · {state.unlockedParcels.length}{" "}
             unlocked {state.unlockedParcels.length === 1 ? "parcel" : "parcels"}
@@ -882,6 +1018,40 @@ function BuildingCard({
             Open Shop
           </button>
         )}
+      </div>
+    );
+  }
+
+  if (structure.type === "hedgerow") {
+    const wind = state.clock.windDirection ?? "E";
+    return (
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <StructureFace structure={structure} title="Hedgerow Windbreak" />
+        <p className="text-[11px] leading-snug">Shelters 4 tiles {WIND_WORD[wind]} (downwind).</p>
+        <span
+          className={`${statusPill} ${
+            structure.overgrown ? "bg-[var(--wheat)] text-[var(--ink)]" : "bg-[var(--forest)] text-[var(--cream)]"
+          }`}
+        >
+          {structure.overgrown ? "Overgrown — needs a trim" : "Neatly trimmed"}
+        </span>
+      </div>
+    );
+  }
+
+  if (structure.type === "water_pump") {
+    const pumping = (structure.activeUntil ?? 0) > Date.now() || (structure.charge ?? 0) > 0.2;
+    return (
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <StructureFace structure={structure} title="Shoreline Pump" />
+        <span
+          className={`${statusPill} ${
+            pumping ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
+          }`}
+        >
+          {pumping ? "Irrigation boost on" : "Ready beside the pond"}
+        </span>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.water_pump.description}</p>
       </div>
     );
   }

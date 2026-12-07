@@ -1,10 +1,12 @@
 import type {
   AnimalProductId,
   AnimalSpecies,
+  AnimalTraitId,
   BuildingId,
   CompanionSpecies,
   CropId,
   FarmEventType,
+  FarmState,
   FishSpecies,
   HarvestItemId,
   MachineryId,
@@ -14,6 +16,8 @@ import type {
   Season,
   StructureInstance,
   StructureType,
+  TractorImplementId,
+  WindDirection,
 } from "./types";
 
 export interface CropDefinition {
@@ -574,6 +578,15 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     accentColor: "#6FAAA0",
     description: "Mists a 5×5 patch automatically; farmers operate its valve to boost range to 7×7!",
   },
+  water_pump: {
+    id: "water_pump",
+    name: "Shoreline Pump",
+    category: "machinery",
+    cost: 145,
+    radius: 4,
+    accentColor: "#5E9FA3",
+    description: "Set beside pond water to pressurize irrigation ditches uphill across higher beds!",
+  },
   trough: {
     id: "trough",
     name: "Hay & Water Trough",
@@ -703,6 +716,8 @@ export const PARCEL_IDS = Object.keys(PARCEL_CATALOG) as ParcelId[];
 
 export const FENCE_COST = 4;
 export const GATE_COST = 10;
+export const DITCH_COST = 8;
+export const HEDGEROW_COST = 18;
 export const FENCE_REPAIR_COST = 2;
 export const SPRAY_COST = 3;
 export const FEED_BUNDLE_SIZE = 5;
@@ -928,4 +943,223 @@ export const SCRAPBOOK_CATALOG: ScrapbookEntry[] = [
     category: "world",
     passiveLabel: "+15% bench mood recovery",
   },
+  {
+    id: "blue_ribbon",
+    title: "County Fair Blue Ribbon",
+    description: "Won a coveted Blue Ribbon at the seasonal Hearth Meadow County Fair!",
+    category: "world",
+    passiveLabel: "+8% Blue-Ribbon prize bonus on winning goods",
+  },
 ];
+
+/* ------------------------------------------------------------------ */
+/*  SimFarm (1993) Waves 1 + 2 + 3 Catalogs & Curves                  */
+/* ------------------------------------------------------------------ */
+
+export const SEASONAL_WIND_DIRECTION: Record<Season, WindDirection> = {
+  spring: "E",
+  summer: "S",
+  autumn: "W",
+  winter: "N",
+};
+
+export interface TractorImplementDefinition {
+  id: TractorImplementId;
+  name: string;
+  cost: number;
+  accentColor: string;
+  effectBadge: string;
+  description: string;
+}
+
+export const TRACTOR_IMPLEMENTS: Record<TractorImplementId, TractorImplementDefinition> = {
+  plow: {
+    id: "plow",
+    name: "Moldboard Plow",
+    cost: 160,
+    accentColor: "#9E6A42",
+    effectBadge: "Till -30% · +8% soil",
+    description: "Auto-hitched when tilling open beds: turns deeper loam faster and enriches fresh soil.",
+  },
+  seed_drill: {
+    id: "seed_drill",
+    name: "Seed Drill",
+    cost: 195,
+    accentColor: "#648740",
+    effectBadge: "Plant -30% · Pre-moistens",
+    description: "Auto-hitched for sowing: plants briskly and gently waters freshly sown furrows.",
+  },
+  reaper: {
+    id: "reaper",
+    name: "Gentle Reaper",
+    cost: 240,
+    accentColor: "#E6A83A",
+    effectBadge: "Harvest -30% · +Heirloom",
+    description: "Auto-hitched for ripe fields: sweeps harvests cleanly while preserving Fine & Heirloom quality.",
+  },
+  duster: {
+    id: "duster",
+    name: "Botanical Duster",
+    cost: 175,
+    accentColor: "#6FAAA0",
+    effectBadge: "Clears pests on pass",
+    description: "Auto-hitched when pests appear on open beds: dusts crows, aphids & slugs cleanly from the tractor.",
+  },
+};
+
+export const TRACTOR_IMPLEMENT_IDS = Object.keys(TRACTOR_IMPLEMENTS) as TractorImplementId[];
+
+export interface AnimalTraitDefinition {
+  id: AnimalTraitId;
+  label: string;
+  accentColor: string;
+  speciesHint?: AnimalSpecies[];
+  description: string;
+}
+
+export const ANIMAL_TRAIT_CATALOG: Record<AnimalTraitId, AnimalTraitDefinition> = {
+  fluffy: {
+    id: "fluffy",
+    label: "Fluffy",
+    accentColor: "#D3A66F",
+    speciesHint: ["sheep"],
+    description: "Silky fleece with higher Fine & Heirloom wool quality.",
+  },
+  rich_milk: {
+    id: "rich_milk",
+    label: "Rich Milk",
+    accentColor: "#E6A83A",
+    speciesHint: ["cow"],
+    description: "Creamy pasture milk that favors Fine & Heirloom jugs.",
+  },
+  golden_egg: {
+    id: "golden_egg",
+    label: "Golden Clutch",
+    accentColor: "#D9923B",
+    speciesHint: ["chicken", "duck"],
+    description: "Bright yolks and glossy shells favoring Fine & Heirloom eggs.",
+  },
+  hardy: {
+    id: "hardy",
+    label: "Hardy",
+    accentColor: "#4E7350",
+    description: "Thrives comfortably through winter frost & stormy weather.",
+  },
+  calm: {
+    id: "calm",
+    label: "Calm",
+    accentColor: "#6FAAA0",
+    description: "Steady temperament — happiness stays high longer.",
+  },
+  prolific: {
+    id: "prolific",
+    label: "Prolific",
+    accentColor: "#B84B3D",
+    description: "Produces slightly faster and welcomes newborn babies sooner.",
+  },
+};
+
+export const ANIMAL_TRAIT_IDS = Object.keys(ANIMAL_TRAIT_CATALOG) as AnimalTraitId[];
+
+export interface RotationRecipeDefinition {
+  id: string;
+  name: string;
+  steps: CropId[];
+  tagline: string;
+}
+
+export const ROTATION_RECIPES: RotationRecipeDefinition[] = [
+  {
+    id: "three_field",
+    name: "Three-Field Classic",
+    steps: ["wheat", "turnip", "tomato"],
+    tagline: "Drain → Rest → Summer Basket",
+  },
+  {
+    id: "hearth_harvest",
+    name: "Hearth & Root",
+    steps: ["pumpkin", "carrot", "cabbage"],
+    tagline: "Prize Squash → Sweet Root → Soil Rest",
+  },
+  {
+    id: "sun_meadow",
+    name: "Sun & Berry",
+    steps: ["sunflower", "strawberry", "turnip"],
+    tagline: "Pollinator Bloom → Berries → Soil Rest",
+  },
+];
+
+export const FARMHOUSE_TIERS: Array<{ tier: 1 | 2 | 3; name: string; requirement: string }> = [
+  { tier: 1, name: "Timber Cottage", requirement: "Starting homestead" },
+  { tier: 2, name: "Porch & Weathervane", requirement: "900+ coins earned or 2+ parcels or 1 ribbon" },
+  { tier: 3, name: "Storybook Sunroom", requirement: "2,800+ coins earned or 3+ parcels or 3 ribbons" },
+];
+
+export const TOWN_TIERS: Array<{ tier: 0 | 1 | 2 | 3; name: string; requirement: string }> = [
+  { tier: 0, name: "Quiet Country Lane", requirement: "Starting village edge" },
+  { tier: 1, name: "Creekside Cottage", requirement: "2+ orders or 1+ ribbon or 600+ coins earned" },
+  { tier: 2, name: "Market Hamlet", requirement: "5+ orders or 2+ ribbons or 1,800+ coins earned" },
+  { tier: 3, name: "Bustling Fair Town", requirement: "9+ orders or 4+ ribbons or 4,000+ coins earned" },
+];
+
+/** Predictable seasonal market multiplier (SimFarm commodity calendar). */
+export function seasonalPriceMultiplier(itemId: HarvestItemId, season: Season): number {
+  const idx = SEASON_ORDER.indexOf(season);
+  const safeIdx = idx >= 0 ? idx : 0;
+  if (itemId in CROP_CATALOG) {
+    const best = CROP_CATALOG[itemId as CropId].bestSeasons;
+    if (best.includes(season)) return 0.88;
+    const prevSeason = SEASON_ORDER[(safeIdx + 3) % 4]!;
+    if (best.includes(prevSeason)) return 1.06;
+    const nextSeason = SEASON_ORDER[(safeIdx + 1) % 4]!;
+    if (best.includes(nextSeason)) return 1.2;
+    return 1.34;
+  }
+  // Animal, fish & artisan seasonal demand cycles
+  const curves: Partial<Record<HarvestItemId, [number, number, number, number]>> = {
+    milk: [1.0, 0.94, 1.08, 1.24],
+    wool: [0.92, 0.88, 1.18, 1.32],
+    egg: [1.14, 0.96, 1.04, 1.16],
+    duck_egg: [1.12, 1.02, 1.06, 1.18],
+    carp: [0.96, 0.92, 1.12, 1.26],
+    trout: [1.04, 0.95, 1.15, 1.28],
+    koi: [1.18, 1.08, 1.12, 1.22],
+    flour: [1.06, 0.95, 1.1, 1.28],
+    jam: [1.15, 0.96, 1.08, 1.32],
+    cheese: [1.08, 1.0, 1.16, 1.3],
+    smoked_fish: [1.12, 0.98, 1.18, 1.34],
+  };
+  return curves[itemId]?.[safeIdx] ?? 1.05;
+}
+
+/** Four-season sparkline values starting from the current season for Market UI. */
+export function getSeasonalPriceTrend(state: FarmState, itemId: HarvestItemId): Array<{ season: Season; mult: number }> {
+  const current = state.clock.season ?? "spring";
+  const start = Math.max(0, SEASON_ORDER.indexOf(current));
+  const out: Array<{ season: Season; mult: number }> = [];
+  for (let i = 0; i < 4; i++) {
+    const s = SEASON_ORDER[(start + i) % 4]!;
+    const ribbonBonus = state.countyFair?.ribbonBonuses?.[itemId] ?? 0;
+    out.push({ season: s, mult: Number((seasonalPriceMultiplier(itemId, s) + ribbonBonus).toFixed(2)) });
+  }
+  return out;
+}
+
+export function computeFarmhouseTier(state: FarmState): 1 | 2 | 3 {
+  const earned = state.stats?.totalCoinsEarned ?? 0;
+  const parcels = state.unlockedParcels?.length ?? 1;
+  const ribbons = state.countyFair?.ribbons?.length ?? 0;
+  if (earned >= 2800 || parcels >= 3 || ribbons >= 3) return 3;
+  if (earned >= 900 || parcels >= 2 || ribbons >= 1) return 2;
+  return 1;
+}
+
+export function computeTownTier(state: FarmState): 0 | 1 | 2 | 3 {
+  const earned = state.stats?.totalCoinsEarned ?? 0;
+  const orders = state.stats?.ordersCompleted ?? 0;
+  const ribbons = state.countyFair?.ribbons?.length ?? 0;
+  if (orders >= 9 || ribbons >= 4 || earned >= 4000) return 3;
+  if (orders >= 5 || ribbons >= 2 || earned >= 1800) return 2;
+  if (orders >= 2 || ribbons >= 1 || earned >= 600) return 1;
+  return 0;
+}

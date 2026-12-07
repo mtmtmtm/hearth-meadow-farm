@@ -1,6 +1,6 @@
-import type { ActivityToast, FarmState, Season, WeatherType, WorldClock } from "../lib/types";
+import type { ActivityToast, FarmState, ForecastDay, Season, WeatherType, WindDirection, WorldClock } from "../lib/types";
 import { getTile } from "../lib/types";
-import { SEASON_META, SEASON_ORDER } from "../lib/catalog";
+import { SEASON_META, SEASON_ORDER, SEASONAL_WIND_DIRECTION } from "../lib/catalog";
 
 /* ------------------------------------------------------------------ */
 /* Shared deterministic helpers (used across the sim modules)          */
@@ -244,12 +244,23 @@ export function advanceClockAndWeather(
   // --- Day / night ---
   let t = c.timeOfDay + dt / DAY_LENGTH_SECONDS;
   if (!Number.isFinite(t)) t = 0.5;
+  let dayRolled = false;
   while (t >= 1) {
     t -= 1;
     c.dayCount += 1;
     advanceSeasonDay(state, nowMs);
+    dayRolled = true;
   }
   c.timeOfDay = t;
+  if (dayRolled || !isAlmanacFresh(c)) {
+    const before = { dry: !!c.drySpell, frost: !!c.gustyFrost };
+    refreshAlmanac(state);
+    if (dayRolled && c.drySpell && !before.dry) {
+      pushFarmEvent(state, "A warm dry spell settles in — ditches & hedgerows keep beds from parching.", "info", nowMs, "dryspell");
+    } else if (dayRolled && c.gustyFrost && !before.frost) {
+      pushFarmEvent(state, "Gusty frost on the wind today — hedgerows shelter the beds behind them.", "info", nowMs, "gustyfrost");
+    }
+  }
 
   // --- Weather transitions ---
   let guard = 0;
@@ -297,4 +308,93 @@ export function advanceClockAndWeather(
   }
 
   return { rainOccurred, stormDamagedFence };
+}
+
+
+/* ------------------------------------------------------------------ */
+/* SimFarm 5-day Almanac, prevailing wind & gentle seasonal hazards    */
+/* ------------------------------------------------------------------ */
+
+export const FORECAST_DAYS = 5;
+
+/** Seasonal almanac weather odds (sunny, breezy, rain, storm). */
+const SEASON_WEATHER_WEIGHTS: Record<Season, Array<[WeatherType, number]>> = {
+  spring: [["sunny", 0.4], ["breezy", 0.2], ["rain", 0.3], ["storm", 0.1]],
+  summer: [["sunny", 0.6], ["breezy", 0.15], ["rain", 0.17], ["storm", 0.08]],
+  autumn: [["sunny", 0.32], ["breezy", 0.33], ["rain", 0.25], ["storm", 0.1]],
+  winter: [["sunny", 0.38], ["breezy", 0.32], ["rain", 0.2], ["storm", 0.1]],
+};
+
+function forecastNote(weather: WeatherType, drySpell: boolean, gustyFrost: boolean): string {
+  if (drySpell) return "Dry spell — irrigation ditches keep beds moist";
+  if (gustyFrost) return "Gusty frost — hedgerows shelter the beds";
+  switch (weather) {
+    case "sunny":
+      return "Warm sunshine for growing";
+    case "breezy":
+      return "Soft breeze over the fields";
+    case "rain":
+      return "Gentle rain waters the crops";
+    default:
+      return "Storm — animals head for shelter";
+  }
+}
+
+/** The season `offset` days after a clock at (season, dayInSeason). */
+export function seasonAfterDays(season: Season, dayInSeason: number, offset: number): Season {
+  const idx = Math.max(0, SEASON_ORDER.indexOf(season));
+  const d = Math.max(0, dayInSeason - 1) + Math.max(0, offset);
+  return SEASON_ORDER[(idx + Math.floor(d / DAYS_PER_SEASON)) % SEASON_ORDER.length];
+}
+
+/** Deterministic almanac entry for absolute in-game day `day` in `season`. */
+export function forecastForDay(seed: number, day: number, season: Season, dayOffset = 0): ForecastDay {
+  const r = hash01(seed, day, 0xa1a7);
+  let acc = 0;
+  let weather: WeatherType = "sunny";
+  for (const [w, p] of SEASON_WEATHER_WEIGHTS[season]) {
+    acc += p;
+    if (r < acc) {
+      weather = w;
+      break;
+    }
+  }
+  const hazard = hash01(seed, day, 0xd5e1);
+  const drySpell = season === "summer" && weather === "sunny" && hazard < 0.6;
+  const gustyFrost =
+    (season === "autumn" && weather === "breezy" && hazard < 0.65) ||
+    (season === "winter" && (weather === "breezy" || weather === "sunny") && hazard < 0.55);
+  const out: ForecastDay = { dayOffset, season, weather, note: forecastNote(weather, drySpell, gustyFrost) };
+  if (drySpell) out.drySpell = true;
+  if (gustyFrost) out.gustyFrost = true;
+  return out;
+}
+
+/** Deterministic 5-day almanac starting today, keyed on the farm seed and day count. */
+export function buildWeatherForecast(seed: number, dayCount: number, season: Season, dayInSeason: number): ForecastDay[] {
+  const out: ForecastDay[] = [];
+  for (let i = 0; i < FORECAST_DAYS; i++) {
+    out.push(forecastForDay(seed, dayCount + i, seasonAfterDays(season, dayInSeason, i), i));
+  }
+  return out;
+}
+
+/** True when the stored almanac still describes today (right length, season & wind). */
+export function isAlmanacFresh(c: WorldClock): boolean {
+  const f = c.weatherForecast;
+  return Array.isArray(f) && f.length === FORECAST_DAYS && f[0]?.season === (c.season ?? "spring") && !!c.windDirection;
+}
+
+/** Recompute the almanac, prevailing wind and today's gentle hazards. Idempotent. */
+export function refreshAlmanac(state: FarmState): void {
+  const c = state.clock;
+  if (!c) return;
+  ensureSeasonClock(c);
+  const season = c.season ?? "spring";
+  const dayCount = Number.isFinite(c.dayCount) ? c.dayCount : 1;
+  c.weatherForecast = buildWeatherForecast(state.seed ?? 0, dayCount, season, c.dayInSeason ?? 1);
+  c.windDirection = SEASONAL_WIND_DIRECTION[season] as WindDirection;
+  const today = c.weatherForecast[0];
+  c.drySpell = !!today?.drySpell;
+  c.gustyFrost = !!today?.gustyFrost;
 }

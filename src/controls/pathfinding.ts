@@ -3,10 +3,13 @@ import { getTile, inBounds, WORLD_SIZE, type FarmState } from "@/lib/types";
 /**
  * Structures the farmer cannot pass through.
  * Wooden gates stay walkable on foot. Crops, soil, grass, and paths stay walkable on foot.
+ * Irrigation ditches (`tile.hasDitch`) stay walkable on foot and crossable by a tractor.
+ * Hedgerows and shoreline pumps are solid 1×1 obstacles.
  * A riding Vintage Tractor refuses gates, fenced pens, and any tile with a planted crop.
  */
 const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "fence",
+  "hedgerow",
   "barn",
   "coop",
   "fishing_booth",
@@ -15,6 +18,7 @@ const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "windmill",
   "warehouse",
   "sprinkler",
+  "water_pump",
   "trough",
   "scarecrow",
   "ladybug_box",

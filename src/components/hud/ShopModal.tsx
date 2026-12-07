@@ -16,6 +16,7 @@ import {
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   getNextFarmerHireCost,
+  getSeasonalPriceTrend,
   getStructureFootprint,
   HARVEST_ITEMS,
   HARVEST_ITEM_IDS,
@@ -23,6 +24,8 @@ import {
   QUALITY_MULTIPLIER,
   MAX_FARMERS,
   PARCEL_CATALOG,
+  TRACTOR_IMPLEMENT_IDS,
+  TRACTOR_IMPLEMENTS,
 } from "@/lib/catalog";
 import {
   WORLD_SIZE,
@@ -36,6 +39,7 @@ import {
   type QualityTier,
   type ParcelId,
   type PlayerAction,
+  type Season,
 } from "@/lib/types";
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
@@ -690,7 +694,12 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
             </div>
           )}
 
-          {tab === "machinery" && <GearList ids={EQUIPMENT_IDS} state={state} onAction={onAction} />}
+          {tab === "machinery" && (
+            <div className="flex flex-col gap-3">
+              <HitchRack state={state} onAction={onAction} />
+              <GearList ids={EQUIPMENT_IDS} state={state} onAction={onAction} />
+            </div>
+          )}
 
           {tab === "expand" && (
             <ul className={grid}>
@@ -800,6 +809,88 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
   );
 }
 
+function HitchRack({
+  state,
+  onAction,
+}: {
+  state: FarmState;
+  onAction: (action: PlayerAction) => void;
+}) {
+  return (
+    <section className="flex flex-col gap-2">
+      <SectionHeading hint="Auto-hitches on the Vintage Tractor">Vintage Tractor Hitch Rack</SectionHeading>
+      <ul className={grid}>
+        {TRACTOR_IMPLEMENT_IDS.map((id) => {
+          const item = TRACTOR_IMPLEMENTS[id];
+          const owned = state.inventory.implements?.[id] === true;
+          return (
+            <ShopCard
+              key={id}
+              accent={item.accentColor}
+              title={item.name}
+              badges={
+                <span className={`${tag} ink-pill text-[var(--ink)]`} style={{ background: item.accentColor }}>
+                  {item.effectBadge}
+                </span>
+              }
+              description={item.description}
+              pills={<PricePill cost={item.cost} coins={state.coins} />}
+              actions={
+                owned ? (
+                  <StatPill tone="forest">
+                    <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden />
+                    Owned
+                  </StatPill>
+                ) : (
+                  <button
+                    type="button"
+                    className={btnWheat}
+                    disabled={state.coins < item.cost}
+                    onClick={() => onAction({ type: "buy_implement", implementId: id })}
+                  >
+                    Buy Implement
+                  </button>
+                )
+              }
+            />
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function PriceSparkline({ points }: { points: Array<{ season: Season; mult: number }> }) {
+  if (points.length === 0) return null;
+  const values = points.map((point) => point.mult);
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  const span = Math.max(0.04, high - low);
+  const width = 56;
+  const height = 18;
+  const coords = values
+    .map((value, index) => {
+      const x = values.length === 1 ? width / 2 : (index / (values.length - 1)) * (width - 4) + 2;
+      const y = height - 3 - ((value - low) / span) * (height - 6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  const now = values[0] ?? 1;
+  const hint = now >= high - 0.001 ? "Sell!" : now <= low + 0.001 ? "Hold!" : "Steady";
+  const stroke = hint === "Sell!" ? "#355137" : hint === "Hold!" ? "#b84b3d" : "#8a6230";
+  return (
+    <span
+      className="inline-flex items-center gap-1"
+      title={points.map((point) => `${point.season} ${point.mult.toFixed(2)}×`).join(" · ")}
+    >
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden>
+        <polyline fill="none" stroke={stroke} strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round" points={coords} />
+      </svg>
+      <span className="text-[10px] font-semibold">{hint}</span>
+    </span>
+  );
+}
+
 function GearList({
   ids,
   state,
@@ -882,6 +973,8 @@ function SellGroup({
           const count = state.inventory.harvest[id] ?? 0;
           const price = unitPrice(state, id, festival);
           const featured = state.market.featuredItem === id;
+          const trend = getSeasonalPriceTrend(state, id);
+          const ribbonBonus = state.countyFair?.ribbonBonuses?.[id] ?? 0;
           const storedQuality = state.inventory.quality?.[id];
           const heirloom = Math.max(0, Math.min(count, storedQuality?.heirloom ?? 0));
           const fine = Math.max(0, Math.min(count - heirloom, storedQuality?.fine ?? 0));
@@ -905,6 +998,10 @@ function SellGroup({
                   {item.kind === "artisan" && <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Artisan</span>}
                   {featured && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>}
                   {festival && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>+35%</span>}
+                  {ribbonBonus > 0 && (
+                    <span className={`${tag} ink-pill bg-[#6FAAA0] text-[var(--ink)]`}>Blue-Ribbon +8%</span>
+                  )}
+                  <PriceSparkline points={trend} />
                 </>
               }
               description={festival ? "Festival price" : undefined}

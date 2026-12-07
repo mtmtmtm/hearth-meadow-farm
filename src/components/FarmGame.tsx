@@ -22,6 +22,7 @@ import {
   type FarmState,
   type FishSpecies,
   type MachineryId,
+  type MapLensMode,
   type PlanKind,
   type PlayerAction,
   type QueuedTask,
@@ -58,6 +59,10 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
       return "fence";
     case "gate":
       return "gate";
+    case "ditch":
+      return "ditch";
+    case "hedgerow":
+      return "hedgerow";
     case "herd":
       return "herd";
     case "spray":
@@ -75,12 +80,16 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
 function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): FarmerWorkKind {
   switch (kind) {
     case "till":
+    case "ditch":
+    case "clear_ditch":
       return "till";
     case "water":
       return "water";
     case "plant":
+    case "hedgerow":
       return "plant";
     case "harvest":
+    case "trim_hedgerow":
       return "harvest";
     case "stock_fish":
     case "harvest_fish":
@@ -127,6 +136,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const [hoveredTile, setHoveredTile] = useState<{ x: number; z: number } | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<SelectedTarget | null>(null);
   const [carryingAnimalId, setCarryingAnimalId] = useState<string | null>(null);
+  const [mapLens, setMapLens] = useState<MapLensMode>("none");
   const [muted, setMuted] = useState(false);
   const [isVisiting, setIsVisiting] = useState(false);
   const [visitingFarmLabel, setVisitingFarmLabel] = useState<string | undefined>(undefined);
@@ -325,6 +335,14 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           }
           return handleAction({ type: "place_gate", x: task.tx, z: task.tz }).ok;
         }
+        case "ditch":
+          return handleAction({ type: "dig_ditch", x: task.tx, z: task.tz }).ok;
+        case "clear_ditch":
+          return handleAction({ type: "clear_ditch", x: task.tx, z: task.tz }).ok;
+        case "hedgerow":
+          return handleAction({ type: "place_hedgerow", x: task.tx, z: task.tz }).ok;
+        case "trim_hedgerow":
+          return handleAction({ type: "trim_hedgerow", x: task.tx, z: task.tz }).ok;
         case "herd":
           return handleAction({ type: "herd_bell", x: task.tx, z: task.tz }).ok;
         case "spray":
@@ -866,12 +884,18 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         cameraResetSignal={cameraResetSignal}
         cameraZoomSignal={cameraZoomSignal}
         focusTargetSignal={focusTargetSignal}
+        mapLens={mapLens}
       />
 
       <FarmHUD
         state={activeStateRef.current}
         toolMode={toolMode}
         onToolModeChange={handleToolModeChange}
+        mapLens={mapLens}
+        onMapLensChange={(lens) => {
+          playUiClick("tap");
+          setMapLens(lens);
+        }}
         selectedCrop={selectedCrop}
         onSelectedCropChange={setSelectedCrop}
         selectedFieldCrop={selectedFieldCrop}

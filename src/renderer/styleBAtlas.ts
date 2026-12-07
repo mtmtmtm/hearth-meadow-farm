@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { CROP_CATALOG, FISH_CATALOG } from "@/lib/catalog";
 import type {
   AnimalProductId, AnimalSpecies, ArtisanProductId, CompanionSpecies, CropId, FarmerWorkKind, FishSpecies,
-  HarvestItemId, PestType, Season, StructureType,
+  HarvestItemId, PestType, Season, StructureType, TractorImplementId,
 } from "@/lib/types";
 
 export const STYLE_B = {
@@ -2253,7 +2253,160 @@ function paintVillager(a: Artist, accent: string, variant: number, step: -1 | 0 
   g.restore();
 }
 
-type IllustratedBuilding = "barn" | "warehouse" | "coop" | "fishing_booth" | keyof typeof WORKSHOP_SIZES | "bench";
+function paintShorelinePump(a: Artist) {
+  const { p, shape, line } = a;
+  shape("M-24-9 L7-17 L25-9 L24-3 L-7 3 L-24-3Z", p.woodLight, p.woodDark, -15, 3);
+  line("M-15-7 l15 5 M-6-10 l15 5 M5-13 l15 5", p.woodDark, .95);
+  shape("M-10-7 L-11-30 Q-13-39-2-41 Q8-42 10-31 L8-10 Q0-4-10-7Z",
+    "#77847a", "#50564b", -40, -7);
+  line("M-8-27 Q-1-23 8-27 M-7-30 v16 M-5-40 l24-8 M16-48 l8 3", p.ink, 2);
+  line("M-4-38 L17-46 M-6-29 v12", "#baa987", 1.1);
+  shape("M5-29 Q15-33 21-27 Q25-23 23-16 L18-16 Q20-23 14-24 L6-22Z",
+    "#849991", "#4e655e", -32, -16);
+  shape("M21-14 Q16-8 21-8 Q26-8 21-14Z", p.pond, p.deep, -14, -8, .5);
+  line("M19-6 q4-1 7 0", p.paper, .9);
+}
+
+function paintHedgerow(a: Artist, links: number, overgrown: boolean) {
+  const { p, g, shape, line, leaf } = a;
+  const rand = seededInk(289);
+  const shrub = (x: number, y: number, scaleX: number, scaleY: number) => {
+    g.save();
+    g.translate(x, y);
+    g.scale(scaleX, scaleY);
+    shape("M-23-4 Q-30-10-23-17 Q-25-24-16-25 Q-14-35-5-30 Q1-39 9-31 Q19-34 19-24 Q30-21 24-13 Q30-6 21-2 Q0 5-23-4Z",
+      "#8fa653", p.shade, -34, 2, .85);
+    for (let i = 0; i < 15; i++) {
+      const px = (rand() - .5) * 38, py = -7 - rand() * 17;
+      leaf(px, py, 3 + rand() * 6, rand() * 2.4 - 1.2, i % 3 ? p.leaf : p.shoot, p.shoot, .24);
+      if (i % 6 === 0) flower(a, px, py - 2, 1.5, i % 2 ? p.cream : p.blossom, p.wheat, 5);
+    }
+    g.restore();
+  };
+  if (links & 2) shrub(-16, -8, .94, .78);
+  if (links & 8) shrub(16, -8, .94, .78);
+  if (links & 4) shrub(-16, 0, .94, .86);
+  if (links & 1) shrub(16, 0, .94, .86);
+  if (overgrown) {
+    for (const x of [-14, 1, 12]) {
+      line(`M${x} -18 q3 -15 0 -28`, p.shade, 1.45);
+      leaf(x, -32, 13, x * .059, p.leaf);
+      leaf(x + 1, -38, 11, x * -.066, p.shoot);
+    }
+  }
+  shrub(0, 0, .99, 1);
+}
+
+function paintFarmhouseUpgrade(a: Artist, tier: 1 | 2 | 3) {
+  const { p, shape, line, oval } = a;
+  if (tier < 2) return;
+  line("M-10-141 v-28 M-25-159 h30 M-25-159 l6-3 m-6 3 l6 3", p.ink, 1.9);
+  shape("M-10-163 Q-20-165-20-172 Q-15-173-13-169 Q-9-166-6-171 L-6-175 L-3-179 L-1-176 L3-175 L0-173 Q0-164-6-163Z",
+    "#e5bf62", "#9e6f38", -179, -163, .8);
+  line("M-5-172 q1-2 3-2", p.cream, .85);
+  farmhouseFlowers(a, -47, -19, .30, 92);
+  farmhouseFlowers(a, 71, -30, -.55, 441);
+  hangingLantern(a, [-79, -36]);
+  if (tier < 3) return;
+  shape("M-45-117 L-25-136 L-4-119 L-4-95 L-26-88 L-45-98Z", p.woodLight, p.wood, -136, -90);
+  shape("M-50-116 L-27-142 L-2-123 L-4-116 L-27-134 L-47-112Z", "#bc775c", p.red, -141, -113);
+  shape("M-39-114 L-27-122 L-12-113 L-12-100 L-27-95 L-39-101Z", "#809789", "#4c6a61", -122, -95, .9);
+  line("M-27-121 v25 M-39-107 l12 4 15-5", p.woodDark, 1.45);
+  line("M-37-113 l5-3 M-24-117 l5 3", p.paper, .7, .69);
+  for (const [x, y] of [[-65, -46], [-34, -39]]) {
+    line(`M${x} ${y-15} l-5 12 h10Z`, p.woodDark, .8);
+    oval(x, y - 2, 7, 4, p.leaf, 0, .5);
+    shape(`M${x-7} ${y} q7 3 14 0 q-3 8-7 7 q-4 0-7-7Z`, p.woodLight, p.wood, y, y+7, .54);
+    flower(a, x - 3, y - 4, 1.8, p.blossom, p.wheat, 5);
+    flower(a, x + 3, y - 3, 1.7, p.cream, p.wheat, 5);
+  }
+}
+
+function pennants(a: Artist, left: number, top: number, right: number, bottom: number) {
+  const { p, shape, line } = a;
+  const sag = (t: number) => top + (bottom - top) * t + 36 * t * (1 - t);
+  line(`M${left} ${top} Q${(left+right)/2} ${(top+bottom)/2+18} ${right} ${bottom}`, p.woodDark, 1.1);
+  for (let i = 1; i <= 6; i++) {
+    const t = i / 7, x = left + (right - left) * t, y = sag(t);
+    shape(`M${x-4} ${y-1} L${x+4} ${y+1} L${x+1} ${y+9}Z`,
+      [p.red, p.wheat, p.pond, "#75899c"][i % 4], null, 0, 0, .44);
+  }
+}
+
+function paintFairStand(a: Artist) {
+  const { g, p, shape, oval, line } = a;
+  pennants(a, -63, -86, 39, -58);
+  g.save();
+  g.translate(18, -17);
+  g.scale(.6, .6);
+  paintCrate(a);
+  shape("M-6-13 l-3 13 8-4 6 4 2-13Z", "#52778a", "#355a77", -13, 0, .75);
+  oval(0, -13, 8, 7, "#628da5", 0, 1);
+  oval(0, -13, 4.6, 4.4, p.wheat, 0, .6);
+  line("M-3-15 l2-1 M6-21 v-5 m-3 2 h6", p.cream, 1.1);
+  g.restore();
+}
+
+function paintVillage(a: Artist, tier: 0 | 1 | 2 | 3) {
+  const { g, p, shape, line, oval } = a;
+  const cottage = (x: number, y: number, scale: number) => {
+    g.save();
+    g.translate(x, y);
+    g.scale(scale, scale);
+    shape("M-36-22 L-15-47 L23-34 L34-26 L32-5 L2 1 L-36-10Z", "#c5a785", "#a9947a", -40, 0, .8);
+    shape("M-41-23 L-16-53 L20-46 L39-28 L8-34 L-17-47 L-34-21Z", "#a27367", "#8e6960", -53, -22, .8);
+    line("M-26-22 v13 M-8-29 v25 M15-30 v25 M-35-14 L2-3 L32-10", "#856b5b", 1.2);
+    shape("M-21-25 l8 1 v9 l-8-1Z M16-24 l8-2 v9 l-8 2Z", "#8c9a8a", null, 0, 0, .56);
+    g.restore();
+  };
+  oval(0, 1, tier === 0 ? 34 : tier === 1 ? 79 : 84, 5, "#8a8d657d", -.025);
+  if (tier >= 1) {
+    cottage(-43, -9, 1);
+    shape("M-57-53 l-1-14 8-2 2 14Z", "#9a8173", null, 0, 0, .7);
+    line("M-58-66 l8-2", "#b7a08b", 1.1);
+  }
+  if (tier >= 2) {
+    cottage(12, -10, .96);
+    shape("M2-26 L33-20 L29-9 L-4-15Z", "#b79272", null, 0, 0, .65);
+    line("M4-25 l-5 11 M13-23 l-4 11 M23-22 l-4 11", p.paper, 2.2, .58);
+    line("M-3-14 v10 M28-10 v7", "#776957", 1.8);
+  }
+  if (tier >= 3) {
+    shape("M45-67 L64-70 L72-62 L71-10 L48-7Z", "#c5b393", "#a3917e", -70, -7, .8);
+    shape("M40-65 L54-96 L76-64 Q59-59 40-65Z", "#8e887e", "#746f67", -96, -64, .85);
+    oval(57, -51, 7, 7, "#daceac", 0, .75);
+    line("M57-56 v5 l4 1 M54-97 v-5", "#746454", 1.2);
+    pennants(a, 30, -24, 70, -32);
+  }
+  shape("M-27-1 L-29-8 Q-28-15-23-16 Q-17-15-17-7 L-16 0Z", "#c4b299", "#ab9d83", -17, 0, .84);
+  line("M-24-9 h2 M-24-6 h3 M-12 0 v-24", "#796b5b", 1.65);
+  shape("M-23-23 l19 2 5 4-7 3-17-2Z", "#b29471", "#9a795f", -24, -14, .65);
+  line("M-20-20 l11 1", p.paper, .66);
+}
+
+function paintHitch(a: Artist, implement: TractorImplementId) {
+  const { p, line, shape, oval } = a;
+  line("M15-9 L-2-8 L-9-5", p.ink, 2.6);
+  line("M14-10 L0-9", p.woodLight, 1.1);
+  if (implement === "plow") {
+    shape("M1-9 Q-5-1-20 0 Q-16-9-7-12Z", "#a4a393", "#686c63", -12, 0, .9);
+    line("M-16-3 q8-1 14-6", p.paper, 1);
+  } else if (implement === "seed_drill") {
+    shape("M-18-16 L0-15 L-3-7 L-15-6Z", "#8fa361", p.leaf, -16, -6, .85);
+    line("M-16-15 l13 1 M-13-7 v5 M-8-7 v5", p.paper, .85);
+    oval(-14, -4, 4, 4, p.woodDark, 0, .68);
+  } else if (implement === "reaper") {
+    oval(-10, -10, 8, 6, p.wheat, 0, .86);
+    line("M-10-15 v10 M-17-10 h14 M-16-13 l12 6", p.woodDark, .92);
+    shape("M-22-5 L2-6 L-2-1 L-20 1Z", "#a39a7b", null, 0, 0, .74);
+  } else {
+    shape("M-16-13 Q-18-19-9-19 Q2-20 2-13 L0-6 L-15-5Z", p.pond, p.deep, -19, -5, .83);
+    line("M-13-9 Q-18-8-21-4 M-12-16 l7-1", p.paper, 1.15);
+    oval(-23, -3, 3, 1, "#c9d5a2", -.27);
+  }
+}
+
+type IllustratedBuilding = "barn" | "warehouse" | "coop" | "fishing_booth" | keyof typeof WORKSHOP_SIZES | "bench" | "water_pump" | "hedgerow";
 
 function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuilding>, damaged: boolean, lowFeed: boolean, season: Season) {
   const { g, p, shape, line, oval } = a;
@@ -2727,12 +2880,23 @@ export class StyleBAtlas {
     return this.sprite("status/" + icon, 40, 37, 5, a => paintStatus(a, icon));
   }
 
-  structure(type: StructureType, damaged = false, lowFeed = false, season: Season = "spring") {
-    if (type === "barn") return this.sprite("structure/barn", ...FARMHOUSE_SIZE, paintFarmhouse);
+  structure(type: StructureType, damaged = false, lowFeed = false, season: Season = "spring",
+    variants: { farmhouseTier?: 1 | 2 | 3; fair?: boolean; hedgeLinks?: number; overgrown?: boolean } = {}) {
+    const { farmhouseTier = 1, fair = false, hedgeLinks = 0, overgrown = false } = variants;
+    if (type === "barn") return this.sprite(`structure/barn/${farmhouseTier}`, ...FARMHOUSE_SIZE, a => {
+      paintFarmhouse(a);
+      paintFarmhouseUpgrade(a, farmhouseTier);
+    });
+    if (type === "water_pump") return this.sprite("structure/water_pump", 58, 61, 7, paintShorelinePump);
+    if (type === "hedgerow") return this.sprite(`structure/hedgerow/${hedgeLinks}/${overgrown}`, 92, 62, 9,
+      a => paintHedgerow(a, hedgeLinks, overgrown));
     if (type === "warehouse") return this.sprite("structure/warehouse", 176, 150, 5, paintWarehouse);
     if (type === "coop") return this.sprite("structure/coop", ...ANIMAL_HOUSE_SIZE, paintAnimalHouse);
     if (type === "fishing_booth") return this.sprite("structure/fishing_booth", ...FISHING_BOOTH_SIZE, paintFishingBooth);
-    if (type === "farm_stand") return this.sprite("structure/farm_stand", ...WORKSHOP_SIZES.farm_stand, paintFarmStand);
+    if (type === "farm_stand") return this.sprite(`structure/farm_stand/${fair}`, ...WORKSHOP_SIZES.farm_stand, a => {
+      paintFarmStand(a);
+      if (fair) paintFairStand(a);
+    });
     if (type === "bench") return this.sprite("structure/bench", 84, 54, 8, paintBench);
     if (type === "preserves_kitchen" || type === "creamery" || type === "smokehouse") {
       const [width, height, bottom] = WORKSHOP_SIZES[type];
@@ -2830,8 +2994,29 @@ export class StyleBAtlas {
     }, false);
   }
 
-  farmhouseLights() {
-    return this.sprite("farmhouse_lights", ...FARMHOUSE_SIZE, a => {
+  villageHorizon(tier: 0 | 1 | 2 | 3) {
+    return this.sprite(`village/${tier}`, 174, 117, 8, a => paintVillage(a, tier));
+  }
+
+  hitch(implement: TractorImplementId) {
+    return this.sprite(`hitch/${implement}`, 62, 30, 5, a => paintHitch(a, implement));
+  }
+
+  ditchBlueprint(links: number) {
+    return this.sprite(`ditch/blueprint/${links}`, 64, 64, 32, ({ g, p, line, oval }) => {
+      const ends = [[32, 0], [-32, 0], [0, 32], [0, -32]];
+      g.setLineDash([4, 2]);
+      for (const [i, [x, y]] of ends.entries()) {
+        if (links & (1 << i)) line(`M0 0 L${x} ${y}`, p.deep, 6);
+      }
+      if (!links) line("M-14 0 Q0 4 14 0", p.deep, 6);
+      g.setLineDash([]);
+      oval(0, 0, 3, 3, p.pond);
+    }, false);
+  }
+
+  farmhouseLights(tier: 1 | 2 | 3 = 1) {
+    return this.sprite(`farmhouse_lights/${tier}`, ...FARMHOUSE_SIZE, a => {
       for (const window of FARMHOUSE_WINDOWS) farmhouseWindow(a, window, true);
       // Mask the trim and plants painted in front of the glass in the base sprite.
       a.g.save();
@@ -2841,7 +3026,13 @@ export class StyleBAtlas {
       farmhouseFlowers(a, -90, -55, .30, 54);
       farmhouseFlowers(a, 5, -44, -.52, 93);
       farmhouseIvy(a);
+      if (tier >= 2) paintFarmhouseUpgrade(a, tier);
       a.g.restore();
+      if (tier >= 2) hangingLantern(a, [-79, -36], true);
+      if (tier === 3) {
+        a.shape("M-38-113 L-28-120 V-104 L-38-108Z M-38-106 L-28-102 V-97 L-38-102Z M-26-120 L-13-112 V-109 L-26-104Z M-26-102 L-13-107 V-101 L-26-97Z",
+          "#ffc879", null, 0, 0, 0);
+      }
     }, false);
   }
 

@@ -3525,6 +3525,639 @@ test("legacy 1×1 saves grow buildings into free footprints and keep tightly pac
   assertSane(legacy);
 });
 
+/* ------------------------------------------------------------------ */
+/* SimFarm (1993) Waves 1 + 2 + 3                                       */
+/* ------------------------------------------------------------------ */
+
+const { DITCH_COST, HEDGEROW_COST, TRACTOR_IMPLEMENTS, seasonalPriceMultiplier } = catalog;
+
+/** Reset a tile to bare open ground for a focused scenario. */
+function bare(s: FarmState, x: number, z: number, ground: "grass" | "soil" | "path" = "grass", elevation?: number): Tile {
+  const t = getTile(s, x, z)!;
+  t.ground = ground;
+  t.structure = null;
+  t.crop = null;
+  t.pest = null;
+  t.wildflower = 0;
+  if (elevation !== undefined) t.elevation = elevation;
+  return t;
+}
+
+function sunnyNoon(s: FarmState): void {
+  s.clock.weather = "sunny";
+  s.clock.nextWeather = "sunny";
+  s.clock.weatherChangedAt = T0;
+  s.clock.weatherDurationMs = 3_600_000;
+  s.clock.rainIntensity = 0;
+  s.clock.timeOfDay = 0.5;
+}
+
+console.log("\nSimFarm Wave 1 — Almanac, price calendar & standing ledger");
+test("5-day almanac is deterministic, rolls forward each day and survives legacy upgrades", () => {
+  const s = createInitialFarmState(T0);
+  const f = s.clock.weatherForecast!;
+  assert.equal(f.length, 5);
+  assert.deepEqual(f.map((d) => d.dayOffset), [0, 1, 2, 3, 4]);
+  assert.deepEqual(f.map((d) => d.season), ["spring", "spring", "spring", "spring", "summer"], "day 5 ahead crosses into summer");
+  assert.ok(f.every((d) => typeof d.note === "string" && d.note.length > 0));
+  assert.equal(s.clock.windDirection, "E", "spring easterlies");
+  assert.equal(!!s.clock.drySpell, !!f[0].drySpell);
+  assert.equal(!!s.clock.gustyFrost, !!f[0].gustyFrost);
+  assert.deepEqual(engine.buildWeatherForecast(s.seed, 1, "spring", 1), f, "same seed + day → same almanac");
+
+  // Rolling into day 2 shifts the almanac by one day.
+  s.clock.timeOfDay = 0.9995;
+  tickSimulation(s, 1, T0 + 1000);
+  assert.equal(s.clock.dayCount, 2);
+  assert.deepEqual({ ...s.clock.weatherForecast![0], dayOffset: 1 }, f[1], "tomorrow's forecast became today's");
+
+  // Gentle hazards are seasonal: dry spells only in summer, gusty frost only autumn/winter.
+  const span = (season: "spring" | "summer" | "autumn" | "winter") =>
+    Array.from({ length: 60 }, (_, d) => weatherMod.forecastForDay(s.seed, d + 1, season));
+  assert.ok(span("summer").some((d) => d.drySpell) && span("summer").every((d) => !d.gustyFrost));
+  assert.ok(span("autumn").some((d) => d.gustyFrost) && span("winter").some((d) => d.gustyFrost));
+  assert.ok(span("spring").every((d) => !d.drySpell && !d.gustyFrost), "spring is hazard-free");
+  assert.ok(span("summer").filter((d) => d.drySpell).every((d) => d.weather === "sunny"));
+
+  const old = createInitialFarmState(T0);
+  delete old.clock.weatherForecast;
+  delete old.clock.windDirection;
+  delete old.clock.drySpell;
+  ensureFarmStateUpgraded(old);
+  assert.equal(old.clock.weatherForecast!.length, 5);
+  assert.equal(old.clock.windDirection, "E");
+  // Changing season re-reads the almanac and the prevailing wind.
+  assert.ok(act(old, { type: "set_season_debug", season: "autumn" }).ok);
+  assert.equal(old.clock.windDirection, "W");
+  assert.equal(old.clock.weatherForecast![0].season, "autumn");
+});
+
+test("seasonal price calendar: in-season gluts, off-season premiums, Blue-Ribbon bonus on top", () => {
+  const s = createInitialFarmState(T0);
+  const spring = engine.rollMarket(s.seed, T0, "spring");
+  const winter = engine.rollMarket(s.seed, T0, "winter");
+  const summer = engine.rollMarket(s.seed, T0, "summer");
+  for (const [season, m] of [["spring", spring], ["winter", winter], ["summer", summer]] as const) {
+    for (const id of catalog.HARVEST_ITEM_IDS) {
+      if (id === m.featuredItem) {
+        assert.ok(m.multipliers[id] >= 1.4, "featured item still shines");
+        continue;
+      }
+      const base = seasonalPriceMultiplier(id, season);
+      assert.ok(m.multipliers[id] >= base * 0.92 - 0.011 && m.multipliers[id] <= base * 1.08 + 0.011, `${id} ${season} ${m.multipliers[id]} vs ${base}`);
+    }
+  }
+  if (spring.featuredItem !== "turnip" && winter.featuredItem !== "turnip") {
+    assert.ok(spring.multipliers.turnip < winter.multipliers.turnip, "turnips are cheap in their spring glut");
+  }
+  if (spring.featuredItem !== "wheat" && summer.featuredItem !== "wheat") {
+    assert.ok(summer.multipliers.wheat < spring.multipliers.wheat, "wheat is cheapest in summer");
+  }
+  // Season change re-prices today's board along the calendar.
+  assert.ok(act(s, { type: "set_season_debug", season: "summer" }).ok);
+  const want = engine.rollMarket(s.seed, s.market.refreshesAt - 3_600_000, "summer");
+  assert.deepEqual(s.market.multipliers, want.multipliers);
+
+  // A Blue Ribbon permanently lifts that item's price by +8% (capped at +24%).
+  const before = progressionMod.unitPrice(s, "pumpkin", "common", 1);
+  s.countyFair!.ribbonBonuses = { pumpkin: 0.08 };
+  const after = progressionMod.unitPrice(s, "pumpkin", "common", 1);
+  assert.ok(after > before, `${after} > ${before}`);
+  s.countyFair!.ribbonBonuses = { pumpkin: 5 };
+  assert.equal(progressionMod.ribbonBonus(s, "pumpkin"), 0.24);
+  assert.ok(Math.abs(engine.effectivePriceMultiplier(s, "pumpkin") - s.market.multipliers.pumpkin * 1.24 * progressionMod.demandMultiplier(s, "pumpkin")) < 1e-9);
+});
+
+test("standing ledger: defaults, clamped rules, season income & expenses booked by category", () => {
+  const s = createInitialFarmState(T0);
+  const l = s.ledger!;
+  assert.deepEqual(
+    { t: l.sellPriceThreshold, c: l.pantryCushion, a: l.autoSellEnabled, inc: l.seasonIncome, exp: l.seasonExpenses },
+    { t: 1.05, c: 2, a: false, inc: { market: 0, stand: 0, orders: 0, fair: 0 }, exp: { seeds: 0, animals: 0, buildings: 0, crew: 0 } }
+  );
+  s.coins = 5000;
+  assert.ok(act(s, { type: "buy_seed", cropId: "turnip", quantity: 2 }).ok);
+  assert.equal(l.seasonExpenses.seeds, 16);
+  assert.ok(act(s, { type: "buy_animal", species: "chicken" }).ok);
+  assert.equal(l.seasonExpenses.animals, catalog.ANIMAL_CATALOG.chicken.buyPrice);
+  const hire = act(s, { type: "hire_farmer" });
+  assert.ok(hire.ok);
+  assert.equal(l.seasonExpenses.crew, -hire.coinsDelta!);
+  bare(s, 10, 22);
+  assert.ok(act(s, { type: "place_fence", x: 10, z: 22 }).ok);
+  bare(s, 10, 24);
+  assert.ok(act(s, { type: "dig_ditch", x: 10, z: 24 }).ok);
+  assert.equal(l.seasonExpenses.buildings, 4 + DITCH_COST);
+  assert.ok(act(s, { type: "harvest", x: 11, z: 13 }).ok);
+  const sale = act(s, { type: "sell_all_harvest" });
+  assert.ok(sale.ok);
+  assert.equal(l.seasonIncome.market, sale.coinsDelta);
+
+  const r = act(s, { type: "set_ledger_rules", sellPriceThreshold: 9, pantryCushion: -4, autoSellEnabled: true });
+  assert.ok(r.ok, r.message);
+  assert.deepEqual([l.sellPriceThreshold, l.pantryCushion, l.autoSellEnabled], [1.35, 0, true]);
+  assert.ok(act(s, { type: "set_ledger_rules", sellPriceThreshold: 0.2 }).ok);
+  assert.equal(l.sellPriceThreshold, 0.9);
+  assert.equal(l.autoSellEnabled, true, "untouched dials keep their value");
+
+  // Legacy saves gain a ledger.
+  const old = createInitialFarmState(T0);
+  delete old.ledger;
+  ensureFarmStateUpgraded(old);
+  assert.equal(old.ledger!.pantryCushion, 2);
+});
+
+test("ledger auto-ships surplus above the cushion only when prices clear the threshold", () => {
+  const s = createInitialFarmState(T0);
+  s.inventory.harvest.turnip = 10;
+  s.inventory.harvest.carrot = 10;
+  s.market.multipliers.turnip = 1.3;
+  s.market.multipliers.carrot = 0.8;
+  // Disabled: nothing moves.
+  tickSimulation(s, 0.5, T0 + 20_100);
+  assert.equal(s.inventory.harvest.turnip, 10);
+  assert.ok(act(s, { type: "set_ledger_rules", sellPriceThreshold: 1.05, pantryCushion: 2, autoSellEnabled: true }, T0 + 20_200).ok);
+  const coins0 = s.coins;
+  tickSimulation(s, 0.5, T0 + 20_700); // same 20 s window → no check yet
+  assert.equal(s.inventory.harvest.turnip, 10);
+  tickSimulation(s, 0.5, T0 + 40_100);
+  assert.equal(s.inventory.harvest.turnip, 2, "surplus turnips shipped, cushion kept");
+  assert.equal(s.inventory.harvest.carrot, 10, "cheap carrots held for a better season");
+  assert.ok(s.coins > coins0);
+  assert.equal(s.ledger!.seasonIncome.market, s.coins - coins0);
+  assert.ok(s.recentEvents.some((e) => e.id.startsWith("autosell-") && e.text.includes("8 surplus")));
+});
+
+console.log("\nSimFarm Wave 2 — Irrigation ditches & hedgerow windbreaks");
+test("pond-fed gravity ditches flow downhill; a Shoreline Pump pushes water uphill", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  const g = [bare(s, 20, 24, "grass", 0.06), bare(s, 19, 24, "grass", 0.09), bare(s, 18, 24, "grass", 0.2)];
+  for (const t of g) {
+    const r = act(s, { type: "dig_ditch", x: t.x, z: t.z });
+    assert.ok(r.ok, r.message);
+    assert.equal(r.coinsDelta, -DITCH_COST);
+  }
+  assert.deepEqual(g.map((t) => !!t.ditchWet), [true, true, false], "gravity reaches only gently rising ditches");
+  assert.equal(act(s, { type: "dig_ditch", x: 20, z: 24 }).ok, false, "already dug");
+  assert.equal(act(s, { type: "dig_ditch", x: 22, z: 23 }).ok, false, "not in the pond");
+  assert.equal(act(s, { type: "dig_ditch", x: 13, z: 13 }).ok, false, "not under a growing crop");
+  assert.equal(act(s, { type: "dig_ditch", x: 19, z: 15 }).ok, false, "not through a fence");
+
+  // Uphill run beside the pond stays dry until a pump pressurizes it.
+  const up = [bare(s, 20, 23, "path", 0.2), bare(s, 19, 23, "grass", 0.3), bare(s, 18, 23, "grass", 0.45)];
+  for (const t of up) assert.ok(act(s, { type: "dig_ditch", x: t.x, z: t.z }).ok);
+  assert.deepEqual(up.map((t) => !!t.ditchWet), [false, false, false]);
+  bare(s, 20, 22, "path");
+  assert.ok(act(s, { type: "place_machinery", x: 20, z: 22, machineryId: "water_pump" }).ok);
+  assert.deepEqual(up.map((t) => !!t.ditchWet), [true, true, true], "pump lifts water +0.22 per ditch");
+  assert.equal(g[2].ditchWet, true, "the pressurized network also reaches the high gravity ditch");
+  assert.ok(act(s, { type: "demolish", x: 20, z: 22 }).ok);
+  assert.deepEqual(up.map((t) => !!t.ditchWet), [false, false, false], "no pump, no pressure");
+
+  // Demolishing a ditch refunds half and re-flows the network.
+  const coins = s.coins;
+  const d = act(s, { type: "demolish", x: 19, z: 24 });
+  assert.ok(d.ok, d.message);
+  assert.equal(s.coins - coins, Math.floor(DITCH_COST / 2));
+  assert.equal(getTile(s, 19, 24)!.hasDitch, false);
+  assert.equal(g[0].ditchWet, true);
+  // Ditch plans are accepted on diggable ground only.
+  bare(s, 10, 25);
+  assert.ok(act(s, { type: "add_plans", plans: [{ kind: "ditch", x: 10, z: 25 }, { kind: "ditch", x: 20, z: 24 }] }).ok);
+  assert.equal(s.plans.filter((p) => p.kind === "ditch").length, 1);
+  assertSane(s);
+});
+
+test("ditch-fed beds refill toward 0.8, shrug off dry spells and keep sprinklers charged; leaves clog & clearing restores", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  sunnyNoon(s);
+  for (const [x, e] of [[20, 0.06], [19, 0.09]] as const) {
+    bare(s, x, 24, "grass", e);
+    assert.ok(act(s, { type: "dig_ditch", x, z: 24 }).ok);
+  }
+  const fed = bare(s, 19, 25, "soil");
+  const dry = bare(s, 10, 24, "soil");
+  fed.moisture = 0.3;
+  dry.moisture = 0.3;
+  bare(s, 20, 25);
+  assert.ok(act(s, { type: "place_machinery", x: 20, z: 25, machineryId: "sprinkler" }).ok);
+  const sprinkler = getTile(s, 20, 25)!.structure!;
+  sprinkler.charge = 0.2;
+  s.clock.drySpell = true;
+  let now = T0;
+  for (let i = 0; i < 4; i++) cropsMod.tickCropsAndFlora(s, 15, (now += 15_000));
+  assert.ok(fed.moisture >= 0.79, `ditch-fed bed ${fed.moisture}`);
+  assert.ok(dry.moisture < 0.3, `exposed bed dries ${dry.moisture}`);
+  assert.equal(sprinkler.charge, 1, "ditch-fed sprinkler keeps full pressure");
+  assert.ok(engine.isDitchFedTile(s, fed) && !engine.isDitchFedTile(s, dry));
+
+  // Autumn leaves clog one wet ditch (never more than one at a time) until cleared.
+  s.clock.season = "autumn";
+  cropsMod.tickCropsAndFlora(s, 900, (now += 900_000));
+  const clogged = s.tiles.filter((t) => t.ditchClogged);
+  assert.equal(clogged.length, 1);
+  assert.equal(clogged[0].ditchWet, false, "a clogged ditch stops carrying water");
+  cropsMod.tickCropsAndFlora(s, 900, (now += 900_000));
+  assert.equal(s.tiles.filter((t) => t.ditchClogged).length, 1, "one chore at a time");
+  assert.ok(s.recentEvents.some((e) => e.id.startsWith("ditch-clog-")));
+  assert.equal(act(s, { type: "clear_ditch", x: 10, z: 24 }).ok, false, "no ditch there");
+  const c = act(s, { type: "clear_ditch", x: clogged[0].x, z: clogged[0].z });
+  assert.ok(c.ok, c.message);
+  assert.equal(clogged[0].ditchClogged, false);
+  assert.equal(getTile(s, 20, 24)!.ditchWet && getTile(s, 19, 24)!.ditchWet, true, "water flows again");
+  assert.equal(act(s, { type: "clear_ditch", x: 20, z: 24 }).ok, false, "already clear");
+});
+
+test("hedgerows shelter beds downwind from dry spells & gusty frost, host pollinators, and need trimming", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  sunnyNoon(s);
+  bare(s, 10, 20);
+  const r = act(s, { type: "place_hedgerow", x: 10, z: 20 });
+  assert.ok(r.ok, r.message);
+  assert.equal(r.coinsDelta, -HEDGEROW_COST);
+  assert.equal(getTile(s, 10, 20)!.structure!.type, "hedgerow");
+  assert.equal(act(s, { type: "place_hedgerow", x: 10, z: 20 }).ok, false);
+  assert.equal(act(s, { type: "place_hedgerow", x: 13, z: 13 }).ok, false, "not on a crop");
+
+  // Spring easterlies: the 4 tiles east of the hedge (wind blowing toward E) are sheltered.
+  assert.equal(s.clock.windDirection, "E");
+  assert.ok(engine.isWindbreakSheltered(s, 12, 20) && engine.isWindbreakSheltered(s, 14, 20));
+  assert.ok(!engine.isWindbreakSheltered(s, 15, 20), "beyond 4 tiles");
+  assert.ok(!engine.isWindbreakSheltered(s, 8, 20), "the upwind side is exposed");
+  s.clock.windDirection = "W";
+  assert.ok(engine.isWindbreakSheltered(s, 8, 20) && !engine.isWindbreakSheltered(s, 12, 20));
+  s.clock.windDirection = "E";
+
+  const sheltered = bare(s, 12, 20, "soil");
+  const exposed = bare(s, 12, 23, "soil");
+  sheltered.moisture = exposed.moisture = 0.6;
+  s.clock.drySpell = true;
+  cropsMod.tickCropsAndFlora(s, 20, T0 + 20_000);
+  const ratio = (0.6 - exposed.moisture) / (0.6 - sheltered.moisture);
+  assert.ok(ratio > 1.7 && ratio < 1.9, `exposed beds dry 1.8× faster (${ratio.toFixed(3)})`);
+  s.clock.drySpell = false;
+
+  s.clock.gustyFrost = true;
+  const fs = computeCropEnvironment(s, sheltered, T0);
+  const fe = computeCropEnvironment(s, exposed, T0);
+  assert.ok(fs.factors.includes("Hedgerow Shelter") && !fs.factors.includes("Gusty Frost"));
+  assert.ok(fe.factors.includes("Gusty Frost"));
+  s.clock.gustyFrost = false;
+  const calm = computeCropEnvironment(s, exposed, T0);
+  assert.ok(Math.abs(fe.multiplier / calm.multiplier - cropsMod.GUSTY_FROST_GROWTH) < 1e-9);
+
+  // Pollinator habitat within 2 tiles.
+  for (let z = 19; z <= 25; z++) for (let x = 8; x <= 14; x++) getTile(s, x, z)!.wildflower = 0;
+  const bed = bare(s, 11, 23, "soil");
+  assert.ok(!computeCropEnvironment(s, bed, T0).factors.includes("Pollinators"));
+  bare(s, 13, 23);
+  assert.ok(act(s, { type: "place_hedgerow", x: 13, z: 23 }).ok);
+  assert.ok(computeCropEnvironment(s, bed, T0).factors.includes("Pollinators"));
+
+  // Spring growth makes a hedge overgrown for a light trim chore.
+  assert.equal(act(s, { type: "trim_hedgerow", x: 10, z: 20 }).ok, false, "already tidy");
+  cropsMod.tickCropsAndFlora(s, 7200 * 30, T0 + 60_000);
+  assert.ok(s.tiles.some((t) => t.structure?.type === "hedgerow" && t.structure.overgrown), "a hedge grew wild");
+  getTile(s, 10, 20)!.structure!.overgrown = true;
+  assert.ok(act(s, { type: "trim_hedgerow", x: 10, z: 20 }).ok);
+  assert.equal(getTile(s, 10, 20)!.structure!.overgrown, false);
+
+  // Demolish refunds half; hedgerow plans need open ground.
+  const coins = s.coins;
+  assert.ok(act(s, { type: "demolish", x: 13, z: 23 }).ok);
+  assert.equal(s.coins - coins, Math.floor(HEDGEROW_COST / 2));
+  assert.equal(getTile(s, 13, 23)!.structure, null);
+  assert.ok(act(s, { type: "add_plans", plans: [{ kind: "hedgerow", x: 13, z: 23 }, { kind: "hedgerow", x: 10, z: 20 }] }).ok);
+  assert.deepEqual(s.plans.filter((p) => p.kind === "hedgerow").map((p) => [p.x, p.z]), [[13, 23]]);
+});
+
+console.log("\nSimFarm Wave 3 — Fair, landmarks, hitch rack, rotations & lineage");
+test("County Fair: pin up to 3 entries, judge ribbons, Blue-Ribbon bonus & keepsake, once per season", () => {
+  const s = createInitialFarmState(T0);
+  s.inventory.harvest.pumpkin = 10;
+  s.inventory.quality = { pumpkin: { fine: 0, heirloom: 10 } };
+  s.inventory.harvest.carrot = 1;
+  const clover = s.animals.find((a) => a.name === "Clover")!;
+  assert.ok(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "pumpkin" }).ok);
+  assert.equal(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "pumpkin" }).ok, false, "unique entries");
+  assert.equal(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "turnip" }).ok, false, "needs Warehouse stock");
+  assert.ok(act(s, { type: "pin_fair_entry", kind: "animal", animalId: clover.id }).ok);
+  assert.ok(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "carrot" }).ok);
+  assert.equal(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "milk" }).ok, false, "max 3");
+  const carrotEntry = s.countyFair!.entries.find((e) => e.itemId === "carrot")!;
+  assert.ok(act(s, { type: "unpin_fair_entry", entryId: carrotEntry.id }).ok);
+  assert.equal(act(s, { type: "unpin_fair_entry", entryId: carrotEntry.id }).ok, false);
+  assert.equal(s.countyFair!.entries.length, 2);
+
+  const coins = s.coins;
+  const rep = s.reputation ?? 0;
+  const r = act(s, { type: "hold_fair_now" });
+  assert.ok(r.ok, r.message);
+  const ribbons = s.countyFair!.ribbons;
+  assert.equal(ribbons.length, 2);
+  const blue = ribbons.find((x) => x.entryLabel === catalog.HARVEST_ITEMS.pumpkin.name)!;
+  assert.equal(blue.tier, "blue", "a heap of heirloom pumpkins wins blue");
+  assert.equal(blue.bonusItemId, "pumpkin");
+  assert.equal(s.countyFair!.ribbonBonuses!.pumpkin, 0.08);
+  assert.ok(unlocked(s, "blue_ribbon"));
+  const prize = ribbons.reduce((n, x) => n + progressionMod.FAIR_PRIZES[x.tier].coins, 0);
+  const stars = ribbons.reduce((n, x) => n + progressionMod.FAIR_PRIZES[x.tier].reputation, 0);
+  assert.equal(s.coins - coins, prize);
+  assert.equal(r.coinsDelta, prize);
+  assert.equal((s.reputation ?? 0) - rep, stars);
+  assert.equal(s.ledger!.seasonIncome.fair, prize);
+  assert.equal(s.countyFair!.entries.length, 0, "entries clear after judging");
+  assert.equal(s.inventory.harvest.pumpkin, 10, "entries are shown, not sold");
+  assert.equal(act(s, { type: "hold_fair_now" }).ok, false, "once per season");
+
+  // Later seasons: bonuses stack +8% to a +24% cap.
+  for (let i = 1; i <= 3; i++) {
+    s.clock.dayCount += 4;
+    assert.ok(act(s, { type: "pin_fair_entry", kind: "harvest", itemId: "pumpkin" }).ok);
+    assert.ok(act(s, { type: "hold_fair_now" }).ok);
+  }
+  assert.equal(s.countyFair!.ribbonBonuses!.pumpkin, 0.24);
+
+  // Nothing pinned: the judges pick the best Warehouse harvest & happiest animal.
+  const auto = createInitialFarmState(T0);
+  assert.ok(act(auto, { type: "hold_fair_now" }).ok);
+  assert.equal(auto.countyFair!.ribbons.length, 1, "only the herd has an entry");
+  assert.match(auto.countyFair!.ribbons[0].category, /Livestock/);
+  for (let i = 0; i < 20; i++) {
+    auto.clock.dayCount += 4;
+    act(auto, { type: "hold_fair_now" });
+  }
+  assert.equal(auto.countyFair!.ribbons.length, progressionMod.MAX_FAIR_RIBBONS, "newest 16 ribbons kept");
+});
+
+test("fair week on day 4; season close auto-holds the fair and opens a fresh ledger page", () => {
+  const s = createInitialFarmState(T0);
+  assert.equal(s.countyFair!.fairWeekActive, false);
+  s.clock.dayInSeason = 4;
+  tickSimulation(s, 0.1, T0 + 100);
+  assert.equal(s.countyFair!.fairWeekActive, true);
+  s.ledger!.seasonIncome.market = 55;
+  s.ledger!.seasonExpenses.seeds = 20;
+  const key = progressionMod.fairSeasonKey(s);
+  s.clock.timeOfDay = 0.9995;
+  tickSimulation(s, 1, T0 + 1100);
+  assert.equal(s.clock.season, "summer");
+  assert.equal(s.countyFair!.lastFairSeasonKey, key);
+  assert.ok(s.countyFair!.ribbons.length >= 1, "the closing season's fair was judged");
+  assert.equal(s.countyFair!.ribbons[0].season, "spring");
+  assert.deepEqual(s.ledger!.seasonIncome, { market: 0, stand: 0, orders: 0, fair: 0 });
+  assert.deepEqual(s.ledger!.seasonExpenses, { seeds: 0, animals: 0, buildings: 0, crew: 0 });
+  assert.equal(s.countyFair!.fairWeekActive, false);
+  // Already held fairs aren't re-judged at season close.
+  const held = createInitialFarmState(T0);
+  held.clock.dayInSeason = 4;
+  held.clock.dayCount += 3;
+  assert.ok(act(held, { type: "hold_fair_now" }).ok);
+  const n = held.countyFair!.ribbons.length;
+  held.clock.timeOfDay = 0.9995;
+  tickSimulation(held, 1, T0 + 1000);
+  assert.equal(held.clock.season, "summer");
+  assert.equal(held.countyFair!.ribbons.length, n);
+});
+
+test("Farmhouse & village horizon tiers grow (never shrink) with a joyful toast", () => {
+  const s = createInitialFarmState(T0);
+  assert.equal(s.farmhouseTier, 1);
+  assert.equal(s.townTier, 0);
+  s.stats.totalCoinsEarned = 950;
+  tickSimulation(s, 0.1, T0 + 100);
+  assert.equal(s.farmhouseTier, 2);
+  assert.equal(s.townTier, 1);
+  assert.ok(s.recentEvents.some((e) => e.id.startsWith("farmhouse-") && e.text.includes("Porch")));
+  assert.ok(s.recentEvents.some((e) => e.id.startsWith("town-")));
+  s.stats.totalCoinsEarned = 0;
+  tickSimulation(s, 0.1, T0 + 200);
+  assert.equal(s.farmhouseTier, 2, "landmarks never shrink");
+  // Actions sync tiers too.
+  s.unlockedParcels.push("sunny_orchard", "duck_creek");
+  assert.ok(act(s, { type: "set_farm_name", name: "Tier Farm" }).ok);
+  assert.equal(s.farmhouseTier, 3);
+  const old = createInitialFarmState(T0);
+  delete old.farmhouseTier;
+  delete old.townTier;
+  ensureFarmStateUpgraded(old);
+  assert.deepEqual([old.farmhouseTier, old.townTier], [1, 0]);
+});
+
+test("Tractor Hitch Rack: plow enriches tilled soil, seed drill pre-moistens, reaper lifts quality", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  const r = act(s, { type: "buy_implement", implementId: "plow" });
+  assert.ok(r.ok, r.message);
+  assert.equal(r.coinsDelta, -TRACTOR_IMPLEMENTS.plow.cost);
+  assert.equal(s.inventory.implements!.plow, true);
+  assert.equal(act(s, { type: "buy_implement", implementId: "plow" }).ok, false, "already owned");
+  assert.equal(s.ledger!.seasonExpenses.buildings, TRACTOR_IMPLEMENTS.plow.cost);
+
+  const walk = bare(s, 10, 22);
+  walk.fertility = 0.75;
+  assert.ok(act(s, { type: "till", x: 10, z: 22 }).ok);
+  assert.equal(walk.fertility, 0.75, "no tractor, no plow bonus");
+  s.player.ridingTractor = true;
+  s.farmers[0].ridingTractor = true;
+  for (const x of [9, 10, 11]) bare(s, x, 25).fertility = 0.75;
+  const t = act(s, { type: "till", x: 10, z: 25 });
+  assert.ok(t.ok && /Plow/.test(t.message!), t.message);
+  for (const x of [9, 10, 11]) assert.ok(Math.abs(getTile(s, x, 25)!.fertility! - 0.83) < 1e-9, `plowed ${x}`);
+  assert.equal(s.farmers[0].hitchedImplement, "plow");
+
+  assert.ok(act(s, { type: "buy_implement", implementId: "seed_drill" }).ok);
+  const bed = getTile(s, 10, 25)!;
+  bed.moisture = 0.2;
+  assert.ok(act(s, { type: "plant", x: 10, z: 25, cropId: "turnip" }).ok);
+  assert.equal(bed.moisture, cropsMod.SEED_DRILL_MOISTURE);
+  assert.equal(s.farmers[0].hitchedImplement, "seed_drill");
+
+  assert.equal(cropsMod.reaperQualityBoost("common", 0.05), "fine");
+  assert.equal(cropsMod.reaperQualityBoost("fine", 0.05), "heirloom");
+  assert.equal(cropsMod.reaperQualityBoost("heirloom", 0.05), "heirloom");
+  assert.equal(cropsMod.reaperQualityBoost("common", 0.5), "common");
+  // Riding with the reaper over many ripe beds lifts some harvests a tier.
+  assert.ok(act(s, { type: "buy_implement", implementId: "reaper" }).ok);
+  let lifted = 0;
+  for (let i = 0; i < 60; i++) {
+    const x = 9 + (i % 5) * 3;
+    const tile = bare(s, x, 21, "soil");
+    getTile(s, x - 1, 21)!.crop = null;
+    getTile(s, x + 1, 21)!.crop = null;
+    tile.crop = { id: "turnip", plantedAt: T0, growth: 1, regrowHarvests: 0, variantSeed: 0.5, nibbled: false, quality: "common" };
+    s.inventory.quality = {};
+    s.inventory.harvest.turnip = 0;
+    assert.ok(act(s, { type: "harvest", x, z: 21 }, T0 + i * 1000).ok);
+    const q = s.inventory.quality!.turnip;
+    if (q && q.fine > 0) lifted++;
+  }
+  assert.ok(lifted > 0 && lifted < 30, `reaper lifted ${lifted}/60 harvests`);
+  assert.equal(s.farmers[0].hitchedImplement, "reaper");
+});
+
+test("Bed Rotation Recipes advance on harvest and rest tired soil with a restoring crop", () => {
+  const s = createInitialFarmState(T0);
+  const tile = getTile(s, 13, 16)!;
+  const r = act(s, { type: "set_rotation_recipe", tiles: [{ x: 13, z: 16 }, { x: 5, z: 5 }], recipe: ["wheat", "turnip", "tomato"] });
+  assert.ok(r.ok, r.message);
+  assert.match(r.message!, /^1 bed/);
+  assert.deepEqual(tile.rotationPlan, ["wheat", "turnip", "tomato"]);
+  assert.equal(tile.rotationIndex, 0);
+  assert.equal(tile.plannedCrop, "wheat");
+  assert.equal(getTile(s, 5, 5)!.rotationPlan, undefined, "grass isn't a bed");
+
+  const ripe = (id: "wheat" | "turnip") => {
+    tile.crop = { id, plantedAt: T0, growth: 1, regrowHarvests: 0, variantSeed: 0.5, nibbled: false };
+  };
+  ripe("wheat");
+  tile.fertility = 0.75;
+  assert.ok(act(s, { type: "harvest", x: 13, z: 16 }).ok);
+  assert.equal(tile.rotationIndex, 1);
+  assert.equal(tile.plannedCrop, "turnip");
+  ripe("turnip");
+  tile.fertility = 0.9;
+  assert.ok(act(s, { type: "harvest", x: 13, z: 16 }).ok);
+  assert.equal(tile.plannedCrop, "tomato", "healthy soil follows the recipe");
+  tile.rotationIndex = 0;
+  ripe("wheat");
+  tile.fertility = 0.4; // wheat drains to 0.26 → tired
+  assert.ok(act(s, { type: "harvest", x: 13, z: 16 }).ok);
+  assert.equal(tile.plannedCrop, "turnip", "tired soil rests with the soil-restoring turnip");
+  tile.rotationIndex = 1;
+  ripe("turnip");
+  tile.fertility = 0.2; // turnip restores to 0.32, still tired → rest again
+  assert.ok(act(s, { type: "harvest", x: 13, z: 16 }).ok);
+  assert.equal(tile.rotationIndex, 1);
+  assert.equal(tile.plannedCrop, "turnip");
+
+  assert.equal(act(s, { type: "set_rotation_recipe", tiles: [{ x: 13, z: 16 }], recipe: [] }).ok, false);
+  assert.ok(act(s, { type: "set_rotation_recipe", tiles: [{ x: 13, z: 16 }], recipe: null }).ok);
+  assert.equal(tile.rotationPlan, null);
+  assert.equal(tile.plannedCrop, "anything");
+});
+
+test("Herd lineage: starter & purchased traits, newborns inherit from both parents", () => {
+  const s = createInitialFarmState(T0);
+  const by = (n: string) => s.animals.find((a) => a.name === n)!;
+  assert.deepEqual(by("Clover").traits, ["rich_milk"]);
+  assert.deepEqual(by("Woolly").traits, ["fluffy"]);
+  assert.deepEqual(by("Pippin").traits, ["hardy"]);
+  assert.deepEqual(by("Ginger").traits, ["golden_egg"]);
+  assert.deepEqual(by("Puddle").traits, ["calm"]);
+  assert.ok(s.animals.every((a) => a.generation === 1));
+
+  const summary = simulateOfflineElapsed(s, T0 + 30 * 60_000);
+  assert.ok(summary.babiesBorn >= 1);
+  const lamb = s.animals.find((a) => a.species === "sheep" && a.generation === 2)!;
+  assert.ok(lamb, "a second-generation lamb");
+  assert.deepEqual([...lamb.parents!].sort(), ["Pippin", "Woolly"]);
+  assert.ok(lamb.traits!.length >= 1 && lamb.traits!.length <= 3);
+  assert.ok(lamb.traits!.some((t) => t === "fluffy" || t === "hardy"), `inherited ${lamb.traits}`);
+  assert.equal(new Set(lamb.traits).size, lamb.traits!.length, "deduped");
+
+  const shop = createInitialFarmState(T0);
+  shop.coins = 1000;
+  assert.ok(act(shop, { type: "buy_animal", species: "chicken" }).ok);
+  const chick = shop.animals[shop.animals.length - 1];
+  assert.equal(chick.traits!.length, 1);
+  assert.ok(animalsMod.fittingTraits("chicken").includes(chick.traits![0]));
+  assert.ok(!animalsMod.fittingTraits("chicken").includes("fluffy"), "no fluffy hens");
+  assert.equal(chick.generation, 1);
+
+  // inheritTraits: one from each parent, deduped, occasional fresh trait.
+  const p1 = { ...by("Woolly"), traits: ["fluffy", "calm"] } as AnimalInstance;
+  const p2 = { ...by("Pippin"), traits: ["calm"] } as AnimalInstance;
+  let fresh = 0;
+  for (let i = 0; i < 200; i++) {
+    const kids = animalsMod.inheritTraits(p1, p2, "sheep", weatherMod.createRng(i + 1));
+    assert.ok(kids.includes("calm"), "every lamb carries the shared calm trait");
+    assert.equal(new Set(kids).size, kids.length);
+    if (kids.some((k) => k !== "calm" && k !== "fluffy")) fresh++;
+  }
+  assert.ok(fresh > 10 && fresh < 80, `~20% fresh traits (${fresh}/200)`);
+
+  // Legacy saves gain lineage.
+  const old = createInitialFarmState(T0);
+  for (const a of old.animals) {
+    delete a.traits;
+    delete a.generation;
+  }
+  ensureFarmStateUpgraded(old);
+  assert.deepEqual(old.animals.find((a) => a.name === "Clover")!.traits, ["rich_milk"]);
+  assert.ok(old.animals.every((a) => a.generation === 1 && a.traits!.length === 1));
+});
+
+test("animal traits: quality goods, hardy winters, calm moods, prolific producers", () => {
+  const s = createInitialFarmState(T0);
+  const clover = s.animals.find((a) => a.name === "Clover")!;
+  const pippin = s.animals.find((a) => a.name === "Pippin")!;
+  clover.happiness = 90;
+  assert.equal(animalsMod.rollAnimalProductQuality(clover, 0.1), "heirloom");
+  assert.equal(animalsMod.rollAnimalProductQuality(clover, 0.5), "fine");
+  assert.equal(animalsMod.rollAnimalProductQuality(clover, 0.95), "common");
+  clover.happiness = 80;
+  assert.equal(animalsMod.rollAnimalProductQuality(clover, 0.1), "common", "needs a content animal");
+  pippin.happiness = 99;
+  assert.equal(animalsMod.rollAnimalProductQuality(pippin, 0.01), "common", "hardy isn't a wool trait");
+
+  for (let i = 0; i < 12; i++) {
+    clover.happiness = 97;
+    clover.productReady = true;
+    assert.ok(act(s, { type: "interact_animal", animalId: clover.id }, T0 + i * 40_000).ok);
+  }
+  assert.equal(s.inventory.harvest.milk, 12);
+  const q = s.inventory.quality!.milk!;
+  assert.ok(q.fine + q.heirloom >= 3, `rich milk favours prized jugs (${q.fine} fine, ${q.heirloom} heirloom)`);
+
+  const variant = (season: "spring" | "winter", mine: AnimalInstance["traits"], other: AnimalInstance["traits"], setup?: (x: FarmState) => void) => {
+    const base = createInitialFarmState(T0);
+    base.clock.season = season;
+    setup?.(base);
+    const a = structuredClone(base);
+    const b = structuredClone(base);
+    a.animals.find((x) => x.name === "Pippin")!.traits = mine;
+    b.animals.find((x) => x.name === "Pippin")!.traits = other;
+    runFor(a, 30, T0, 0.5);
+    runFor(b, 30, T0, 0.5);
+    return [a.animals.find((x) => x.name === "Pippin")!, b.animals.find((x) => x.name === "Pippin")!];
+  };
+  const [hardy, soft] = variant("winter", ["hardy"], ["fluffy"]);
+  assert.ok(hardy.happiness > soft.happiness, `hardy ${hardy.happiness} > ${soft.happiness} in winter`);
+  const [calm, plain] = variant("spring", ["calm"], ["fluffy"], (x) => {
+    x.animals.find((a) => a.name === "Pippin")!.happiness = 100;
+  });
+  assert.ok(calm.happiness > plain.happiness, `calm ${calm.happiness} > ${plain.happiness}`);
+  const [busy, idle] = variant("spring", ["prolific"], ["fluffy"]);
+  assert.ok(busy.productProgress > idle.productProgress, `prolific ${busy.productProgress} > ${idle.productProgress}`);
+  assert.equal(animalsMod.breedCooldownFor(busy), Math.round(animalsMod.BIRTH_COOLDOWN_MS * 0.75));
+  assert.equal(animalsMod.breedCooldownFor(idle), animalsMod.BIRTH_COOLDOWN_MS);
+});
+
+test("SimFarm systems stay sane through a long offline stretch", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 3000;
+  for (const [x, e] of [[20, 0.06], [19, 0.09]] as const) {
+    bare(s, x, 24, "grass", e);
+    act(s, { type: "dig_ditch", x, z: 24 });
+  }
+  bare(s, 10, 20);
+  act(s, { type: "place_hedgerow", x: 10, z: 20 });
+  act(s, { type: "set_ledger_rules", autoSellEnabled: true, sellPriceThreshold: 0.9 });
+  simulateOfflineElapsed(s, T0 + 72 * 3600 * 1000);
+  assertSane(s);
+  assert.equal(s.clock.weatherForecast!.length, 5);
+  assert.equal(s.clock.windDirection, catalog.SEASONAL_WIND_DIRECTION[s.clock.season!]);
+  assert.ok(s.countyFair!.ribbons.length > 0, "fairs were held while away");
+  assert.ok(s.countyFair!.ribbons.length <= 16);
+  for (const v of Object.values(s.countyFair!.ribbonBonuses ?? {})) assert.ok(v! > 0 && v! <= 0.24);
+  assert.ok(Number.isFinite(s.coins) && s.coins >= 0);
+  assert.ok(s.farmhouseTier! >= 1 && s.townTier! >= 0);
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} check(s) failed (${passed} passed):\n  - ${failures.join("\n  - ")}\n`);
   process.exit(1);

@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import type { CropId, FarmState, FishSpecies, MachineryId, SelectedTarget, ToolMode } from "@/lib/types";
+import type { CropId, FarmState, FishSpecies, MachineryId, MapLensMode, SelectedTarget, ToolMode } from "@/lib/types";
 import { FarmScene } from "../renderer/FarmScene";
 
 export interface FarmCanvasProps {
@@ -22,6 +22,7 @@ export interface FarmCanvasProps {
   cameraResetSignal?: number;
   focusTargetSignal?: { x: number; z: number; seq: number } | null;
   cameraZoomSignal?: { factor: number; seq: number } | null;
+  mapLens?: MapLensMode;
 }
 
 export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
@@ -73,6 +74,10 @@ export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
   React.useEffect(() => {
     mountedScene.current?.setHoveredTile(props.hoveredTile);
   }, [props.hoveredTile]);
+
+  React.useEffect(() => {
+    mountedScene.current?.setMapLens(props.mapLens ?? "none");
+  }, [props.mapLens]);
 
   React.useEffect(() => {
     if (props.cameraResetSignal !== undefined) mountedScene.current?.resetCamera();

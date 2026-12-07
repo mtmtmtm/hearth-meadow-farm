@@ -1,8 +1,18 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Locate, Minus, Plus, X } from "lucide-react";
-import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, SelectedTarget, ToolMode, WelcomeBackSummary } from "@/lib/types";
+import { Droplets, Fence, Layers, Locate, Minus, Mountain, Plus, Sprout, X } from "lucide-react";
+import type {
+  CropId,
+  FarmState,
+  FishSpecies,
+  MachineryId,
+  MapLensMode,
+  PlayerAction,
+  SelectedTarget,
+  ToolMode,
+  WelcomeBackSummary,
+} from "@/lib/types";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { InspectorPanel } from "@/components/hud/InspectorPanel";
 import { JournalModal } from "@/components/hud/JournalModal";
@@ -38,6 +48,8 @@ export interface FarmHUDProps {
   onZoomIn?: () => void;
   onZoomOut?: () => void;
   onUiClick?: (kind?: "tap" | "open" | "close") => void;
+  mapLens?: MapLensMode;
+  onMapLensChange?: (lens: MapLensMode) => void;
   onFocusCoord?: (x: number, z: number) => void;
   welcomeBack: WelcomeBackSummary | null;
   onDismissWelcomeBack: () => void;
@@ -72,6 +84,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onZoomIn,
     onZoomOut,
     onUiClick,
+    mapLens = "none",
+    onMapLensChange,
     onFocusCoord,
     welcomeBack,
     onDismissWelcomeBack,
@@ -95,6 +109,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [shopOpen, setShopOpen] = useState(false);
   const [shopTab, setShopTab] = useState<ShopTab>("market");
   const [neighborsOpen, setNeighborsOpen] = useState(false);
+  const [lensMenuOpen, setLensMenuOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
@@ -282,16 +297,80 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         </div>
       )}
 
-      {showCameraRail && (onZoomIn || onZoomOut) && (
+      {showCameraRail && (onZoomIn || onZoomOut || onMapLensChange) && (
         <div
-          className="pointer-events-auto absolute right-2.5 z-20 flex flex-col gap-1.5 sm:right-3"
+          className="pointer-events-auto absolute right-2.5 z-20 flex flex-col items-end gap-1.5 sm:right-3"
           style={{
             top: layout.isShortLandscape ? "48%" : layout.isMobile ? "42%" : "50%",
             transform: "translateY(-50%)",
           }}
           role="group"
-          aria-label="Camera controls"
+          aria-label="Camera and map lens controls"
         >
+          {onMapLensChange && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setLensMenuOpen((open) => !open)}
+                aria-expanded={lensMenuOpen}
+                aria-label="Map lenses"
+                title={mapLens === "none" ? "Map Lenses (Moisture, Soil, Flow, Pens)" : `Active lens: ${mapLens}`}
+                className={`ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full ${
+                  mapLens !== "none"
+                    ? "bg-[var(--forest)] text-[var(--cream)]"
+                    : "bg-[var(--wheat-soft)]/95 text-[var(--ink)]"
+                }`}
+              >
+                <Layers className="h-4 w-4" strokeWidth={2.3} />
+              </button>
+              {lensMenuOpen && (
+                <div className="ink-sheet animate-pop-in absolute right-[calc(100%+0.5rem)] top-0 z-30 flex w-44 flex-col gap-1 rounded-2xl p-2">
+                  <div className="flex items-center justify-between px-1 pb-0.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
+                      Field Lenses
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLensMenuOpen(false)}
+                      aria-label="Close lenses"
+                      className="rounded-full p-0.5 text-[var(--ink-soft)] hover:text-[var(--ink)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {(
+                    [
+                      { id: "none", label: "Normal View", icon: Layers },
+                      { id: "moisture", label: "Moisture", icon: Droplets },
+                      { id: "fertility", label: "Soil Fertility", icon: Sprout },
+                      { id: "elevation", label: "Slope & Flow", icon: Mountain },
+                      { id: "enclosure", label: "Pen Bounds", icon: Fence },
+                    ] as const
+                  ).map((item) => {
+                    const Icon = item.icon;
+                    const active = mapLens === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          onMapLensChange(item.id);
+                          setLensMenuOpen(false);
+                        }}
+                        className={`ink-btn flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium ${
+                          active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={2.2} />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           {onZoomIn && (
             <button
               type="button"

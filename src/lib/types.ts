@@ -94,6 +94,7 @@ export type BuildingId =
 export type MachineryId =
   | BuildingId
   | "sprinkler"
+  | "water_pump"
   | "trough"
   | "scarecrow"
   | "tractor"
@@ -105,6 +106,7 @@ export type MachineryId =
 export type StructureType =
   | "fence"
   | "gate"
+  | "hedgerow"
   | "barn"
   | "wild_tree"
   | "rock"
@@ -113,6 +115,14 @@ export type StructureType =
 export type PestType = "crow" | "aphids" | "slugs";
 
 export type WeatherType = "sunny" | "breezy" | "rain" | "storm";
+
+export type WindDirection = "N" | "E" | "S" | "W";
+
+export type MapLensMode = "none" | "moisture" | "fertility" | "elevation" | "enclosure";
+
+export type TractorImplementId = "plow" | "seed_drill" | "reaper" | "duster";
+
+export type AnimalTraitId = "fluffy" | "rich_milk" | "hardy" | "calm" | "prolific" | "golden_egg";
 
 export type ToolMode =
   | "none"
@@ -123,6 +133,8 @@ export type ToolMode =
   | "fish"
   | "fence"
   | "gate"
+  | "ditch"
+  | "hedgerow"
   | "building"
   | "herd"
   | "spray"
@@ -137,6 +149,8 @@ export type PlanKind =
   | "stock_fish"
   | "fence"
   | "gate"
+  | "ditch"
+  | "hedgerow"
   | "herd"
   | "spray"
   | "place_machinery"
@@ -225,6 +239,8 @@ export interface StructureInstance {
   footprintW?: number;
   /** Building footprint depth along Z in tiles (defaults to 1 on legacy saves) */
   footprintH?: number;
+  /** True when a hedgerow has grown wild and could use a light trim chore */
+  overgrown?: boolean;
 }
 
 export interface PestInstance {
@@ -249,6 +265,18 @@ export interface FarmTile {
   crop: CropInstance | null;
   /** Persistent crop plan assigned to a field tile ("anything" = plant any owned seed) */
   plannedCrop?: CropId | "anything" | null;
+  /** Optional standing crop rotation sequence (SimFarm Bed Recipe) */
+  rotationPlan?: CropId[] | null;
+  /** Current step index within rotationPlan */
+  rotationIndex?: number;
+  /** Pond-fed gravity irrigation ditch carved across this tile */
+  hasDitch?: boolean;
+  /** True when connected downhill to a pond or boosted by a Shoreline Pump */
+  ditchWet?: boolean;
+  /** True when autumn leaves or storm silt partially clog the ditch until cleared */
+  ditchClogged?: boolean;
+  /** 0..1 organic lane wear from repeated farmer & tractor foot traffic */
+  footTraffic?: number;
   /** Pond fish growing on water tiles */
   fish?: PondFishInstance | null;
   structure: StructureInstance | null;
@@ -295,6 +323,21 @@ export interface AnimalInstance {
   maturity?: number;
   /** Timestamp (ms) after which this mature adult may give birth again */
   breedReadyAt?: number;
+  /** Cozy inherited lineage traits (SimFarm gentle herd genetics) */
+  traits?: AnimalTraitId[];
+  /** Parent names for multi-generation family lineage display */
+  parents?: [string, string];
+  /** Lineage generation number (1 = starter/purchased, 2+ = born on farm) */
+  generation?: number;
+}
+
+export interface ForecastDay {
+  dayOffset: number;
+  season: Season;
+  weather: WeatherType;
+  drySpell?: boolean;
+  gustyFrost?: boolean;
+  note: string;
 }
 
 export interface WorldClock {
@@ -312,6 +355,14 @@ export interface WorldClock {
   windStrength: number; // 0..1
   rainIntensity: number; // 0..1
   lightningFlash: number; // 0..1 transient flash
+  /** Prevailing wind direction for hedgerow windbreak shelter */
+  windDirection?: WindDirection;
+  /** Gentle summer dry spell (extra moisture drain unless irrigated/sheltered) */
+  drySpell?: boolean;
+  /** Gentle autumn/winter gusty frost (slowdown unless sheltered/lantern-lit) */
+  gustyFrost?: boolean;
+  /** Deterministic 5-day SimFarm Almanac weather forecast */
+  weatherForecast?: ForecastDay[];
 }
 
 export type FarmerCarry =
@@ -338,6 +389,10 @@ export interface QueuedTask {
     | "feed_fish"
     | "fence"
     | "gate"
+    | "ditch"
+    | "hedgerow"
+    | "clear_ditch"
+    | "trim_hedgerow"
     | "herd"
     | "spray"
     | "place_machinery"
@@ -396,6 +451,8 @@ export interface FarmerAgent {
   /** Normalized 0..1 progress on the current timed chore */
   workProgress?: number;
   ridingTractor: boolean;
+  /** Currently hitched SimFarm Vintage Tractor implement (auto-hitched by crew) */
+  hitchedImplement?: TractorImplementId | null;
   activeTask: QueuedTask | null;
   path: Array<{ x: number; z: number }>;
   status: string;
@@ -441,6 +498,8 @@ export interface Inventory {
   /** Tracks how many units of each harvest item are Fine or Heirloom quality */
   quality?: Partial<Record<HarvestItemId, QualityBreakdown>>;
   machinery: Record<MachineryId, number>;
+  /** Owned Vintage Tractor implements (SimFarm Hitch Rack) */
+  implements?: Partial<Record<TractorImplementId, boolean>>;
   /** Animal & pond fish feed sacks stored in Warehouse */
   feed: number;
 }
@@ -561,6 +620,56 @@ export interface FarmStats {
   ordersCompleted?: number;
 }
 
+export interface FairEntry {
+  id: string;
+  kind: "harvest" | "animal";
+  itemId?: HarvestItemId;
+  animalId?: string;
+  label: string;
+}
+
+export interface FairRibbon {
+  id: string;
+  season: Season;
+  dayCount: number;
+  tier: "blue" | "red" | "white";
+  category: string;
+  entryLabel: string;
+  /** Winning item earns a permanent +8% Blue-Ribbon market bonus */
+  bonusItemId?: HarvestItemId;
+  awardedAt: number;
+}
+
+export interface CountyFairState {
+  entries: FairEntry[];
+  ribbons: FairRibbon[];
+  lastFairSeasonKey?: string;
+  fairWeekActive?: boolean;
+  /** Permanent Blue-Ribbon bonus multipliers per item (e.g. +0.08) */
+  ribbonBonuses?: Partial<Record<HarvestItemId, number>>;
+}
+
+export interface SeasonLedgerState {
+  /** Standing sell rule: minimum price multiplier before auto-shipping surplus (0.9..1.35) */
+  sellPriceThreshold: number;
+  /** Standing pantry cushion: units kept per item for Village Orders & Merchant trades */
+  pantryCushion: number;
+  /** When enabled, farmers/stand auto-ship surplus clearing both dials */
+  autoSellEnabled: boolean;
+  seasonIncome: {
+    market: number;
+    stand: number;
+    orders: number;
+    fair: number;
+  };
+  seasonExpenses: {
+    seeds: number;
+    animals: number;
+    buildings: number;
+    crew: number;
+  };
+}
+
 export interface FarmState {
   version: number;
   id: string;
@@ -586,6 +695,14 @@ export interface FarmState {
   wishes?: FarmWish[];
   /** Pocket Scrapbook collectible keepsakes */
   scrapbook?: ScrapbookEntry[];
+  /** Seasonal County Fair showcase entries & won ribbons */
+  countyFair?: CountyFairState;
+  /** Season financial ledger & standing Warehouse sell/cushion rules */
+  ledger?: SeasonLedgerState;
+  /** Evolving Farmhouse landmark tier (1 = Cottage, 2 = Porch & Vane, 3 = Storybook Sunroom) */
+  farmhouseTier?: 1 | 2 | 3;
+  /** Growing neighboring Village horizon tier (0..3) */
+  townTier?: 0 | 1 | 2 | 3;
   /** Active cozy dynamic farm world event */
   activeEvent?: FarmWorldEvent | null;
   /** Timestamp (ms) after which the next organic world event may roll */
@@ -647,6 +764,16 @@ export type PlayerAction =
   | { type: "feed_fish"; x: number; z: number; farmerId?: string }
   | { type: "place_fence"; x: number; z: number }
   | { type: "place_gate"; x: number; z: number }
+  | { type: "dig_ditch"; x: number; z: number }
+  | { type: "clear_ditch"; x: number; z: number }
+  | { type: "place_hedgerow"; x: number; z: number }
+  | { type: "trim_hedgerow"; x: number; z: number }
+  | { type: "buy_implement"; implementId: TractorImplementId }
+  | { type: "set_ledger_rules"; sellPriceThreshold?: number; pantryCushion?: number; autoSellEnabled?: boolean }
+  | { type: "set_rotation_recipe"; tiles: Array<{ x: number; z: number }>; recipe: CropId[] | null }
+  | { type: "pin_fair_entry"; kind: "harvest" | "animal"; itemId?: HarvestItemId; animalId?: string }
+  | { type: "unpin_fair_entry"; entryId: string }
+  | { type: "hold_fair_now" }
   | { type: "toggle_gate"; x: number; z: number }
   | { type: "repair_fence"; x: number; z: number }
   | { type: "remove_structure"; x: number; z: number }

@@ -6,6 +6,7 @@ import {
   BUILDING_IDS,
   CROP_CATALOG,
   CROP_IDS,
+  DITCH_COST,
   EQUIPMENT_IDS,
   FENCE_COST,
   FISH_CATALOG,
@@ -13,9 +14,11 @@ import {
   GATE_COST,
   getStructureFootprint,
   HARVEST_ITEM_IDS,
+  HEDGEROW_COST,
   MACHINERY_CATALOG,
   PARCEL_CATALOG,
   SPRAY_COST,
+  TRACTOR_IMPLEMENTS,
 } from "@/lib/catalog";
 import {
   getTile,
@@ -46,8 +49,10 @@ import {
   SprayCan,
   Sprout,
   Tractor,
+  Trees,
   Users,
   Warehouse,
+  Waves,
   X,
 } from "lucide-react";
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
@@ -97,6 +102,8 @@ const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolButton[] }> = [
     tools: [
       { mode: "fence", label: "Fence", shortcut: "8", key: "8", cost: `${FENCE_COST}c`, icon: Fence },
       { mode: "gate", label: "Gate", shortcut: "9", key: "9", cost: `${GATE_COST}c`, icon: DoorOpen },
+      { mode: "ditch", label: "Ditch", shortcut: "D", key: "d", cost: `${DITCH_COST}c`, icon: Waves },
+      { mode: "hedgerow", label: "Hedgerow", shortcut: "H", key: "h", cost: `${HEDGEROW_COST}c`, icon: Trees },
       { mode: "building", label: "Buildings", shortcut: "B", key: "b", icon: Warehouse },
     ],
   },
@@ -209,6 +216,10 @@ function planLabel(state: FarmState, plan: FarmPlan): string {
       return "Fence";
     case "gate":
       return "Gate";
+    case "ditch":
+      return "Ditch";
+    case "hedgerow":
+      return "Hedgerow";
     case "herd":
       return "Herd Bell";
     case "spray":
@@ -230,6 +241,29 @@ function describePlan(state: FarmState, plan: FarmPlan): string {
     : undefined;
   const who = farmer ? `${farmer.name} is on the way` : "waiting for farmer";
   return `Planned: ${planLabel(state, plan)} (${who})`;
+}
+
+function ditchPhrase(tile: FarmTile): string | null {
+  if (!tile.hasDitch) return null;
+  if (tile.ditchClogged) return "Irrigation Ditch · Clogged — needs clearing";
+  if (tile.ditchWet) return "Irrigation Ditch · Flowing";
+  return "Irrigation Ditch · Dry — connect to pond or pump";
+}
+
+function rotationPhrase(tile: FarmTile): string | null {
+  const plan = tile.rotationPlan;
+  if (!plan || plan.length === 0) return null;
+  const length = plan.length;
+  const index = ((tile.rotationIndex ?? 0) % length + length) % length;
+  const cropId = plan[index];
+  const name = cropId ? CROP_CATALOG[cropId].name : "Next crop";
+  return `Rotation · Step ${index + 1} of ${length} · ${name}`;
+}
+
+function withLandNotes(tile: FarmTile, text: string): string {
+  const notes = [ditchPhrase(tile), rotationPhrase(tile)].filter((note): note is string => !!note);
+  if (notes.length === 0) return text;
+  return `${text} · ${notes.join(" · ")}`;
 }
 
 function withFootprint(structure: StructureInstance, text: string): string {
@@ -283,12 +317,15 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
     const pest =
       tile.pest?.type === "crow" ? "Crow" : tile.pest?.type === "aphids" ? "Aphids" : tile.pest ? "Slugs" : "";
     const extras = [tile.crop.nibbled ? "Nibbled" : "", pest].filter(Boolean);
-    return withFieldPlan(tile, [`${crop.name} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "));
+    return withLandNotes(
+      tile,
+      withFieldPlan(tile, [`${crop.name} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "))
+    );
   }
 
   if (tile.pest) {
     const label = tile.pest.type === "crow" ? "Crow" : tile.pest.type === "aphids" ? "Aphids" : "Slugs";
-    return withFieldPlan(tile, `${label} · Pestering this patch`);
+    return withLandNotes(tile, withFieldPlan(tile, `${label} · Pestering this patch`));
   }
 
   const anchor = resolveStructureAnchor(state, hovered.x, hovered.z);
@@ -298,6 +335,11 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   }
   if (structure?.type === "gate") {
     return withFootprint(structure, structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed");
+  }
+  if (structure?.type === "hedgerow") {
+    return structure.overgrown
+      ? "Hedgerow Windbreak · Shelters 4 tiles downwind · Overgrown"
+      : "Hedgerow Windbreak · Shelters 4 tiles downwind";
   }
   if (structure?.type === "barn") return withFootprint(structure, "Timber Barn");
   if (structure?.type === "coop") {
@@ -327,10 +369,10 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   }
 
   if (tile.ground === "water") return "Pond Water · Stock fish fry here";
-  if (tile.ground === "soil") return withFieldPlan(tile, "Tilled Soil");
-  if (tile.ground === "path") return "Dirt Path";
-  if (tile.ground === "meadow_flower") return "Wildflowers";
-  return "Meadow Grass";
+  if (tile.ground === "soil") return withLandNotes(tile, withFieldPlan(tile, "Tilled Soil"));
+  if (tile.ground === "path") return withLandNotes(tile, "Dirt Path");
+  if (tile.ground === "meadow_flower") return withLandNotes(tile, "Wildflowers");
+  return withLandNotes(tile, "Meadow Grass");
 }
 
 function storedGoods(state: FarmState): number {
@@ -373,6 +415,8 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
       return `${name} · Farmhands & pets gather here`;
     case "sprinkler":
       return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
+    case "water_pump":
+      return `${name} · ${active ? "Irrigation boost on" : "Pressurizes ditches from the pond"}`;
     case "tractor":
       return `${name} · ${state.farmers.some((farmer) => farmer.ridingTractor) ? "In the field" : "Parked"} · Auto-used by farmers for open fields (stays outside fences)`;
     case "lantern":
@@ -713,6 +757,11 @@ export function Hotbar({
                     <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
                       {farmer.status?.trim() || "Tending the farm"}
                     </p>
+                    {farmer.ridingTractor && farmer.hitchedImplement && (
+                      <p className="text-[11px] font-semibold text-[var(--forest)]">
+                        Hitched: {TRACTOR_IMPLEMENTS[farmer.hitchedImplement].name}
+                      </p>
+                    )}
                   </div>
                 </div>
               ))}

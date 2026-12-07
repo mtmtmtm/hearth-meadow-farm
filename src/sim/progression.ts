@@ -12,7 +12,12 @@
  */
 import type {
   ActionResult,
+  AnimalInstance,
   BuildingId,
+  CountyFairState,
+  FairEntry,
+  FairRibbon,
+  SeasonLedgerState,
   CropId,
   FarmerAgent,
   FarmerLeaning,
@@ -32,8 +37,14 @@ import type {
 } from "../lib/types";
 import { resolveStructureAnchor } from "../lib/types";
 import {
+  ANIMAL_CATALOG,
+  ANIMAL_TRAIT_CATALOG,
   ARTISAN_RECIPES,
+  computeFarmhouseTier,
+  computeTownTier,
   CROP_CATALOG,
+  FARMHOUSE_TIERS,
+  TOWN_TIERS,
   FISH_CATALOG,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
@@ -303,7 +314,8 @@ export function tickMarketDemand(state: FarmState, dt: number): void {
 export function unitPrice(state: FarmState, id: HarvestItemId, tier: QualityTier, festival: number): number {
   const base = HARVEST_ITEMS[id]?.basePrice ?? 0;
   const market = state.market.multipliers[id] ?? 1;
-  return Math.max(1, Math.round(base * market * festival * demandMultiplier(state, id) * QUALITY_MULTIPLIER[tier]));
+  const ribbon = 1 + ribbonBonus(state, id);
+  return Math.max(1, Math.round(base * market * ribbon * festival * demandMultiplier(state, id) * QUALITY_MULTIPLIER[tier]));
 }
 
 export interface SaleResult {
@@ -515,6 +527,7 @@ export function completeVillageOrder(state: FarmState, orderId: string, nowMs: n
   for (const it of order.items) takeFromWarehouse(state, it.itemId, it.qty, "common");
   order.completed = true;
   earnCoins(state, order.rewardCoins, nowMs);
+  recordIncome(state, "orders", order.rewardCoins);
   state.reputation = (state.reputation ?? 0) + order.rewardReputation;
   state.stats.ordersCompleted = (state.stats.ordersCompleted ?? 0) + 1;
   pushFarmEvent(state, `${order.requester} loved the "${order.title}" delivery! (+${order.rewardCoins} coins)`, "success", nowMs, "order");
@@ -934,6 +947,7 @@ function visitorBuys(state: FarmState, v: VillagerVisitor, nowMs: number): numbe
   let coins = 0;
   for (const tier of tiers) coins += Math.round(unitPrice(state, id, tier, 1) * FARM_STAND_BONUS) * taken[tier];
   earnCoins(state, coins, nowMs);
+  recordIncome(state, "stand", coins);
   v.boughtLabel = `${taken.total} ${itemName(id)} (+${coins})`;
   pushFarmEvent(state, `${v.name} bought ${taken.total} ${itemName(id)} at your Farm Stand (+${coins} coins)!`, "success", nowMs, "stand");
   return coins;
@@ -1050,6 +1064,7 @@ export function ensureProgressionState(state: FarmState, nowMs: number): void {
   if (state.inventory?.harvest) ensureWishes(state, nowMs);
   if (state.inventory?.harvest) refreshVillageOrders(state, nowMs);
   for (const f of state.farmers ?? []) ensureFarmerProgress(f);
+  ensureSimFarmState(state);
 }
 
 export interface ProgressionStepResult {
@@ -1142,4 +1157,369 @@ export function buildAwayLetter(
     letterNote: notes.join(" "),
     letterSuggestion: { label, ...pick },
   };
+}
+
+
+/* ------------------------------------------------------------------ */
+/* SimFarm Wave 1: standing season ledger & seasonal prices            */
+/* ------------------------------------------------------------------ */
+
+export const DEFAULT_SELL_THRESHOLD = 1.05;
+export const DEFAULT_PANTRY_CUSHION = 2;
+export const SELL_THRESHOLD_MIN = 0.9;
+export const SELL_THRESHOLD_MAX = 1.35;
+export const PANTRY_CUSHION_MAX = 50;
+/** The ledger checks standing sell rules this often (ms). */
+export const AUTO_SELL_PERIOD_MS = 20_000;
+/** Permanent Blue-Ribbon market bonus per win, and its cap. */
+export const RIBBON_BONUS_STEP = 0.08;
+export const RIBBON_BONUS_CAP = 0.24;
+
+export type IncomeKind = keyof SeasonLedgerState["seasonIncome"];
+export type ExpenseKind = keyof SeasonLedgerState["seasonExpenses"];
+
+function zeroIncome(): SeasonLedgerState["seasonIncome"] {
+  return { market: 0, stand: 0, orders: 0, fair: 0 };
+}
+function zeroExpenses(): SeasonLedgerState["seasonExpenses"] {
+  return { seeds: 0, animals: 0, buildings: 0, crew: 0 };
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+/** Brings any save up to the SimFarm ledger / County Fair / landmark-tier shape. Idempotent. */
+export function ensureSimFarmState(state: FarmState): void {
+  const l = (state.ledger ??= {
+    sellPriceThreshold: DEFAULT_SELL_THRESHOLD,
+    pantryCushion: DEFAULT_PANTRY_CUSHION,
+    autoSellEnabled: false,
+    seasonIncome: zeroIncome(),
+    seasonExpenses: zeroExpenses(),
+  });
+  l.sellPriceThreshold = clamp(finiteOr(l.sellPriceThreshold, DEFAULT_SELL_THRESHOLD), SELL_THRESHOLD_MIN, SELL_THRESHOLD_MAX);
+  l.pantryCushion = Math.floor(clamp(finiteOr(l.pantryCushion, DEFAULT_PANTRY_CUSHION), 0, PANTRY_CUSHION_MAX));
+  l.autoSellEnabled = !!l.autoSellEnabled;
+  if (!l.seasonIncome || typeof l.seasonIncome !== "object") l.seasonIncome = zeroIncome();
+  if (!l.seasonExpenses || typeof l.seasonExpenses !== "object") l.seasonExpenses = zeroExpenses();
+  for (const k of Object.keys(zeroIncome()) as IncomeKind[]) l.seasonIncome[k] = finiteOr(l.seasonIncome[k], 0);
+  for (const k of Object.keys(zeroExpenses()) as ExpenseKind[]) l.seasonExpenses[k] = finiteOr(l.seasonExpenses[k], 0);
+
+  const fair = (state.countyFair ??= { entries: [], ribbons: [], fairWeekActive: false, ribbonBonuses: {} });
+  if (!Array.isArray(fair.entries)) fair.entries = [];
+  if (!Array.isArray(fair.ribbons)) fair.ribbons = [];
+  if (!fair.ribbonBonuses || typeof fair.ribbonBonuses !== "object") fair.ribbonBonuses = {};
+  fair.fairWeekActive = isFairDay(state);
+
+  if (state.stats) {
+    if (state.farmhouseTier === undefined) state.farmhouseTier = computeFarmhouseTier(state);
+    if (state.townTier === undefined) state.townTier = computeTownTier(state);
+  }
+}
+
+export function recordIncome(state: FarmState, kind: IncomeKind, amount: number): void {
+  if (!(amount > 0) || !state.ledger) return;
+  state.ledger.seasonIncome[kind] = (state.ledger.seasonIncome[kind] ?? 0) + Math.round(amount);
+}
+
+export function recordExpense(state: FarmState, kind: ExpenseKind, amount: number): void {
+  if (!(amount > 0) || !state.ledger) return;
+  state.ledger.seasonExpenses[kind] = (state.ledger.seasonExpenses[kind] ?? 0) + Math.round(amount);
+}
+
+/** A new season opens a fresh page in the ledger (standing rules are kept). */
+export function resetSeasonLedger(state: FarmState): void {
+  ensureSimFarmState(state);
+  state.ledger!.seasonIncome = zeroIncome();
+  state.ledger!.seasonExpenses = zeroExpenses();
+}
+
+export function setLedgerRules(
+  state: FarmState,
+  rules: { sellPriceThreshold?: number; pantryCushion?: number; autoSellEnabled?: boolean }
+): ActionResult {
+  ensureSimFarmState(state);
+  const l = state.ledger!;
+  if (rules.sellPriceThreshold !== undefined) {
+    if (!Number.isFinite(rules.sellPriceThreshold)) return fail("Choose a sell price multiplier.");
+    l.sellPriceThreshold = Math.round(clamp(rules.sellPriceThreshold, SELL_THRESHOLD_MIN, SELL_THRESHOLD_MAX) * 100) / 100;
+  }
+  if (rules.pantryCushion !== undefined) {
+    if (!Number.isFinite(rules.pantryCushion)) return fail("Choose how many units to keep.");
+    l.pantryCushion = Math.floor(clamp(rules.pantryCushion, 0, PANTRY_CUSHION_MAX));
+  }
+  if (rules.autoSellEnabled !== undefined) l.autoSellEnabled = !!rules.autoSellEnabled;
+  const mode = l.autoSellEnabled ? "Auto-ship on" : "Auto-ship off";
+  return {
+    ok: true,
+    sound: "coin",
+    message: `Ledger rules saved: ship surplus at ≥${l.sellPriceThreshold.toFixed(2)}×, keep ${l.pantryCushion} of each item (${mode}).`,
+  };
+}
+
+/** Permanent Blue-Ribbon market bonus for an item (0..0.24). */
+export function ribbonBonus(state: FarmState, id: HarvestItemId): number {
+  return clamp(Number(state.countyFair?.ribbonBonuses?.[id]) || 0, 0, RIBBON_BONUS_CAP);
+}
+
+/** The full price multiplier an item fetches right now (calendar × ribbons × village demand × festival). */
+export function effectivePriceMultiplier(state: FarmState, id: HarvestItemId, festival = 1): number {
+  const market = state.market?.multipliers?.[id] ?? 1;
+  return market * (1 + ribbonBonus(state, id)) * demandMultiplier(state, id) * festival;
+}
+
+/**
+ * Standing sell rules: every ~20 s, ship each item's surplus above the pantry
+ * cushion whenever its price multiplier clears the threshold. Returns coins earned.
+ */
+export function tickLedgerAutoSell(state: FarmState, prevMs: number, nowMs: number, festival = 1): number {
+  const l = state.ledger;
+  if (!l?.autoSellEnabled) return 0;
+  if (Math.floor(prevMs / AUTO_SELL_PERIOD_MS) === Math.floor(nowMs / AUTO_SELL_PERIOD_MS)) return 0;
+  let coins = 0;
+  let units = 0;
+  for (const id of HARVEST_ITEM_IDS) {
+    const surplus = Math.floor(state.inventory.harvest[id] ?? 0) - l.pantryCushion;
+    if (surplus <= 0) continue;
+    if (effectivePriceMultiplier(state, id, festival) < l.sellPriceThreshold) continue;
+    const sale = sellFromWarehouse(state, id, surplus, festival);
+    if (!sale) continue;
+    coins += sale.total;
+    units += sale.qty;
+  }
+  if (coins > 0) {
+    earnCoins(state, coins, nowMs);
+    recordIncome(state, "market", coins);
+    pushFarmEvent(state, `Ledger auto-shipped ${units} surplus goods for ${coins} coins.`, "info", nowMs, "autosell");
+  }
+  return coins;
+}
+
+/* ------------------------------------------------------------------ */
+/* SimFarm Wave 3: Seasonal County Fair & Blue Ribbons                 */
+/* ------------------------------------------------------------------ */
+
+export const FAIR_DAY = 4;
+export const MAX_FAIR_ENTRIES = 3;
+export const MAX_FAIR_RIBBONS = 16;
+export const FAIR_PRIZES: Record<FairRibbon["tier"], { coins: number; reputation: number; label: string }> = {
+  blue: { coins: 120, reputation: 3, label: "Blue" },
+  red: { coins: 70, reputation: 2, label: "Red" },
+  white: { coins: 35, reputation: 1, label: "White" },
+};
+export const BLUE_RIBBON_SCORE = 75;
+export const RED_RIBBON_SCORE = 55;
+
+let fairCounter = 0;
+
+/** The fair runs on the last day of every season. */
+export function isFairDay(state: FarmState): boolean {
+  return (state.clock?.dayInSeason ?? 1) === FAIR_DAY;
+}
+
+/** Unique key for the current season instance (season + the day it began). */
+export function fairSeasonKey(state: FarmState): string {
+  const c = state.clock;
+  const start = (c?.dayCount ?? 1) - ((c?.dayInSeason ?? 1) - 1);
+  return `${c?.season ?? "spring"}-${start}`;
+}
+
+function fairState(state: FarmState): CountyFairState {
+  ensureSimFarmState(state);
+  return state.countyFair!;
+}
+
+function animalProductItem(a: AnimalInstance): HarvestItemId {
+  return ANIMAL_CATALOG[a.species].productId;
+}
+
+export function pinFairEntry(
+  state: FarmState,
+  kind: FairEntry["kind"],
+  itemId: HarvestItemId | undefined,
+  animalId: string | undefined,
+  nowMs: number
+): ActionResult {
+  const fair = fairState(state);
+  if (fair.entries.length >= MAX_FAIR_ENTRIES) return fail(`The fair takes up to ${MAX_FAIR_ENTRIES} entries — unpin one first.`);
+  let entry: FairEntry;
+  if (kind === "harvest") {
+    if (!itemId || !HARVEST_ITEMS[itemId]) return fail("Choose a Warehouse harvest to enter.");
+    if ((state.inventory.harvest[itemId] ?? 0) <= 0) return fail(`Stock some ${itemName(itemId)} in the Warehouse first.`);
+    if (fair.entries.some((e) => e.kind === "harvest" && e.itemId === itemId)) return fail(`${itemName(itemId)} is already entered.`);
+    entry = { id: "", kind, itemId, label: itemName(itemId) };
+  } else if (kind === "animal") {
+    const a = state.animals.find((x) => x.id === animalId);
+    if (!a) return fail("Choose an animal from your herd to enter.");
+    if (fair.entries.some((e) => e.kind === "animal" && e.animalId === a.id)) return fail(`${a.name} is already entered.`);
+    entry = { id: "", kind, animalId: a.id, label: `${a.name} the ${ANIMAL_CATALOG[a.species].name}` };
+  } else {
+    return fail("Unknown fair category.");
+  }
+  fairCounter = (fairCounter + 1) % 1_000_000;
+  entry.id = `fair-${Math.floor(nowMs).toString(36)}-${fairCounter.toString(36)}`;
+  fair.entries.push(entry);
+  return { ok: true, sound: "coin", message: `Pinned ${entry.label} for the County Fair (${fair.entries.length}/${MAX_FAIR_ENTRIES}).` };
+}
+
+export function unpinFairEntry(state: FarmState, entryId: string): ActionResult {
+  const fair = fairState(state);
+  const e = fair.entries.find((x) => x.id === entryId);
+  if (!e) return fail("That fair entry isn't pinned.");
+  fair.entries = fair.entries.filter((x) => x.id !== entryId);
+  return { ok: true, sound: "fence", message: `Unpinned ${e.label} from the County Fair.` };
+}
+
+/** Judges' score for a Warehouse harvest (quality, Giant pedigree, seasonal environment). */
+export function scoreHarvestEntry(state: FarmState, id: HarvestItemId, jitter: number): number {
+  const qty = Math.floor(state.inventory.harvest[id] ?? 0);
+  if (qty <= 0) return 0;
+  const q = sanitizeQuality(state, id);
+  let score = 30 + Math.min(qty, 10) * 1.5;
+  if (q.heirloom > 0) score += 40;
+  else if (q.fine > 0) score += 22;
+  const crop = CROP_CATALOG[id as CropId];
+  if (crop) {
+    if (crop.bestSeasons?.includes(currentSeason(state))) score += 8;
+    if (crop.canGrowGiant && (state.stats.giantCropsHarvested ?? 0) > 0) score += 10;
+  }
+  return score + jitter * 10;
+}
+
+/** Judges' score for an animal (happiness, lineage traits & generation). */
+export function scoreAnimalEntry(a: AnimalInstance, jitter: number): number {
+  if (a.isBaby) return 20 + jitter * 10;
+  const traits = (a.traits ?? []).filter((t) => ANIMAL_TRAIT_CATALOG[t]).length;
+  return a.happiness * 0.6 + traits * 8 + Math.min(4, (a.generation ?? 1) - 1) * 3 + jitter * 10;
+}
+
+export function ribbonTierFor(score: number): FairRibbon["tier"] {
+  return score >= BLUE_RIBBON_SCORE ? "blue" : score >= RED_RIBBON_SCORE ? "red" : "white";
+}
+
+/** Best stocked Warehouse harvest and happiest grown animal, for an un-pinned fair. */
+function autoFairEntries(state: FarmState): FairEntry[] {
+  const out: FairEntry[] = [];
+  let bestItem: HarvestItemId | null = null;
+  let bestScore = 0;
+  for (const id of HARVEST_ITEM_IDS) {
+    const sc = scoreHarvestEntry(state, id, 0);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestItem = id;
+    }
+  }
+  if (bestItem) out.push({ id: "auto-harvest", kind: "harvest", itemId: bestItem, label: itemName(bestItem) });
+  const grown = state.animals.filter((a) => !a.isBaby);
+  if (grown.length > 0) {
+    const best = grown.reduce((b, a) => (scoreAnimalEntry(a, 0) > scoreAnimalEntry(b, 0) ? a : b));
+    out.push({ id: "auto-animal", kind: "animal", animalId: best.id, label: `${best.name} the ${ANIMAL_CATALOG[best.species].name}` });
+  }
+  return out;
+}
+
+export interface FairOutcome {
+  ribbons: FairRibbon[];
+  coins: number;
+  reputation: number;
+}
+
+/**
+ * Hold the County Fair for the season `key`: judge pinned entries (or the best
+ * Warehouse harvest + happiest animal), award ribbons, prizes and permanent
+ * Blue-Ribbon market bonuses. Returns null when there is nothing to judge.
+ */
+export function holdCountyFair(state: FarmState, nowMs: number, key = fairSeasonKey(state), season: Season = currentSeason(state)): FairOutcome | null {
+  const fair = fairState(state);
+  const valid = fair.entries.filter((e) =>
+    e.kind === "harvest" ? !!e.itemId && (state.inventory.harvest[e.itemId] ?? 0) > 0 : state.animals.some((a) => a.id === e.animalId)
+  );
+  const entries = valid.length > 0 ? valid : autoFairEntries(state);
+  fair.lastFairSeasonKey = key;
+  fair.entries = [];
+  if (entries.length === 0) return null;
+  const outcome: FairOutcome = { ribbons: [], coins: 0, reputation: 0 };
+  const bonuses = (fair.ribbonBonuses ??= {});
+  entries.forEach((e, i) => {
+    const jitter = hash01(state.seed, Math.floor(nowMs / 1000), i, e.label.length, 0xfa1e);
+    let score: number;
+    let bonusItemId: HarvestItemId | undefined;
+    let category: string;
+    if (e.kind === "harvest" && e.itemId) {
+      score = scoreHarvestEntry(state, e.itemId, jitter);
+      bonusItemId = e.itemId;
+      category = CROP_CATALOG[e.itemId as CropId] ? "Prize Produce" : "Farm Goods";
+    } else {
+      const a = state.animals.find((x) => x.id === e.animalId)!;
+      score = scoreAnimalEntry(a, jitter);
+      bonusItemId = animalProductItem(a);
+      category = "Livestock Show";
+    }
+    const tier = ribbonTierFor(score);
+    const prize = FAIR_PRIZES[tier];
+    fairCounter = (fairCounter + 1) % 1_000_000;
+    const ribbon: FairRibbon = {
+      id: `ribbon-${Math.floor(nowMs).toString(36)}-${fairCounter.toString(36)}`,
+      season,
+      dayCount: state.clock.dayCount,
+      tier,
+      category,
+      entryLabel: e.label,
+      awardedAt: nowMs,
+    };
+    if (tier === "blue" && bonusItemId) {
+      ribbon.bonusItemId = bonusItemId;
+      bonuses[bonusItemId] = Math.min(RIBBON_BONUS_CAP, Math.round(((Number(bonuses[bonusItemId]) || 0) + RIBBON_BONUS_STEP) * 100) / 100);
+    }
+    outcome.ribbons.push(ribbon);
+    outcome.coins += prize.coins;
+    outcome.reputation += prize.reputation;
+  });
+  fair.ribbons.push(...outcome.ribbons);
+  if (fair.ribbons.length > MAX_FAIR_RIBBONS) fair.ribbons.splice(0, fair.ribbons.length - MAX_FAIR_RIBBONS);
+  earnCoins(state, outcome.coins, nowMs);
+  recordIncome(state, "fair", outcome.coins);
+  state.reputation = (state.reputation ?? 0) + outcome.reputation;
+  if (outcome.ribbons.some((r) => r.tier === "blue")) unlockScrapbook(state, "blue_ribbon", nowMs);
+  const summary = outcome.ribbons.map((r) => `${FAIR_PRIZES[r.tier].label} for ${r.entryLabel}`).join(", ");
+  pushFarmEvent(state, `County Fair results: ${summary}! (+${outcome.coins} coins)`, "success", nowMs, "fair");
+  return outcome;
+}
+
+export function holdFairNow(state: FarmState, nowMs: number): ActionResult {
+  const fair = fairState(state);
+  if (fair.lastFairSeasonKey === fairSeasonKey(state)) return fail("This season's County Fair has already been held.");
+  const out = holdCountyFair(state, nowMs);
+  if (!out) return fail("Bring a Warehouse harvest or an animal to enter the County Fair.");
+  const summary = out.ribbons.map((r) => `${FAIR_PRIZES[r.tier].label} Ribbon — ${r.entryLabel}`).join("; ");
+  return { ok: true, sound: "event", message: `County Fair judged! ${summary}. +${out.coins} coins & +${out.reputation}★`, coinsDelta: out.coins };
+}
+
+/* ------------------------------------------------------------------ */
+/* SimFarm Wave 3: evolving Farmhouse & growing village horizon        */
+/* ------------------------------------------------------------------ */
+
+/** Keep landmark tiers in sync, celebrating each upgrade. Returns true when a tier rose. */
+export function syncLandmarkTiers(state: FarmState, nowMs: number): boolean {
+  if (!state.stats) return false;
+  const house = computeFarmhouseTier(state);
+  const town = computeTownTier(state);
+  let rose = false;
+  const prevHouse = state.farmhouseTier;
+  const prevTown = state.townTier;
+  if (typeof prevHouse === "number" && house > prevHouse) {
+    const name = FARMHOUSE_TIERS.find((t) => t.tier === house)?.name ?? "a cozier home";
+    pushFarmEvent(state, `Your farmhouse grew into a ${name}!`, "success", nowMs, "farmhouse");
+    rose = true;
+  }
+  if (typeof prevTown === "number" && town > prevTown) {
+    const name = TOWN_TIERS.find((t) => t.tier === town)?.name ?? "a busier village";
+    pushFarmEvent(state, `The village on the horizon blossomed into a ${name}!`, "success", nowMs, "town");
+    rose = true;
+  }
+  // Landmarks never shrink back down.
+  state.farmhouseTier = typeof prevHouse === "number" ? (Math.max(prevHouse, house) as 1 | 2 | 3) : house;
+  state.townTier = typeof prevTown === "number" ? (Math.max(prevTown, town) as 0 | 1 | 2 | 3) : town;
+  return rose;
 }

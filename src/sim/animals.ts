@@ -2,8 +2,10 @@ import type {
   AnimalBehaviorState,
   AnimalInstance,
   AnimalSpecies,
+  AnimalTraitId,
   FarmState,
   FarmTile,
+  QualityTier,
   StructureInstance,
   StructureType,
 } from "../lib/types";
@@ -12,6 +14,8 @@ import {
   ANIMAL_CATALOG,
   ANIMAL_NAMES,
   ANIMAL_SPECIES_LIST,
+  ANIMAL_TRAIT_CATALOG,
+  ANIMAL_TRAIT_IDS,
   BABY_GROW_SECONDS,
   BABY_LABELS,
   MACHINERY_CATALOG,
@@ -19,7 +23,7 @@ import {
 import { buildingFootprintTiles, DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
 import { isWorldEventActive } from "./events";
-import { clamp, createRng, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
+import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
 
 /** Seconds a herd bell keeps animals following the farmer. */
 export const HERD_FOLLOW_SECONDS = 12;
@@ -810,13 +814,18 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (a.enclosed) target += 10;
   if (nearTrough) target += 6;
   if (ctx.nowMs - a.lastPetAt < 600_000) target += 10;
-  if (ctx.storm && a.state !== "huddling") target -= 12;
+  const hardy = hasTrait(a, "hardy");
+  if (ctx.storm && a.state !== "huddling" && !hardy) target -= 12;
+  if (!hardy && currentSeason(ctx.state) === "winter") target -= WINTER_HAPPINESS_DIP;
   if (a.species === "duck" && a.state === "splashing") target += 8;
   if (a.species === "duck" && a.state === "splashing" && aeratePondNear(ctx.state, a, dt)) target += 6;
   if (isWorldEventActive(ctx.state, "firefly_night", ctx.nowMs)) target += 8;
   if (isWorldEventActive(ctx.state, "rainbow_bloom", ctx.nowMs)) target += 5;
   if (a.escaped) target -= 4;
-  a.happiness = clamp(a.happiness + (clamp(target, 0, 100) - a.happiness) * (1 - Math.exp(-dt / 90)), 0, 100);
+  const goal = clamp(target, 0, 100);
+  // Calm animals keep their good mood twice as long.
+  const tau = goal < a.happiness && hasTrait(a, "calm") ? 180 : 90;
+  a.happiness = clamp(a.happiness + (goal - a.happiness) * (1 - Math.exp(-dt / tau)), 0, 100);
 
   // Product generation (babies are too young to give milk, wool or eggs).
   if (a.isBaby) {
@@ -827,6 +836,7 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (a.productReady) return 0;
   let rate = a.hunger > 55 && a.happiness > 45 ? 1 : a.hunger > 25 ? 0.6 : 0.2;
   if (!a.enclosed) rate *= 0.4; // distracted wanderers produce slowly
+  if (hasTrait(a, "prolific")) rate *= PROLIFIC_PRODUCT_RATE;
   a.productProgress = clamp(a.productProgress + (dt / def.produceSeconds) * rate, 0, 1);
   if (a.productProgress >= 1) {
     a.productProgress = 1;
@@ -1043,10 +1053,13 @@ function tickBirths(state: FarmState, dt: number, nowMs: number): number {
       isBaby: true,
       maturity: 0,
       breedReadyAt: 0,
+      traits: inheritTraits(mother, partner, species, rng),
+      parents: [mother.name, partner.name],
+      generation: Math.max(mother.generation ?? 1, partner.generation ?? 1) + 1,
     };
     state.animals.push(baby);
-    mother.breedReadyAt = nowMs + BIRTH_COOLDOWN_MS;
-    partner.breedReadyAt = nowMs + BIRTH_COOLDOWN_MS;
+    mother.breedReadyAt = nowMs + breedCooldownFor(mother);
+    partner.breedReadyAt = nowMs + breedCooldownFor(partner);
     born++;
     pushFarmEvent(
       state,
@@ -1243,4 +1256,107 @@ export function settleHerdedAnimal(state: FarmState, a: AnimalInstance): boolean
   a.happiness = clamp(a.happiness + 3, 0, 100);
   state.enclosure.escapedAnimalIds = state.animals.filter((o) => o.escaped).map((o) => o.id);
   return pen !== null;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* SimFarm gentle herd lineage & inherited traits                      */
+/* ------------------------------------------------------------------ */
+
+/** Happiness dip non-hardy animals feel through the winter. */
+export const WINTER_HAPPINESS_DIP = 4;
+/** Product speed multiplier for prolific animals. */
+export const PROLIFIC_PRODUCT_RATE = 1.15;
+/** Breed cooldown multiplier for prolific animals. */
+export const PROLIFIC_BREED_COOLDOWN = 0.75;
+/** Animals this content (or happier) let their quality traits shine. */
+export const TRAIT_QUALITY_MIN_HAPPINESS = 85;
+/** Chance a newborn carries a fresh trait of its own. */
+export const FRESH_TRAIT_CHANCE = 0.2;
+export const MAX_ANIMAL_TRAITS = 3;
+
+/** Charming first-generation traits of the five starter animals (by name). */
+export const STARTER_ANIMAL_TRAITS: Readonly<Record<string, AnimalTraitId[]>> = {
+  Clover: ["rich_milk"],
+  Woolly: ["fluffy"],
+  Pippin: ["hardy"],
+  Ginger: ["golden_egg"],
+  Puddle: ["calm"],
+};
+
+/** Product-quality traits and the species products they flavour. */
+const QUALITY_TRAIT_FOR_SPECIES: Record<AnimalSpecies, AnimalTraitId> = {
+  cow: "rich_milk",
+  sheep: "fluffy",
+  chicken: "golden_egg",
+  duck: "golden_egg",
+};
+
+export function hasTrait(a: AnimalInstance, trait: AnimalTraitId): boolean {
+  return Array.isArray(a.traits) && a.traits.includes(trait);
+}
+
+/** Traits that suit a species (species-specific hints, plus the universal ones). */
+export function fittingTraits(species: AnimalSpecies): AnimalTraitId[] {
+  return ANIMAL_TRAIT_IDS.filter((id) => {
+    const hint = ANIMAL_TRAIT_CATALOG[id].speciesHint;
+    return !hint || hint.includes(species);
+  });
+}
+
+/** One fitting trait for a purchased (or legacy) animal, chosen by `roll` in [0, 1). */
+export function rollPurchasedTrait(species: AnimalSpecies, roll: number): AnimalTraitId {
+  const pool = fittingTraits(species);
+  return pool[Math.min(pool.length - 1, Math.floor(clamp(roll, 0, 0.999999) * pool.length))];
+}
+
+/** A newborn inherits one trait from each parent (deduped) with a small chance of a fresh one. */
+export function inheritTraits(p1: AnimalInstance, p2: AnimalInstance, species: AnimalSpecies, rng: () => number): AnimalTraitId[] {
+  const out: AnimalTraitId[] = [];
+  for (const p of [p1, p2]) {
+    const list = (p.traits ?? []).filter((t) => (ANIMAL_TRAIT_IDS as string[]).includes(t));
+    if (list.length === 0) continue;
+    const pick = list[Math.floor(rng() * list.length)];
+    if (!out.includes(pick)) out.push(pick);
+  }
+  if (rng() < FRESH_TRAIT_CHANCE && out.length < MAX_ANIMAL_TRAITS) {
+    const fresh = fittingTraits(species).filter((t) => !out.includes(t));
+    if (fresh.length > 0) out.push(fresh[Math.floor(rng() * fresh.length)]);
+  }
+  if (out.length === 0) out.push(rollPurchasedTrait(species, rng()));
+  return out.slice(0, MAX_ANIMAL_TRAITS);
+}
+
+/** Breed cooldown after a birth (prolific parents are ready sooner). */
+export function breedCooldownFor(a: AnimalInstance): number {
+  return Math.round(BIRTH_COOLDOWN_MS * (hasTrait(a, "prolific") ? PROLIFIC_BREED_COOLDOWN : 1));
+}
+
+/**
+ * Quality of a freshly collected milk / wool / egg. A matching quality trait
+ * (Rich Milk, Fluffy, Golden Clutch) on a content animal favours Fine &
+ * Heirloom; everything else is Common.
+ */
+export function rollAnimalProductQuality(a: AnimalInstance, roll: number): QualityTier {
+  if (a.isBaby || !hasTrait(a, QUALITY_TRAIT_FOR_SPECIES[a.species])) return "common";
+  if (a.happiness < TRAIT_QUALITY_MIN_HAPPINESS) return "common";
+  const heirloom = a.happiness >= 95 ? 0.3 : 0.18;
+  if (roll < heirloom) return "heirloom";
+  if (roll < heirloom + 0.5) return "fine";
+  return "common";
+}
+
+/** Older saves predate lineage: give every animal a generation and fitting traits. Idempotent. */
+export function ensureAnimalLineage(state: FarmState): void {
+  for (const a of state.animals ?? []) {
+    if (!a) continue;
+    if (!Array.isArray(a.traits)) {
+      const starter = STARTER_ANIMAL_TRAITS[a.name];
+      const fits = starter && starter.every((t) => fittingTraits(a.species).includes(t));
+      a.traits = fits ? [...starter] : [rollPurchasedTrait(a.species, hash01(state.seed ?? 0, a.variantSeed * 1e6, a.id.length, 0x7a17))];
+    } else {
+      a.traits = a.traits.filter((t, i, arr) => (ANIMAL_TRAIT_IDS as string[]).includes(t) && arr.indexOf(t) === i).slice(0, MAX_ANIMAL_TRAITS);
+    }
+    if (typeof a.generation !== "number" || !Number.isFinite(a.generation) || a.generation < 1) a.generation = 1;
+  }
 }

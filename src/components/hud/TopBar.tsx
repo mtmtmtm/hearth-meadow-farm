@@ -1,7 +1,7 @@
 "use client";
 
 import { FARM_EVENTS_CATALOG, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
-import type { FarmEventType, FarmState, PlayerAction, VillageOrder, WeatherType } from "@/lib/types";
+import type { FarmEventType, FarmState, ForecastDay, PlayerAction, SeasonLedgerState, VillageOrder, WeatherType } from "@/lib/types";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import {
   BookOpen,
@@ -126,6 +126,171 @@ interface PopoverPos {
   width: number;
 }
 
+const SELL_THRESHOLDS = [0.95, 1.1, 1.25] as const;
+const PANTRY_CUSHIONS = [0, 2, 4, 6] as const;
+
+const EMPTY_LEDGER: SeasonLedgerState = {
+  sellPriceThreshold: 1.1,
+  pantryCushion: 2,
+  autoSellEnabled: false,
+  seasonIncome: { market: 0, stand: 0, orders: 0, fair: 0 },
+  seasonExpenses: { seeds: 0, animals: 0, buildings: 0, crew: 0 },
+};
+
+function forecastDayLabel(offset: number): string {
+  if (offset <= 0) return "Today";
+  if (offset === 1) return "Tmrw";
+  return `+${offset}`;
+}
+
+function AlmanacStrip({ forecast, wind }: { forecast: ForecastDay[]; wind: string }) {
+  const days = forecast.slice(0, 5);
+  return (
+    <div className="mt-2">
+      <p className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">5-Day Almanac</p>
+      <div className="no-scrollbar flex gap-1 overflow-x-auto pb-0.5">
+        {days.length === 0 && <p className="px-1 text-[10px] text-[var(--ink-soft)]">Forecast is settling.</p>}
+        {days.map((day) => (
+          <div
+            key={day.dayOffset}
+            className="ink-card flex w-[4.6rem] shrink-0 flex-col gap-0.5 rounded-xl px-1.5 py-1"
+          >
+            <span className="text-[9px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+              {forecastDayLabel(day.dayOffset)}
+            </span>
+            <span className="inline-flex items-center gap-1 text-[10px] font-medium">
+              <WeatherGlyph weather={day.weather} />
+              {(day.drySpell || day.gustyFrost) && (
+                <span className="inline-flex items-center gap-0.5" aria-hidden>
+                  {day.drySpell && <span className="h-1.5 w-1.5 rounded-full bg-[#e6a83a]" title="Dry spell" />}
+                  {day.gustyFrost && <span className="h-1.5 w-1.5 rounded-full bg-[#6faaa0]" title="Frost" />}
+                </span>
+              )}
+            </span>
+            <span className="line-clamp-2 text-[9px] leading-tight text-[var(--ink-soft)]">{day.note}</span>
+          </div>
+        ))}
+      </div>
+      <span className="ink-pill mt-1.5 inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-2 py-0.5 text-[10px] font-semibold">
+        <Wind className="h-3 w-3" strokeWidth={2.25} />
+        Wind: {wind}
+      </span>
+    </div>
+  );
+}
+
+function ledgerMoney(value: number): string {
+  return value.toLocaleString();
+}
+
+function SeasonLedgerPanel({
+  state,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const ledger = state.ledger ?? EMPTY_LEDGER;
+  const income = ledger.seasonIncome;
+  const expenses = ledger.seasonExpenses;
+  const incomeRows: Array<[string, number]> = [
+    ["Market", income.market],
+    ["Farm Stand", income.stand],
+    ["Orders", income.orders],
+    ["Fair", income.fair],
+  ];
+  const expenseRows: Array<[string, number]> = [
+    ["Seeds", expenses.seeds],
+    ["Animals", expenses.animals],
+    ["Buildings", expenses.buildings],
+    ["Crew", expenses.crew],
+  ];
+  const threshold = ledger.sellPriceThreshold;
+  const cushion = ledger.pantryCushion;
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="font-serif-cozy px-1 text-sm font-semibold">Season Ledger</p>
+      <div className="grid grid-cols-2 gap-1.5">
+        <div className="ink-card rounded-xl px-2 py-1.5">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Income</p>
+          <ul className="mt-1 flex flex-col gap-0.5 text-[11px]">
+            {incomeRows.map(([label, value]) => (
+              <li key={label} className="flex items-center justify-between gap-2">
+                <span>{label}</span>
+                <span className="tabular-nums font-semibold">{ledgerMoney(value)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div className="ink-card rounded-xl px-2 py-1.5">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Expenses</p>
+          <ul className="mt-1 flex flex-col gap-0.5 text-[11px]">
+            {expenseRows.map(([label, value]) => (
+              <li key={label} className="flex items-center justify-between gap-2">
+                <span>{label}</span>
+                <span className="tabular-nums font-semibold">{ledgerMoney(value)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+      <div>
+        <p className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Sell Price Threshold</p>
+        <div className="flex flex-wrap gap-1">
+          {SELL_THRESHOLDS.map((value) => {
+            const active = Math.abs(threshold - value) < 0.02;
+            return (
+              <button
+                key={value}
+                type="button"
+                disabled={isVisiting}
+                className={chip}
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : undefined}
+                onClick={() => onAction({ type: "set_ledger_rules", sellPriceThreshold: value })}
+              >
+                <span className="tabular-nums">{value.toFixed(2)}×</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div>
+        <p className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Pantry Cushion</p>
+        <div className="flex flex-wrap gap-1">
+          {PANTRY_CUSHIONS.map((value) => {
+            const active = cushion === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                disabled={isVisiting}
+                className={chip}
+                style={active ? { background: "var(--forest)", color: "var(--cream)" } : undefined}
+                onClick={() => onAction({ type: "set_ledger_rules", pantryCushion: value })}
+              >
+                <span className="tabular-nums">{value}</span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="px-1 pt-1 text-[10px] text-[var(--ink-soft)]">Kept for village orders</p>
+      </div>
+      <button
+        type="button"
+        disabled={isVisiting}
+        aria-pressed={ledger.autoSellEnabled}
+        className={`${chip} w-full justify-center`}
+        style={ledger.autoSellEnabled ? { background: "var(--forest)", color: "var(--cream)" } : undefined}
+        onClick={() => onAction({ type: "set_ledger_rules", autoSellEnabled: !ledger.autoSellEnabled })}
+      >
+        Auto-Ship Surplus {ledger.autoSellEnabled ? "On" : "Off"}
+      </button>
+    </div>
+  );
+}
+
 function clampPopover(anchor: DOMRect, preferredWidth: number, align: "start" | "end"): PopoverPos {
   const margin = 8;
   const width = Math.min(preferredWidth, window.innerWidth - margin * 2);
@@ -159,12 +324,16 @@ export function TopBar({
   const [draft, setDraft] = useState(state.name);
   const [peekOpen, setPeekOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [ledgerOpen, setLedgerOpen] = useState(false);
   const [peekPos, setPeekPos] = useState<PopoverPos | null>(null);
   const [menuPos, setMenuPos] = useState<PopoverPos | null>(null);
+  const [ledgerPos, setLedgerPos] = useState<PopoverPos | null>(null);
   const peekRef = useRef<HTMLDivElement>(null);
   const peekBtnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const ledgerRef = useRef<HTMLDivElement>(null);
+  const ledgerBtnRef = useRef<HTMLButtonElement>(null);
 
   const clock = clockParts(state.clock.timeOfDay);
   const escaped = state.enclosure.escapedAnimalIds.length;
@@ -188,22 +357,26 @@ export function TopBar({
   const journalAlert = journalNeedsAttention(state, now);
   const merchant = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
   const enclosureUrgent = alarm || damaged > 0;
+  const fairWeek = state.countyFair?.fairWeekActive === true;
+  const windLabel = state.clock.windDirection ?? "E";
 
   useEffect(() => {
     if (!editing) setDraft(state.name);
   }, [editing, state.name]);
 
   useEffect(() => {
-    if (!peekOpen && !menuOpen) return;
+    if (!peekOpen && !menuOpen && !ledgerOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
       if (peekOpen && !peekRef.current?.contains(target)) setPeekOpen(false);
       if (menuOpen && !menuRef.current?.contains(target)) setMenuOpen(false);
+      if (ledgerOpen && !ledgerRef.current?.contains(target)) setLedgerOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       setPeekOpen(false);
       setMenuOpen(false);
+      setLedgerOpen(false);
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKey);
@@ -211,16 +384,19 @@ export function TopBar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [menuOpen, peekOpen]);
+  }, [ledgerOpen, menuOpen, peekOpen]);
 
   useLayoutEffect(() => {
-    if (!peekOpen && !menuOpen) return;
+    if (!peekOpen && !menuOpen && !ledgerOpen) return;
     const place = () => {
       if (peekOpen && peekBtnRef.current) {
-        setPeekPos(clampPopover(peekBtnRef.current.getBoundingClientRect(), 272, "start"));
+        setPeekPos(clampPopover(peekBtnRef.current.getBoundingClientRect(), 320, "start"));
       }
       if (menuOpen && menuBtnRef.current) {
         setMenuPos(clampPopover(menuBtnRef.current.getBoundingClientRect(), 292, "end"));
+      }
+      if (ledgerOpen && ledgerBtnRef.current) {
+        setLedgerPos(clampPopover(ledgerBtnRef.current.getBoundingClientRect(), 300, "start"));
       }
     };
     place();
@@ -230,7 +406,7 @@ export function TopBar({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [menuOpen, peekOpen, layout.width, layout.height]);
+  }, [ledgerOpen, menuOpen, peekOpen, layout.width, layout.height]);
 
   const commitName = () => {
     const name = draft.trim();
@@ -319,6 +495,7 @@ export function TopBar({
         aria-haspopup="dialog"
         onClick={() => {
           setMenuOpen(false);
+          setLedgerOpen(false);
           setPeekOpen((open) => !open);
         }}
         title="Peek at the time, weather, and world events"
@@ -396,6 +573,7 @@ export function TopBar({
               );
             })}
           </div>
+          <AlmanacStrip forecast={state.clock.weatherForecast ?? []} wind={windLabel} />
           <p className="px-1 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">World Events</p>
           <div className="flex flex-wrap gap-1">
             {WORLD_EVENT_PEEKS.map((preset) => {
@@ -431,11 +609,47 @@ export function TopBar({
   );
 
   const purse = (
-    <span className="ink-pill inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-sm font-semibold text-[var(--ink)]">
-      <Coins className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
-      <span className="tabular-nums">{state.coins.toLocaleString()}</span>
-    </span>
+    <div className="relative shrink-0" ref={ledgerRef}>
+      <button
+        ref={ledgerBtnRef}
+        type="button"
+        className="ink-pill ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-sm font-semibold text-[var(--ink)]"
+        aria-expanded={ledgerOpen}
+        aria-haspopup="dialog"
+        title="Season ledger"
+        onClick={() => {
+          setPeekOpen(false);
+          setMenuOpen(false);
+          setLedgerOpen((open) => !open);
+        }}
+      >
+        <Coins className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+        <span className="tabular-nums">{state.coins.toLocaleString()}</span>
+      </button>
+      {ledgerOpen && ledgerPos && (
+        <div
+          role="dialog"
+          aria-label="Season ledger"
+          className="ink-panel cozy-scroll pointer-events-auto fixed z-50 max-h-[min(70dvh,28rem)] overflow-y-auto rounded-2xl p-2.5"
+          style={{ left: ledgerPos.left, top: ledgerPos.top, width: ledgerPos.width }}
+        >
+          <SeasonLedgerPanel state={state} isVisiting={isVisiting} onAction={onAction} />
+        </div>
+      )}
+    </div>
   );
+
+  const fairPill = fairWeek ? (
+    <button
+      type="button"
+      className="ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)]"
+      onClick={onOpenJournal}
+      title="Open the County Fair in the Journal"
+    >
+      <Wheat className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+      County Fair Day!
+    </button>
+  ) : null;
 
   const eventPill = activeEvent ? (
     <div className="ink-panel pointer-events-none inline-flex max-w-full shrink-0 items-center gap-2 rounded-full px-3 py-1 text-xs text-[var(--ink)]">
@@ -498,6 +712,7 @@ export function TopBar({
                 title="Farm Menu"
                 onClick={() => {
                   setPeekOpen(false);
+                  setLedgerOpen(false);
                   setMenuOpen((open) => !open);
                 }}
               >
@@ -617,7 +832,7 @@ export function TopBar({
           </div>
         </div>
 
-        {(enclosureUrgent || merchant || activeEvent || isVisiting) && (
+        {(enclosureUrgent || merchant || activeEvent || isVisiting || fairWeek) && (
           <div className="no-scrollbar pointer-events-auto mt-1.5 flex max-w-[calc(100%-2.75rem)] items-center gap-1.5 overflow-x-auto">
             {enclosureUrgent && (
               <button
@@ -643,6 +858,7 @@ export function TopBar({
               </button>
             )}
             {eventPill}
+            {fairPill}
             {visitingBar}
           </div>
         )}
@@ -706,6 +922,7 @@ export function TopBar({
             <span className="tabular-nums">{feedCount} Feed</span>
           </button>
         )}
+        {fairPill}
         {journalButton(false)}
         {!isVisiting && (
           <button type="button" className={chip} onClick={onOpenShop}>

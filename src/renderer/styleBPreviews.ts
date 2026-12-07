@@ -9,7 +9,7 @@ export type ShopPreviewKey =
   | { kind: "animal"; species: AnimalSpecies }
   | { kind: "companion"; species: CompanionSpecies }
   | { kind: "fish"; species: FishSpecies }
-  | { kind: "machinery"; id: MachineryId }
+  | { kind: "machinery"; id: MachineryId | "hedgerow" }
   | { kind: "harvest"; id: HarvestItemId }
   | { kind: "feed" }
   | { kind: "farmer"; accentColor: string };
@@ -56,7 +56,7 @@ function previewSprite(atlas: StyleBAtlas, key: ShopPreviewKey): StyleBSprite {
       sprite = atlas.fish(key.species);
       break;
     case "machinery":
-      sprite = atlas.structure(key.id, false);
+      sprite = atlas.structure(key.id, false, false, "spring", { hedgeLinks: key.id === "hedgerow" ? 3 : 0 });
       break;
     case "harvest":
       sprite = harvestSprite(atlas, key.id);

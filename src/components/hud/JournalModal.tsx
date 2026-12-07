@@ -1,6 +1,15 @@
 "use client";
 
-import { CROP_CATALOG, HARVEST_ITEMS, SCRAPBOOK_CATALOG } from "@/lib/catalog";
+import {
+  CROP_CATALOG,
+  computeFarmhouseTier,
+  computeTownTier,
+  FARMHOUSE_TIERS,
+  HARVEST_ITEM_IDS,
+  HARVEST_ITEMS,
+  SCRAPBOOK_CATALOG,
+  TOWN_TIERS,
+} from "@/lib/catalog";
 import type {
   FarmState,
   FarmWish,
@@ -10,7 +19,7 @@ import type {
   VillageOrder,
 } from "@/lib/types";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Sparkles, Star, Truck, X, type LucideIcon } from "lucide-react";
+import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Sparkles, Star, Truck, Wheat, X, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 
 export interface JournalModalProps {
@@ -21,12 +30,13 @@ export interface JournalModalProps {
   onAction: (action: PlayerAction) => void;
 }
 
-type JournalTab = "orders" | "wishes" | "scrapbook";
+type JournalTab = "orders" | "wishes" | "scrapbook" | "fair";
 
 const TABS: Array<{ id: JournalTab; label: string; short: string; icon: LucideIcon }> = [
   { id: "orders", label: "Orders & Merchant", short: "Orders", icon: ClipboardList },
   { id: "wishes", label: "Pinned Wishes", short: "Wishes", icon: Star },
   { id: "scrapbook", label: "Pocket Scrapbook", short: "Scrapbook", icon: BookOpen },
+  { id: "fair", label: "County Fair", short: "Fair", icon: Wheat },
 ];
 
 const ctaBase =
@@ -425,6 +435,212 @@ function ScrapbookTab({ state }: { state: FarmState }) {
   );
 }
 
+function bestRatio(parts: number[]): number {
+  const scored = parts.filter((part) => Number.isFinite(part));
+  if (scored.length === 0) return 0;
+  return Math.max(0, Math.min(100, Math.round(Math.max(...scored) * 100)));
+}
+
+function CountyFairTab({
+  state,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const fair = state.countyFair;
+  const entries = fair?.entries ?? [];
+  const ribbons = fair?.ribbons ?? [];
+  const day = state.clock.dayInSeason ?? 1;
+  const fairDay = fair?.fairWeekActive === true;
+  const slotsLeft = Math.max(0, 3 - entries.length);
+  const canHold = day >= 4 || entries.length >= 1;
+  const pinnedItems = new Set(entries.filter((entry) => entry.kind === "harvest" && entry.itemId).map((entry) => entry.itemId));
+  const pinnedAnimals = new Set(entries.filter((entry) => entry.kind === "animal" && entry.animalId).map((entry) => entry.animalId));
+  const topGoods = HARVEST_ITEM_IDS.map((id) => ({
+    id,
+    name: HARVEST_ITEMS[id].name,
+    qty: state.inventory.harvest[id] ?? 0,
+  }))
+    .filter((good) => good.qty > 0 && !pinnedItems.has(good.id))
+    .sort((a, b) => b.qty - a.qty)
+    .slice(0, 3);
+  const happyAnimals = [...state.animals]
+    .filter((animal) => !animal.isBaby && animal.happiness >= 60 && !pinnedAnimals.has(animal.id))
+    .sort((a, b) => b.happiness - a.happiness)
+    .slice(0, 3);
+
+  const houseTier = state.farmhouseTier ?? computeFarmhouseTier(state);
+  const villageTier = state.townTier ?? computeTownTier(state);
+  const house = FARMHOUSE_TIERS.find((tier) => tier.tier === houseTier) ?? FARMHOUSE_TIERS[0];
+  const nextHouse = FARMHOUSE_TIERS.find((tier) => tier.tier === ((houseTier + 1) as 1 | 2 | 3));
+  const village = TOWN_TIERS.find((tier) => tier.tier === villageTier) ?? TOWN_TIERS[0];
+  const nextVillage = TOWN_TIERS.find((tier) => tier.tier === ((villageTier + 1) as 0 | 1 | 2 | 3));
+  const earned = state.stats?.totalCoinsEarned ?? 0;
+  const parcels = state.unlockedParcels.length;
+  const ribbonCount = ribbons.length;
+  const orders = state.stats?.ordersCompleted ?? 0;
+  const housePct =
+    houseTier >= 3
+      ? 100
+      : houseTier === 1
+        ? bestRatio([earned / 900, parcels / 2, ribbonCount / 1])
+        : bestRatio([earned / 2800, parcels / 3, ribbonCount / 3]);
+  const townPct =
+    villageTier >= 3
+      ? 100
+      : villageTier <= 0
+        ? bestRatio([orders / 2, ribbonCount / 1, earned / 600])
+        : villageTier === 1
+          ? bestRatio([orders / 5, ribbonCount / 2, earned / 1800])
+          : bestRatio([orders / 9, ribbonCount / 4, earned / 4000]);
+  const bonuses = Object.entries(fair?.ribbonBonuses ?? {}).filter((entry): entry is [HarvestItemId, number] => {
+    const [id, value] = entry;
+    return value > 0 && id in HARVEST_ITEMS;
+  });
+
+  return (
+    <div className="flex flex-col gap-3">
+      <section
+        className={`ink-card flex flex-col gap-2 rounded-2xl p-3 ${fairDay ? "bg-[var(--wheat)]!" : ""}`}
+      >
+        <p className="font-serif-cozy text-base font-semibold">{fairDay ? "County Fair Day!" : "Fair Countdown"}</p>
+        <p className="text-xs">
+          Day <span className="tabular-nums">{day}</span> of 4
+          {fairDay ? " · The grounds are open" : " · Pin a showcase, then hold the fair"}
+        </p>
+        <button
+          type="button"
+          className={`${ctaBase} bg-[var(--forest)] text-[var(--cream)]`}
+          disabled={isVisiting || !canHold}
+          onClick={() => onAction({ type: "hold_fair_now" })}
+        >
+          <Wheat className="h-4 w-4" strokeWidth={2.25} />
+          Hold County Fair Now
+        </button>
+        {!canHold && <p className="text-[11px] text-[var(--ink-soft)]">Opens on Day 4, or as soon as one entry is pinned.</p>}
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+          Showcase Entries <span className="tabular-nums">({entries.length}/3)</span>
+        </p>
+        {entries.length === 0 ? (
+          <p className="text-xs text-[var(--ink-soft)]">Pin up to three warehouse goods or happy animals.</p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {entries.map((entry) => (
+              <li key={entry.id} className="ink-card flex items-center justify-between gap-2 rounded-2xl px-3 py-2">
+                <span className="min-w-0">
+                  <span className="block truncate text-sm font-semibold">{entry.label}</span>
+                  <span className="text-[11px] text-[var(--ink-soft)]">{entry.kind === "animal" ? "Happy animal" : "Warehouse goods"}</span>
+                </span>
+                <button
+                  type="button"
+                  className="ink-btn touch-target shrink-0 rounded-full bg-[var(--cream)] px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
+                  disabled={isVisiting}
+                  onClick={() => onAction({ type: "unpin_fair_entry", entryId: entry.id })}
+                >
+                  Unpin
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {slotsLeft > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {topGoods.map((good) => (
+              <button
+                key={good.id}
+                type="button"
+                className="ink-btn touch-target flex items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2 text-left text-xs font-semibold disabled:opacity-40"
+                disabled={isVisiting}
+                onClick={() => onAction({ type: "pin_fair_entry", kind: "harvest", itemId: good.id })}
+              >
+                <span className="truncate">Pin {good.name}</span>
+                <span className="tabular-nums text-[var(--ink-soft)]">×{good.qty}</span>
+              </button>
+            ))}
+            {happyAnimals.map((animal) => (
+              <button
+                key={animal.id}
+                type="button"
+                className="ink-btn touch-target flex items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2 text-left text-xs font-semibold disabled:opacity-40"
+                disabled={isVisiting}
+                onClick={() => onAction({ type: "pin_fair_entry", kind: "animal", animalId: animal.id })}
+              >
+                <span className="truncate">Pin {animal.name}</span>
+                <span className="tabular-nums text-[var(--ink-soft)]">{Math.round(animal.happiness)} happy</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Ribbon Wall</p>
+        {ribbons.length === 0 && bonuses.length === 0 ? (
+          <p className="text-xs text-[var(--ink-soft)]">Blue, red, and white ribbons will hang here.</p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {ribbons.map((ribbon) => (
+              <li key={ribbon.id} className="ink-card flex items-start gap-2 rounded-2xl px-3 py-2">
+                <Award
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  strokeWidth={2.25}
+                  color={ribbon.tier === "blue" ? "#3d6f9a" : ribbon.tier === "red" ? "#b84b3d" : "#8a6230"}
+                />
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold capitalize">
+                    {ribbon.tier} ribbon · {ribbon.entryLabel}
+                  </span>
+                  <span className="text-[11px] text-[var(--ink-soft)]">
+                    {ribbon.category}
+                    {ribbon.bonusItemId ? ` · +8% ${HARVEST_ITEMS[ribbon.bonusItemId]?.name ?? "goods"}` : ""}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {bonuses.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {bonuses.map(([id]) => (
+              <span key={id} className="ink-pill rounded-full bg-[#6FAAA0] px-2 py-0.5 text-[10px] font-semibold">
+                +8% {HARVEST_ITEMS[id].name}
+              </span>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="ink-card flex flex-col gap-2.5 rounded-2xl p-3">
+        <p className="font-serif-cozy text-base font-semibold">Homestead & Village Growth</p>
+        <div>
+          <p className="text-xs font-semibold">{house?.name ?? "Timber Cottage"}</p>
+          <p className="text-[11px] text-[var(--ink-soft)]">
+            {nextHouse ? `Next: ${nextHouse.name} · ${nextHouse.requirement}` : "The farmhouse has reached its storybook peak."}
+          </p>
+          <div className="mt-1.5">
+            <ProgressBar pct={housePct} tone="wheat" />
+          </div>
+        </div>
+        <div>
+          <p className="text-xs font-semibold">{village?.name ?? "Quiet Country Lane"}</p>
+          <p className="text-[11px] text-[var(--ink-soft)]">
+            {nextVillage ? `Next: ${nextVillage.name} · ${nextVillage.requirement}` : "The village is a bustling fair town."}
+          </p>
+          <div className="mt-1.5">
+            <ProgressBar pct={townPct} tone="forest" />
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function JournalModal({ open, state, isVisiting = false, onClose, onAction }: JournalModalProps) {
   const titleId = useId();
   const [tab, setTab] = useState<JournalTab>("orders");
@@ -450,6 +666,7 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
     orders: { value: readyOrders + cartReady, alert: true },
     wishes: { value: claimableWishes, alert: true },
     scrapbook: { value: unlockedKeepsakes, alert: false },
+    fair: { value: state.countyFair?.entries?.length ?? 0, alert: false },
   };
 
   return (
@@ -507,6 +724,12 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
                 onClick={() => setTab(item.id)}
               >
                 <Icon className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                {item.id === "fair" && state.countyFair?.fairWeekActive && (
+                  <span className="relative h-2.5 w-2.5 shrink-0" aria-hidden>
+                    <span className="absolute inset-0 rounded-full bg-[var(--wheat)]" />
+                    <span className="absolute inset-[3px] rounded-full bg-[#3d6f9a]" />
+                  </span>
+                )}
                 <span className="sm:hidden">{item.short}</span>
                 <span className="hidden sm:inline">{item.label}</span>
                 {badge.value > 0 && (
@@ -527,6 +750,7 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
           {tab === "orders" && <OrdersTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "wishes" && <WishesTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "scrapbook" && <ScrapbookTab state={state} />}
+          {tab === "fair" && <CountyFairTab state={state} isVisiting={isVisiting} onAction={onAction} />}
         </div>
       </div>
     </div>
