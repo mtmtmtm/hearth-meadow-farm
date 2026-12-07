@@ -14,6 +14,7 @@ import {
 } from "@/lib/persistence";
 import {
   getTile,
+  resolveStructureAnchor,
   type CropId,
   type FarmerAgent,
   type FarmerWorkKind,
@@ -237,10 +238,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
 
       if (task.kind !== "move") {
-        const targetTile = getTile(state, task.tx, task.tz);
+        const targetTile = resolveStructureAnchor(state, task.tx, task.tz) ?? getTile(state, task.tx, task.tz);
         const structMachinery = targetTile?.structure?.type as MachineryId | undefined;
         farmer.workKind = workKindForTask(task.kind, task.machineryId ?? structMachinery);
-        farmer.workAnimTimer = 0.62;
+        farmer.workAnimTimer = Math.max(farmer.workAnimTimer, 0.24);
         farmer.working = true;
       }
 
@@ -445,7 +446,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           }
           const tile = getTile(state, x, z);
           if (tile?.structure) {
-            setSelectedTarget({ kind: "building", x, z });
+            const anchor = resolveStructureAnchor(state, x, z) ?? tile;
+            setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
             return;
           }
           if (tile?.ground === "soil") {
@@ -483,7 +485,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         }
         const tile = getTile(state, x, z);
         if (tile?.structure) {
-          setSelectedTarget({ kind: "building", x, z });
+          const anchor = resolveStructureAnchor(state, x, z) ?? tile;
+          setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
           return;
         }
         if (tile?.ground === "soil") {
@@ -773,6 +776,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     let lastTime = performance.now();
     let lastHudSync = lastTime;
     let lastSave = lastTime;
+    let lastGateSoundAt = 0;
 
     const frame = (nowPerf: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (nowPerf - lastTime) / 1000));
@@ -787,6 +791,12 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         nowMs,
         dtSeconds: dt,
         onExecuteTask: handleExecuteTask,
+        onGatePass: () => {
+          if (nowMs - lastGateSoundAt >= 350) {
+            lastGateSoundAt = nowMs;
+            soundscapeRef.current?.playEffect("gate");
+          }
+        },
       });
       tickSimulation(state, dt, nowMs);
 

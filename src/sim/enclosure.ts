@@ -1,5 +1,5 @@
 import type { AnimalInstance, EnclosureSummary, FarmState, FarmTile, StructureType } from "../lib/types";
-import { getTile, tileIndex, WORLD_SIZE } from "../lib/types";
+import { getTile, resolveStructureAnchor, tileIndex, WORLD_SIZE } from "../lib/types";
 
 export const DIRS4: ReadonlyArray<readonly [number, number]> = [
   [1, 0],
@@ -21,10 +21,34 @@ export const SOLID_BUILDING_TYPES: ReadonlySet<StructureType> = new Set<Structur
 ]);
 
 /**
+ * Every tile occupied by the building at (x,z) — anchor and all `isPart`
+ * tiles — or just (x,z) itself for a single-tile structure / empty tile.
+ */
+export function buildingFootprintTiles(state: FarmState, x: number, z: number): FarmTile[] {
+  const anchor = resolveStructureAnchor(state, x, z);
+  if (!anchor) return [];
+  const s = anchor.structure;
+  const w = Math.max(1, s?.footprintW ?? 1);
+  const h = Math.max(1, s?.footprintH ?? 1);
+  if (!s || w * h === 1) return [anchor];
+  const out: FarmTile[] = [];
+  for (let dz = 0; dz < h; dz++) {
+    for (let dx = 0; dx < w; dx++) {
+      const t = getTile(state, anchor.x + dx, anchor.z + dz);
+      if (!t?.structure) continue;
+      if (t === anchor || (t.structure.isPart && t.structure.anchorX === anchor.x && t.structure.anchorZ === anchor.z)) out.push(t);
+    }
+  }
+  return out;
+}
+
+/**
  * A tile is an animal barrier if it is an intact fence, a closed gate,
  * a solid building wall (barn, Animal House, Warehouse, Fishing Booth, artisan
  * workshops, Roadside Farm Stand), or natural pond water (so players can build
- * cozy pond-edge pens; ducks may still splash along the shore).
+ * cozy pond-edge pens; ducks may still splash along the shore). Every tile
+` * of a multi-tile building (anchor and \`isPart\` tiles alike) is solid, so a
+ * long building seals a pen along its full length.
  */
 export function isAnimalBarrier(tile: FarmTile | null | undefined): boolean {
   if (!tile) return true;
@@ -212,14 +236,21 @@ export function recomputeEnclosures(state: FarmState): EnclosureSummary {
       openGaps.push({ x: t.x, z: t.z });
       continue;
     }
-    const e = isWallLike(getTile(state, t.x + 1, t.z));
-    const w = isWallLike(getTile(state, t.x - 1, t.z));
-    const so = isWallLike(getTile(state, t.x, t.z + 1));
-    const no = isWallLike(getTile(state, t.x, t.z - 1));
+    const nE = getTile(state, t.x + 1, t.z);
+    const nW = getTile(state, t.x - 1, t.z);
+    const nS = getTile(state, t.x, t.z + 1);
+    const nN = getTile(state, t.x, t.z - 1);
+    const e = isWallLike(nE);
+    const w = isWallLike(nW);
+    const so = isWallLike(nS);
+    const no = isWallLike(nN);
     const count = Number(e) + Number(w) + Number(so) + Number(no);
+    // A walkway between two buildings (e.g. the breezeway between the 2×2
+    // Warehouse and Barn) is not a fence gap: at least one fence/gate must border it.
+    const fenced = [nE, nW, nS, nN].some((n) => n?.structure?.type === "fence" || n?.structure?.type === "gate");
     // A missing segment inside a fence line (walls on opposite sides) or a
     // notch surrounded on three sides is an escape gap animals will notice.
-    if ((e && w) || (so && no) || count >= 3) openGaps.push({ x: t.x, z: t.z });
+    if (fenced && ((e && w) || (so && no) || count >= 3)) openGaps.push({ x: t.x, z: t.z });
   }
 
   for (const a of state.animals) resolveAnimalEnclosure(state, a);

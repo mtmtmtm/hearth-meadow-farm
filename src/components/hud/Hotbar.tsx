@@ -11,6 +11,7 @@ import {
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   GATE_COST,
+  getStructureFootprint,
   HARVEST_ITEM_IDS,
   MACHINERY_CATALOG,
   PARCEL_CATALOG,
@@ -18,6 +19,7 @@ import {
 } from "@/lib/catalog";
 import {
   getTile,
+  resolveStructureAnchor,
   WORLD_SIZE,
   type AnimalSpecies,
   type CropId,
@@ -48,6 +50,7 @@ import {
   Warehouse,
   X,
 } from "lucide-react";
+import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -229,6 +232,12 @@ function describePlan(state: FarmState, plan: FarmPlan): string {
   return `Planned: ${planLabel(state, plan)} (${who})`;
 }
 
+function withFootprint(structure: StructureInstance, text: string): string {
+  const fp = getStructureFootprint(structure.type, structure);
+  if (fp.w <= 1 && fp.h <= 1) return text;
+  return `${text} · ${fp.w}×${fp.h}`;
+}
+
 function describeHover(state: FarmState, hovered: { x: number; z: number }): string {
   const tile = getTile(state, hovered.x, hovered.z);
   if (!tile) return "Beyond the meadow";
@@ -282,22 +291,27 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
     return withFieldPlan(tile, `${label} · Pestering this patch`);
   }
 
-  const structure = tile.structure;
-  if (structure?.type === "fence") return structure.damaged ? "Damaged Fence · Needs a repair" : "Wooden Fence";
-  if (structure?.type === "gate") return structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed";
-  if (structure?.type === "barn") return "Timber Barn";
+  const anchor = resolveStructureAnchor(state, hovered.x, hovered.z);
+  const structure = tile.structure ? (anchor?.structure ?? tile.structure) : null;
+  if (structure?.type === "fence") {
+    return withFootprint(structure, structure.damaged ? "Damaged Fence · Needs a repair" : "Wooden Fence");
+  }
+  if (structure?.type === "gate") {
+    return withFootprint(structure, structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed");
+  }
+  if (structure?.type === "barn") return withFootprint(structure, "Timber Barn");
   if (structure?.type === "coop") {
     const assigned = structure.assignedSpecies;
     const species =
       assigned && assigned.length > 0
         ? assigned.map((id) => SPECIES_SHORT[id]).join(", ")
         : "Cow, Sheep, Hen, Duck";
-    return `Animal House · ${species}`;
+    return withFootprint(structure, `Animal House · ${species}`);
   }
-  if (structure?.type === "wild_tree") return "Wild Tree";
-  if (structure?.type === "rock") return "Field Stone";
+  if (structure?.type === "wild_tree") return withFootprint(structure, "Wild Tree");
+  if (structure?.type === "rock") return withFootprint(structure, "Field Stone");
   if (structure && structure.type in MACHINERY_CATALOG) {
-    return machineReadout(state, structure);
+    return withFootprint(structure, machineReadout(state, structure));
   }
 
   if (state.enclosure.openGaps.some((gap) => gap.x === tile.x && gap.z === tile.z)) {
@@ -390,7 +404,7 @@ function GearThumb({ id }: { id: MachineryId }) {
     }
   }, [id]);
   return (
-    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--ink)]/20 bg-[var(--parchment)]">
+    <span className="ink-well inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg">
       {url ? (
         <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
       ) : (
@@ -642,6 +656,16 @@ export function Hotbar({
   const crewCount = state.farmers.length;
   const activeTool = (isVisiting ? VISITOR_TOOLS : HOME_TOOLS).find((tool) => tool.mode === toolMode);
   const ActiveIcon = activeTool?.icon;
+  const placingGear = !isVisiting && (toolMode === "building" || toolMode === "machinery");
+  const placingItem = placingGear ? MACHINERY_CATALOG[selectedMachinery] : null;
+  const placingFootprint = placingItem
+    ? (placingItem.footprint ?? getStructureFootprint(selectedMachinery))
+    : null;
+  const placingTiles = placingFootprint ? placingFootprint.w * placingFootprint.h : 0;
+  const placingCopy =
+    placingItem && placingFootprint
+      ? `${placingItem.name} · ${placingFootprint.w}×${placingFootprint.h} clear ${placingTiles === 1 ? "tile" : "tiles"}`
+      : null;
 
   return (
     <div
@@ -829,6 +853,7 @@ export function Hotbar({
           <ShopChip title="Buy buildings in the Shop" onClick={openBuildings} />
           {BUILDING_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
+            const fp = item.footprint ?? getStructureFootprint(id);
             const active = selectedMachinery === id;
             return (
               <button
@@ -843,6 +868,7 @@ export function Hotbar({
                 style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
                 <GearThumb id={id} />
+                <FootprintStamp w={fp.w} h={fp.h} compact inverted={active} />
                 <span className="whitespace-nowrap">{item.name}</span>
                 <CountBadge active={active}>{ownedOrCost(state, id)}</CountBadge>
               </button>
@@ -882,14 +908,30 @@ export function Hotbar({
       {toolMode !== "none" && (
         <div
           className="ink-panel flex w-full items-center gap-2 rounded-full px-2 py-1 text-xs"
-          style={toolMode === "demolish" ? { borderColor: "var(--terracotta)" } : undefined}
+          style={
+            toolMode === "demolish"
+              ? { borderColor: "var(--terracotta)" }
+              : placingGear
+                ? { borderColor: "var(--wheat)" }
+                : undefined
+          }
           role="status"
         >
-          {ActiveIcon && <ActiveIcon className="h-4 w-4 shrink-0" strokeWidth={2.25} />}
-          <span className="shrink-0 font-semibold">{activeTool?.label ?? "Tool"}</span>
-          <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--ink-soft)]">
-            {layout.isTouch || layout.isMobile ? "Tap or drag the meadow" : "Click or drag · right-click cancels"}
-          </span>
+          {placingGear && placingItem && placingFootprint ? (
+            <>
+              <GearThumb id={placingItem.id} />
+              <FootprintStamp w={placingFootprint.w} h={placingFootprint.h} compact />
+              <span className="min-w-0 flex-1 truncate font-semibold">{placingCopy}</span>
+            </>
+          ) : (
+            <>
+              {ActiveIcon && <ActiveIcon className="h-4 w-4 shrink-0" strokeWidth={2.25} />}
+              <span className="shrink-0 font-semibold">{activeTool?.label ?? "Tool"}</span>
+              <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--ink-soft)]">
+                {layout.isTouch || layout.isMobile ? "Tap or drag the meadow" : "Click or drag · right-click cancels"}
+              </span>
+            </>
+          )}
           <button
             type="button"
             onClick={() => onToolModeChange("none")}

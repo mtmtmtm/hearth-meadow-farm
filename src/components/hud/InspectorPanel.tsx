@@ -7,12 +7,14 @@ import {
   COMPANION_CATALOG,
   CROP_CATALOG,
   CROP_IDS,
+  getStructureFootprint,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
   MACHINERY_CATALOG,
 } from "@/lib/catalog";
 import {
   getTile,
+  resolveStructureAnchor,
   type AnimalBehaviorState,
   type AnimalInstance,
   type AnimalSpecies,
@@ -29,6 +31,7 @@ import {
   type SelectedTarget,
   type StructureInstance,
 } from "@/lib/types";
+import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { computeCropEnvironment } from "@/sim/crops";
@@ -51,6 +54,8 @@ const OPERABLE_MACHINES: ReadonlySet<string> = new Set([
   "owl_perch",
   "lantern",
 ]);
+
+const statusPill = "ink-pill inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[10px] font-semibold";
 
 const BEHAVIOR_LABEL: Record<AnimalBehaviorState, string> = {
   grazing: "Grazing",
@@ -93,7 +98,7 @@ function CompanionPortrait({ species, alt }: { species: CompanionSpecies; alt: s
     setUrl(resolved);
   }, [resolved]);
   return (
-    <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25 bg-[var(--parchment)]/80 p-0.5">
+    <span className="ink-well inline-flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl p-0.5">
       {url ? (
         <img src={url} alt={alt} width={40} height={40} draggable={false} className="h-10 w-10 object-contain" />
       ) : (
@@ -212,6 +217,92 @@ function carryLabel(farmer: FarmerAgent): string {
   return `Carrying ${carrying.quantity} ${item?.name ?? "Goods"} -> Warehouse`;
 }
 
+function PreviewWell({ url, alt }: { url: string | null; alt: string }) {
+  return (
+    <span className="ink-well inline-flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl p-0.5">
+      {url ? (
+        <img src={url} alt={alt} width={40} height={40} draggable={false} className="h-10 w-10 object-contain" />
+      ) : (
+        <span className="h-10 w-10" aria-hidden />
+      )}
+    </span>
+  );
+}
+
+function FarmerPortrait({ accent, alt }: { accent: string; alt: string }) {
+  const resolved = useMemo(() => {
+    try {
+      return getStyleBPreviewUrl({ kind: "farmer", accentColor: accent });
+    } catch {
+      return null;
+    }
+  }, [accent]);
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setUrl(resolved);
+  }, [resolved]);
+  return <PreviewWell url={url} alt={alt} />;
+}
+
+function AnimalPortrait({ species, alt }: { species: AnimalSpecies; alt: string }) {
+  const resolved = useMemo(() => {
+    try {
+      return getStyleBPreviewUrl({ kind: "animal", species });
+    } catch {
+      return null;
+    }
+  }, [species]);
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setUrl(resolved);
+  }, [resolved]);
+  return <PreviewWell url={url} alt={alt} />;
+}
+
+function MachineryPortrait({ id, alt }: { id: MachineryId; alt: string }) {
+  const resolved = useMemo(() => {
+    try {
+      return getStyleBPreviewUrl({ kind: "machinery", id });
+    } catch {
+      return null;
+    }
+  }, [id]);
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setUrl(resolved);
+  }, [resolved]);
+  return <PreviewWell url={url} alt={alt} />;
+}
+
+function StructureFace({
+  structure,
+  title,
+  children,
+}: {
+  structure: StructureInstance;
+  title: string;
+  children?: ReactNode;
+}) {
+  const fp = getStructureFootprint(structure.type, structure);
+  const tiles = fp.w * fp.h;
+  const machineryId = structure.type in MACHINERY_CATALOG ? (structure.type as MachineryId) : null;
+  return (
+    <div className="flex items-start gap-2">
+      {machineryId ? <MachineryPortrait id={machineryId} alt={title} /> : null}
+      <div className="min-w-0 flex-1">
+        <p className="font-serif-cozy text-base font-semibold">{title}</p>
+        <span className={`${statusPill} mt-0.5 bg-[var(--cream)] text-[var(--ink)]`}>
+          <FootprintStamp w={fp.w} h={fp.h} compact showLabel={false} />
+          <span className="tabular-nums">
+            {fp.w}×{fp.h} · {tiles} {tiles === 1 ? "tile" : "tiles"}
+          </span>
+        </span>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 function behaviorLabel(animal: AnimalInstance): string {
   if (animal.escaped && animal.state !== "following_farmer") return "Escaped";
   return BEHAVIOR_LABEL[animal.state];
@@ -231,31 +322,44 @@ function FarmerCard({
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
-        <span
-          className="h-8 w-8 shrink-0 rounded-full border-2 border-[var(--ink)]"
-          style={{ background: farmer.accentColor }}
-          aria-hidden
-        />
+        <FarmerPortrait accent={farmer.accentColor} alt={farmer.name} />
         <div className="min-w-0">
           <p className="font-serif-cozy truncate text-base font-semibold">{farmer.name}</p>
           <div className="mt-0.5 flex flex-wrap gap-1">
-            <span className="inline-flex rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] text-[var(--cream)]">
-              Farmhand
-            </span>
-            <span className="inline-flex rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] text-[#6a4a12]">
-              {specialtyBadge(farmer)}
-            </span>
+            <span className={`${statusPill} bg-[var(--forest)] text-[var(--cream)]`}>Farmhand</span>
+            <span className={`${statusPill} bg-[var(--stone)] text-[var(--ink)]`}>{specialtyBadge(farmer)}</span>
           </div>
         </div>
       </div>
       <p className="text-xs text-[var(--ink-soft)]">{farmer.status || "Tending the farm"}</p>
+      {farmer.working && (farmer.workDuration ?? 0) > 0 && (
+        <div>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-soft)]">
+            <span className="tabular-nums">
+              Chore progress · {Math.max(0, (farmer.workDuration ?? 0) * (1 - (farmer.workProgress ?? 0))).toFixed(1)}s left
+            </span>
+            <span className="tabular-nums">{Math.round((farmer.workProgress ?? 0) * 100)}%</span>
+          </div>
+          <div
+            className="mt-1 h-1.5 overflow-hidden rounded-full border border-[var(--ink)]/15 bg-[var(--parchment-deep)]"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round((farmer.workProgress ?? 0) * 100)}
+            aria-label={`Chore progress, ${Math.max(0, (farmer.workDuration ?? 0) * (1 - (farmer.workProgress ?? 0))).toFixed(1)} seconds left`}
+          >
+            <div
+              className="h-full rounded-full bg-[var(--forest)]"
+              style={{ width: `${Math.round((farmer.workProgress ?? 0) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
       {farmer.ridingTractor && (
         <p className="text-xs font-semibold text-[var(--forest)]">Driving Vintage Tractor</p>
       )}
       <CardSection>
-        <span className="inline-flex w-fit max-w-full rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
-          {carryLabel(farmer)}
-        </span>
+        <span className={`${statusPill} max-w-full bg-[var(--wheat)] text-[var(--ink)]`}>{carryLabel(farmer)}</span>
         <Meter label="Mood" value={mood} tone="#e6a83a" />
       </CardSection>
       <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
@@ -305,12 +409,14 @@ function AnimalCard({
 
   return (
     <div className="flex flex-col gap-2">
-      <div>
+      <div className="flex items-start gap-2">
+        <AnimalPortrait species={animal.species} alt={animal.name} />
+        <div className="min-w-0">
         <p className="font-serif-cozy text-base font-semibold">{animal.name}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">{def.name}</p>
         {animal.isBaby && (
           <div className="mt-1">
-            <span className="inline-flex rounded-full bg-[var(--wheat)] px-2 py-0.5 text-[10px]">
+            <span className={`${statusPill} bg-[var(--wheat)] text-[var(--ink)]`}>
               Baby {BABY_LABELS[animal.species]} · {grown}% grown
             </span>
             <div className="mt-1">
@@ -318,10 +424,11 @@ function AnimalCard({
             </div>
           </div>
         )}
+        </div>
       </div>
 
       <span
-        className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+        className={`${statusPill} ${
           inside ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--terracotta)] text-[var(--cream)]"
         }`}
       >
@@ -574,7 +681,7 @@ function MachineStatus({ structure, description }: { structure: StructureInstanc
   return (
     <div className="flex flex-col gap-2">
       <span
-        className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+        className={`${statusPill} ${
           active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
         }`}
       >
@@ -588,8 +695,8 @@ function MachineStatus({ structure, description }: { structure: StructureInstanc
 
 function BuildingCard({
   state,
-  x,
-  z,
+  x: hitX,
+  z: hitZ,
   isVisiting,
   onAction,
   onOpenShop,
@@ -603,6 +710,9 @@ function BuildingCard({
   onOpenShop?: () => void;
   onOpenMarketFeed?: () => void;
 }) {
+  const anchorTile = resolveStructureAnchor(state, hitX, hitZ);
+  const x = anchorTile?.x ?? hitX;
+  const z = anchorTile?.z ?? hitZ;
   const tile = getTile(state, x, z);
   const structure = tile?.structure;
   if (!tile || !structure) {
@@ -625,12 +735,11 @@ function BuildingCard({
     };
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <div>
-          <p className="font-serif-cozy text-base font-semibold">Animal House</p>
-          <p className="text-[11px] text-[var(--ink-soft)]">
+        <StructureFace structure={structure} title="Animal House">
+          <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
             {sheltered} {sheltered === 1 ? "animal" : "animals"} sheltered nearby
           </p>
-        </div>
+        </StructureFace>
         <p className="text-[11px] font-semibold">
           Assigned species:{" "}
           {assigned.length === 0
@@ -673,11 +782,10 @@ function BuildingCard({
     const top = stored.slice(0, 3);
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <div>
-          <p className="font-serif-cozy text-base font-semibold">Farm Warehouse</p>
-          <p className="text-[11px] text-[var(--ink-soft)]">{total} stored goods</p>
+        <StructureFace structure={structure} title="Farm Warehouse">
+          <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">{total} stored goods</p>
           <p className="text-[11px]">Feed sacks: {state.inventory.feed ?? 0}</p>
-        </div>
+        </StructureFace>
         {top.length > 0 ? (
           <ul className="flex flex-col gap-0.5 text-[11px]">
             {top.map((item) => (
@@ -716,12 +824,11 @@ function BuildingCard({
     }
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <div>
-          <p className="font-serif-cozy text-base font-semibold">Fishing Booth</p>
-          <p className="text-[11px] text-[var(--ink-soft)]">Nearby pond fish: {fishCount}</p>
-        </div>
+        <StructureFace structure={structure} title="Fishing Booth">
+          <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">Nearby pond fish: {fishCount}</p>
+        </StructureFace>
         <span
-          className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+          className={`${statusPill} ${
             active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
           }`}
         >
@@ -745,7 +852,7 @@ function BuildingCard({
     const fill = Math.round((structure.feedLevel ?? 0) * 100);
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">Hay & Water Trough</p>
+        <StructureFace structure={structure} title="Hay & Water Trough" />
         <Meter label={`${fill}% full`} value={fill} tone="#d69e52" />
         {!isVisiting && (
           <button
@@ -763,14 +870,13 @@ function BuildingCard({
   if (structure.type === "barn") {
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <div>
-          <p className="font-serif-cozy text-base font-semibold">Farmhouse</p>
-          <p className="text-[11px]">{state.name}</p>
+        <StructureFace structure={structure} title="Farmhouse">
+          <p className="pt-0.5 text-[11px]">{state.name}</p>
           <p className="text-[11px] text-[var(--ink-soft)]">
             {state.farmers.length} {state.farmers.length === 1 ? "farmhand" : "farmhands"} · {state.unlockedParcels.length}{" "}
             unlocked {state.unlockedParcels.length === 1 ? "parcel" : "parcels"}
           </p>
-        </div>
+        </StructureFace>
         {!isVisiting && (
           <button type="button" className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold" onClick={() => onOpenShop?.()}>
             Open Shop
@@ -784,7 +890,7 @@ function BuildingCard({
     const open = structure.isOpen === true;
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">Gate</p>
+        <StructureFace structure={structure} title="Gate" />
         <p className="text-[11px] text-[var(--ink-soft)]">
           {open ? "Open gate — this pen is unsealed and the herd can wander out." : "Closed gate — this pen stays sealed."}
         </p>
@@ -805,9 +911,9 @@ function BuildingCard({
     const damaged = structure.damaged === true;
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">Fence</p>
+        <StructureFace structure={structure} title="Fence" />
         <span
-          className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+          className={`${statusPill} ${
             damaged ? "bg-[var(--terracotta)] text-[var(--cream)]" : "bg-[var(--forest)] text-[var(--cream)]"
           }`}
         >
@@ -835,9 +941,9 @@ function BuildingCard({
     const progress = Math.round(Math.max(0, Math.min(1, structure.batchProgress ?? 0)) * 100);
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">{def.name}</p>
+        <StructureFace structure={structure} title={def.name} />
         <span
-          className={`inline-flex w-fit rounded-full px-2 py-0.5 text-[10px] ${
+          className={`${statusPill} ${
             batch === "ready"
               ? "bg-[var(--wheat)] text-[var(--ink)]"
               : batch === "processing"
@@ -865,7 +971,7 @@ function BuildingCard({
   if (structure.type === "farm_stand") {
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">Roadside Farm Stand</p>
+        <StructureFace structure={structure} title="Roadside Farm Stand" />
         <p className="text-[11px] leading-snug">Roadside Farm Stand — Villagers browse & buy at +15%!</p>
       </div>
     );
@@ -874,7 +980,7 @@ function BuildingCard({
   if (structure.type === "bench") {
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">Cozy Timber Bench</p>
+        <StructureFace structure={structure} title="Cozy Timber Bench" />
         <p className="text-[11px] leading-snug">Cozy Bench — Farmhands & pets gather here!</p>
       </div>
     );
@@ -884,7 +990,7 @@ function BuildingCard({
     const def = MACHINERY_CATALOG[structure.type as MachineryId];
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
-        <p className="font-serif-cozy text-base font-semibold">{def.name}</p>
+        <StructureFace structure={structure} title={def.name} />
         <MachineStatus structure={structure} description={def.description} />
         {structure.type === "tractor" && (
           <p className="text-[11px] font-semibold">Auto-used by farmers for open fields (stays outside fences)</p>
@@ -902,7 +1008,9 @@ function BuildingCard({
     );
   }
 
-  return <p className="font-serif-cozy text-base font-semibold capitalize">{structure.type.replace(/_/g, " ")}</p>;
+  return (
+    <StructureFace structure={structure} title={structure.type.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase())} />
+  );
 }
 
 function formatRemain(ms: number): string {

@@ -181,6 +181,7 @@ export function TopBar({
   const activeEvent = state.activeEvent && now < state.activeEvent.endsAt ? state.activeEvent : null;
   const eventRemaining = activeEvent ? activeEvent.endsAt - now : 0;
   const season = state.clock.season ?? "spring";
+  const seasonAccent = SEASON_META[season].accentColor;
   const seasonLabel = SEASON_META[season].label;
   const seasonDay = state.clock.dayInSeason ?? state.clock.dayCount;
   const reputation = state.reputation ?? 0;
@@ -313,6 +314,7 @@ export function TopBar({
         ref={peekBtnRef}
         type="button"
         className={chip}
+        style={{ backgroundColor: seasonAccent, color: "#49332B", borderColor: "#49332B" }}
         aria-expanded={peekOpen}
         aria-haspopup="dialog"
         onClick={() => {
@@ -332,7 +334,7 @@ export function TopBar({
               {seasonLabel} · Day <span className="tabular-nums">{seasonDay}</span> · {clock.name}{" "}
               <span className="tabular-nums">{clock.clock}</span>
             </span>
-            <span className="text-[var(--ink-soft)]">{weatherWord(state.clock.weather)}</span>
+            <span style={{ color: "#49332B" }}>{weatherWord(state.clock.weather)}</span>
           </>
         )}
       </button>

@@ -1,4 +1,4 @@
-import type { FarmState } from "../lib/types";
+import { resolveStructureAnchor, type FarmState } from "../lib/types";
 import { FISH_CATALOG, MACHINERY_CATALOG } from "../lib/catalog";
 import { eventFishGrowthMultiplier } from "./events";
 
@@ -23,7 +23,8 @@ function collectBooths(state: FarmState, unlocked: Set<string>, nowMs: number): 
   for (const t of state.tiles) {
     const s = t.structure;
     if (s?.type !== "fishing_booth" || !unlocked.has(t.parcelId)) continue;
-    out.push({ x: t.x, z: t.z, active: typeof s.activeUntil === "number" && s.activeUntil > nowMs });
+    const anchorStruct = resolveStructureAnchor(state, t.x, t.z)?.structure ?? s;
+    out.push({ x: t.x, z: t.z, active: typeof anchorStruct.activeUntil === "number" && anchorStruct.activeUntil > nowMs });
   }
   return out;
 }

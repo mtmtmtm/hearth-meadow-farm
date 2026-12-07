@@ -12,6 +12,8 @@ import type {
   QualityTier,
   ScrapbookEntry,
   Season,
+  StructureInstance,
+  StructureType,
 } from "./types";
 
 export interface CropDefinition {
@@ -66,12 +68,19 @@ export interface AnimalDefinition {
   description: string;
 }
 
+export interface StructureFootprint {
+  w: number;
+  h: number;
+}
+
 export interface MachineryDefinition {
   id: MachineryId;
   name: string;
   category: "building" | "machinery" | "pest_control" | "decor";
   cost: number;
   radius: number;
+  /** Tile footprint (w along X, h along Z). Defaults to 1×1 for equipment & decor. */
+  footprint?: StructureFootprint;
   accentColor: string;
   description: string;
 }
@@ -130,10 +139,10 @@ export const QUALITY_MULTIPLIER: Record<QualityTier, number> = {
 export const SEASON_ORDER: Season[] = ["spring", "summer", "autumn", "winter"];
 
 export const SEASON_META: Record<Season, { label: string; tagline: string; accentColor: string }> = {
-  spring: { label: "Spring", tagline: "Blossoms & thawing dew — roots and berries thrive", accentColor: "#7FA96B" },
+  spring: { label: "Spring", tagline: "Blossoms & thawing dew — roots and berries thrive", accentColor: "#A0A54F" },
   summer: { label: "Summer", tagline: "Long warm sun — tomatoes, sunflowers & peaches soar", accentColor: "#E6A83A" },
-  autumn: { label: "Autumn", tagline: "Amber leaves — pumpkins, cabbages & apples shine", accentColor: "#C86A3B" },
-  winter: { label: "Winter", tagline: "Crisp frost & hearth smoke — workshops & lanterns shine", accentColor: "#7AA5B8" },
+  autumn: { label: "Autumn", tagline: "Amber leaves — pumpkins, cabbages & apples shine", accentColor: "#B84B3D" },
+  winter: { label: "Winter", tagline: "Crisp frost & hearth smoke — workshops & lanterns shine", accentColor: "#D3A66F" },
 };
 
 export const CROP_CATALOG: Record<CropId, CropDefinition> = {
@@ -439,6 +448,42 @@ export const HARVEST_ITEMS: Record<
 
 export const HARVEST_ITEM_IDS = Object.keys(HARVEST_ITEMS) as HarvestItemId[];
 
+export const STRUCTURE_FOOTPRINTS: Partial<Record<StructureType, StructureFootprint>> = {
+  barn: { w: 2, h: 2 },
+  warehouse: { w: 2, h: 2 },
+  windmill: { w: 2, h: 2 },
+  preserves_kitchen: { w: 2, h: 2 },
+  creamery: { w: 2, h: 2 },
+  coop: { w: 2, h: 1 },
+  smokehouse: { w: 2, h: 1 },
+  fishing_booth: { w: 2, h: 1 },
+  farm_stand: { w: 2, h: 1 },
+};
+
+const ONE_BY_ONE: StructureFootprint = { w: 1, h: 1 };
+
+/** Returns the footprint of a structure type or placed instance (respects legacy 1×1 saves). */
+export function getStructureFootprint(
+  type: StructureType,
+  instance?: Pick<StructureInstance, "footprintW" | "footprintH"> | null
+): StructureFootprint {
+  if (instance && typeof instance.footprintW === "number" && typeof instance.footprintH === "number") {
+    return { w: Math.max(1, instance.footprintW), h: Math.max(1, instance.footprintH) };
+  }
+  return STRUCTURE_FOOTPRINTS[type] ?? ONE_BY_ONE;
+}
+
+/** Lists all tile coordinates occupied by a footprint anchored at (anchorX, anchorZ). */
+export function getFootprintTiles(anchorX: number, anchorZ: number, w: number, h: number): Array<{ x: number; z: number }> {
+  const out: Array<{ x: number; z: number }> = [];
+  for (let dz = 0; dz < h; dz++) {
+    for (let dx = 0; dx < w; dx++) {
+      out.push({ x: anchorX + dx, z: anchorZ + dz });
+    }
+  }
+  return out;
+}
+
 export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
   warehouse: {
     id: "warehouse",
@@ -446,6 +491,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 240,
     radius: 2,
+    footprint: { w: 2, h: 2 },
     accentColor: "#9E6A42",
     description: "Stores harvested crops, fish & animal feed. Build extra hubs near new fields!",
   },
@@ -455,6 +501,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 140,
     radius: 4,
+    footprint: { w: 2, h: 1 },
     accentColor: "#B84B3D",
     description: "Timber pasture shelter—select it to assign which animal species live here!",
   },
@@ -464,6 +511,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 180,
     radius: 5,
+    footprint: { w: 2, h: 1 },
     accentColor: "#5E9FA3",
     description: "Lakeside angler's hut! Boosts pond fish growth (+35%/+55%) & lets farmers fish.",
   },
@@ -473,6 +521,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 320,
     radius: 6,
+    footprint: { w: 2, h: 2 },
     accentColor: "#E6A83A",
     description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby crop growth!",
   },
@@ -482,6 +531,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 280,
     radius: 2,
+    footprint: { w: 2, h: 2 },
     accentColor: "#C84B52",
     description: "Farmers bring fruit & tomatoes to simmer into prized Orchard Jam jars on the sill!",
   },
@@ -491,6 +541,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 300,
     radius: 2,
+    footprint: { w: 2, h: 2 },
     accentColor: "#E8B949",
     description: "Farmers bring Fresh Milk to age into golden Farmhouse Cheese wheels!",
   },
@@ -500,6 +551,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 310,
     radius: 2,
+    footprint: { w: 2, h: 1 },
     accentColor: "#8C583A",
     description: "Farmers bring pond fish to alder-smoke into high-value Smoked Fish!",
   },
@@ -509,6 +561,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     category: "building",
     cost: 190,
     radius: 3,
+    footprint: { w: 2, h: 1 },
     accentColor: "#B84B3D",
     description: "Invites strolling villagers to visit and buy Warehouse goods directly at +15% coin!",
   },

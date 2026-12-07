@@ -331,29 +331,18 @@ function nearestGoalHeuristic(cells: Array<{ x: number; z: number }>, x: number,
 /**
  * 8-directional A* across the 36×36 meadow.
  * Waypoints are tile centers. Corner cuts are rejected.
- * With `allowAdjacentGoal`, the search stops on the nearest walkable tile
- * within reach of the goal (the goal itself when it can be stood on).
+ * Stops on the nearest reachable cell in `goals`.
  */
-export function findPath(
+function searchGoals(
   state: FarmState,
   startX: number,
   startZ: number,
-  goalX: number,
-  goalZ: number,
-  allowAdjacentGoal = false,
-  ridingTractor = false
+  goals: GoalSet,
+  ridingTractor: boolean
 ): Array<{ x: number; z: number }> {
-  if (!Number.isFinite(startX) || !Number.isFinite(startZ) || !Number.isFinite(goalX) || !Number.isFinite(goalZ)) {
-    return [];
-  }
-
   const sx = Math.floor(startX);
   const sz = Math.floor(startZ);
-  const gx = Math.floor(goalX);
-  const gz = Math.floor(goalZ);
   if (!inBounds(sx, sz)) return [];
-
-  const goals = collectGoals(state, gx, gz, allowAdjacentGoal, ridingTractor);
   if (goals.cells.length === 0) return [];
 
   const startIndex = tileKey(sx, sz);
@@ -439,6 +428,99 @@ export function findPath(
   const last = points[points.length - 1];
   if (last && capped[capped.length - 1] !== last) capped.push(last);
   return capped;
+}
+
+/**
+ * 8-directional A* across the 36×36 meadow.
+ * Waypoints are tile centers. Corner cuts are rejected.
+ * With `allowAdjacentGoal`, the search stops on the nearest walkable tile
+ * within reach of the goal (the goal itself when it can be stood on).
+ */
+export function findPath(
+  state: FarmState,
+  startX: number,
+  startZ: number,
+  goalX: number,
+  goalZ: number,
+  allowAdjacentGoal = false,
+  ridingTractor = false
+): Array<{ x: number; z: number }> {
+  if (!Number.isFinite(startX) || !Number.isFinite(startZ) || !Number.isFinite(goalX) || !Number.isFinite(goalZ)) {
+    return [];
+  }
+
+  const sx = Math.floor(startX);
+  const sz = Math.floor(startZ);
+  const gx = Math.floor(goalX);
+  const gz = Math.floor(goalZ);
+  if (!inBounds(sx, sz)) return [];
+
+  return searchGoals(state, startX, startZ, collectGoals(state, gx, gz, allowAdjacentGoal, ridingTractor), ridingTractor);
+}
+
+/**
+ * Walkable tiles that touch a `w × h` footprint, excluding the footprint itself.
+ * Farmers can arrive on whichever side is closest instead of the anchor corner.
+ */
+function collectFootprintApproachGoals(
+  state: FarmState,
+  anchorX: number,
+  anchorZ: number,
+  w: number,
+  h: number,
+  ridingTractor: boolean
+): GoalSet {
+  const mask = new Uint8Array(WORLD_SIZE * WORLD_SIZE);
+  const cells: Array<{ x: number; z: number }> = [];
+  const width = Math.max(1, Math.min(WORLD_SIZE, Math.floor(w)));
+  const height = Math.max(1, Math.min(WORLD_SIZE, Math.floor(h)));
+  const ax = Math.floor(anchorX);
+  const az = Math.floor(anchorZ);
+  const inside = (tx: number, tz: number): boolean => tx >= ax && tx < ax + width && tz >= az && tz < az + height;
+
+  for (let dz = -1; dz <= height; dz += 1) {
+    for (let dx = -1; dx <= width; dx += 1) {
+      const tx = ax + dx;
+      const tz = az + dz;
+      if (inside(tx, tz)) continue;
+      if (!inBounds(tx, tz)) continue;
+      if (!isTileWalkableForPlayer(state, tx, tz, ridingTractor)) continue;
+      const key = tileKey(tx, tz);
+      if (mask[key]) continue;
+      mask[key] = 1;
+      cells.push({ x: tx, z: tz });
+    }
+  }
+  return { mask, cells };
+}
+
+/**
+ * Route to the nearest walkable tile beside any cell of a building footprint.
+ * A 2×2 warehouse or a 2×1 animal house can be approached from the closest side.
+ */
+export function findFootprintApproachPath(
+  state: FarmState,
+  fromX: number,
+  fromZ: number,
+  anchorX: number,
+  anchorZ: number,
+  w: number,
+  h: number,
+  ridingTractor = false
+): Array<{ x: number; z: number }> {
+  if (
+    !Number.isFinite(fromX) ||
+    !Number.isFinite(fromZ) ||
+    !Number.isFinite(anchorX) ||
+    !Number.isFinite(anchorZ) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h)
+  ) {
+    return [];
+  }
+  if (!inBounds(Math.floor(fromX), Math.floor(fromZ))) return [];
+  const goals = collectFootprintApproachGoals(state, anchorX, anchorZ, w, h, ridingTractor);
+  return searchGoals(state, fromX, fromZ, goals, ridingTractor);
 }
 
 /**

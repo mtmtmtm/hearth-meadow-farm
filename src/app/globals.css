@@ -1,21 +1,26 @@
 @import "tailwindcss";
 
 :root {
+  /* Style B — Hand-Inked Cozy Indie Bible Tokens */
   --ink: #49332b;
   --ink-soft: #6e5549;
   --ink-muted: #8b7061;
-  --parchment: #f6ecd7;
-  --parchment-deep: #ead9b7;
-  --parchment-warm: #f2e1be;
+  --cast: #51362b;
+  --paper: #ffe6b4;
+  --parchment: #f8e6c1;
+  --parchment-deep: #ebd3a3;
+  --parchment-warm: #f3dcaf;
+  --cream: #fff3d2;
   --wheat: #e6a83a;
   --wheat-soft: #f5d88f;
+  --stone: #d3a66f;
   --forest: #355137;
   --forest-soft: #4e7350;
+  --meadow: #a0a54f;
   --terracotta: #b84b3d;
   --terracotta-soft: #e9c9be;
   --jade: #6faaa0;
-  --cream: #fff9eb;
-  --shadow-ink: rgba(73, 51, 43, 0.28);
+  --shadow-ink: rgba(81, 54, 43, 0.28);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
@@ -71,47 +76,61 @@
     padding-right: max(0.5rem, var(--safe-right));
   }
 
-  /* Style B — Hand-Inked Cozy Indie Surfaces */
+  /* Style B — Hand-Inked Cozy Indie Surfaces with subtle paper-tooth */
   .ink-panel {
-    background: rgba(246, 236, 215, 0.94);
+    background-color: rgba(248, 230, 193, 0.94);
+    background-image: radial-gradient(rgba(73, 51, 43, 0.045) 0.7px, transparent 0.7px);
+    background-size: 9px 9px;
     border: 2px solid var(--ink);
     box-shadow:
-      inset 0 1px 0 rgba(255, 252, 242, 0.8),
-      0 3px 0 rgba(73, 51, 43, 0.28),
-      0 10px 24px rgba(73, 51, 43, 0.16);
+      inset 0 1px 0 rgba(255, 235, 188, 0.78),
+      0 3px 0 rgba(81, 54, 43, 0.28),
+      0 10px 24px rgba(81, 54, 43, 0.16);
     backdrop-filter: blur(8px);
   }
 
   .ink-card {
-    background: rgba(255, 249, 235, 0.92);
-    border: 1.5px solid rgba(73, 51, 43, 0.34);
+    background-color: rgba(255, 243, 210, 0.92);
+    border: 1.35px solid rgba(73, 51, 43, 0.36);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.72),
-      0 2px 0 rgba(73, 51, 43, 0.14);
+      inset 0 1px 0 rgba(255, 235, 188, 0.72),
+      0 2px 0 rgba(81, 54, 43, 0.14);
+  }
+
+  .ink-well {
+    background-color: var(--paper);
+    background-image: radial-gradient(rgba(81, 54, 43, 0.07) 0.7px, transparent 0.7px);
+    background-size: 7px 7px;
+    border: 1.3px solid rgba(73, 51, 43, 0.34);
+    box-shadow: inset 0 1px 2px rgba(81, 54, 43, 0.12);
   }
 
   .ink-sheet {
-    background: linear-gradient(180deg, rgba(250, 242, 224, 0.98) 0%, rgba(244, 232, 206, 0.97) 100%);
+    background-color: #f8e6c1;
+    background-image:
+      radial-gradient(rgba(73, 51, 43, 0.05) 0.75px, transparent 0.75px),
+      linear-gradient(180deg, rgba(255, 240, 204, 0.96) 0%, rgba(245, 224, 184, 0.96) 100%);
+    background-size: 10px 10px, 100% 100%;
     border: 2px solid var(--ink);
     box-shadow:
-      inset 0 1px 0 rgba(255, 252, 242, 0.88),
-      0 4px 0 rgba(73, 51, 43, 0.3),
-      0 18px 42px rgba(73, 51, 43, 0.24);
+      inset 0 1px 0 rgba(255, 235, 188, 0.84),
+      0 4px 0 rgba(81, 54, 43, 0.3),
+      0 18px 42px rgba(81, 54, 43, 0.24);
     backdrop-filter: blur(10px);
   }
 
   .ink-pill {
-    border: 1.75px solid var(--ink);
+    border: 1.45px solid var(--ink);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.55),
-      0 2px 0 rgba(73, 51, 43, 0.26);
+      inset 0 1px 0 rgba(255, 235, 188, 0.52),
+      0 1.5px 0 rgba(81, 54, 43, 0.24);
   }
 
   .ink-btn {
-    border: 1.8px solid var(--ink);
+    border: 1.75px solid var(--ink);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.48),
-      0 2px 0 rgba(73, 51, 43, 0.3);
+      inset 0 1px 0 rgba(255, 235, 188, 0.56),
+      0 2px 0 rgba(81, 54, 43, 0.3);
     transition:
       transform 100ms ease,
       background-color 120ms ease,
@@ -123,13 +142,13 @@
   .ink-btn:hover:not(:disabled) {
     transform: translateY(-1px);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.55),
-      0 3px 0 rgba(73, 51, 43, 0.34);
+      inset 0 1px 0 rgba(255, 235, 188, 0.65),
+      0 3px 0 rgba(81, 54, 43, 0.34);
   }
 
   .ink-btn:active:not(:disabled) {
     transform: translateY(1px);
-    box-shadow: 0 1px 0 rgba(73, 51, 43, 0.28);
+    box-shadow: 0 1px 0 rgba(81, 54, 43, 0.28);
   }
 
   .ink-btn:focus-visible,

@@ -16,6 +16,7 @@ import {
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   getNextFarmerHireCost,
+  getStructureFootprint,
   HARVEST_ITEMS,
   HARVEST_ITEM_IDS,
   MACHINERY_CATALOG,
@@ -36,6 +37,7 @@ import {
   type ParcelId,
   type PlayerAction,
 } from "@/lib/types";
+import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
 import {
   Check,
@@ -141,7 +143,7 @@ function ItemPicture({ preview, alt, size = 44 }: { preview: ShopPreviewKey; alt
   }, [resolved]);
 
   return (
-    <span className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[var(--ink)]/25 bg-[var(--parchment)] p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
+    <span className="ink-well inline-flex shrink-0 items-center justify-center rounded-xl p-1">
       {url ? (
         <img
           src={url}
@@ -818,9 +820,20 @@ function GearList({
             picture={<ItemPicture preview={{ kind: "machinery", id }} alt={item.name} />}
             title={item.name}
             badges={
-              id === "warehouse" ? (
-                <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Harvest drop-off &amp; feed hub</span>
-              ) : null
+              <>
+                {item.category === "building" && (
+                  <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ink)]">
+                    <FootprintStamp
+                      w={item.footprint?.w ?? getStructureFootprint(id).w}
+                      h={item.footprint?.h ?? getStructureFootprint(id).h}
+                      compact
+                    />
+                  </span>
+                )}
+                {id === "warehouse" ? (
+                  <span className={`${tag} ink-pill bg-[var(--wheat)] text-[var(--ink)]`}>Harvest drop-off &amp; feed hub</span>
+                ) : null}
+              </>
             }
             description={item.description}
             pills={
@@ -886,7 +899,9 @@ function SellGroup({
               }
               badges={
                 <>
-                  {item.kind === "fish" && <span className={`${tag} bg-[#5E9FA3] text-[var(--cream)]`}>Fish</span>}
+                  {item.kind === "fish" && (
+                    <span className={`${tag} ink-pill bg-[#6FAAA0] text-[var(--ink)]`}>Fish</span>
+                  )}
                   {item.kind === "artisan" && <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Artisan</span>}
                   {featured && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>}
                   {festival && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>+35%</span>}
@@ -902,13 +917,13 @@ function SellGroup({
                     </StatPill>
                   )}
                   {fine > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[#d4b56a] bg-[#f8e7b8] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#7a5a1e]">
-                      Fine ×{fine} · {qualityUnitPrice(price, "fine")}c
+                    <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--ink)]">
+                      ★ Fine ×{fine} · {qualityUnitPrice(price, "fine")}c
                     </span>
                   )}
                   {heirloom > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[#c5963a] bg-[#f3d48a] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
-                      Heirloom ×{heirloom} · {qualityUnitPrice(price, "heirloom")}c
+                    <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--stone)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--ink)]">
+                      ★★★ Heirloom ×{heirloom} · {qualityUnitPrice(price, "heirloom")}c
                     </span>
                   )}
                 </>

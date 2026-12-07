@@ -1,13 +1,13 @@
 import * as THREE from "three";
-import { ANIMAL_CATALOG, CROP_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG } from "@/lib/catalog";
+import { ANIMAL_CATALOG, CROP_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
 import {
-  WORLD_SIZE, getTile, inBounds, tileIndex,
+  WORLD_SIZE, getTile, resolveStructureAnchor, tileIndex,
   type AnimalInstance, type CompanionInstance, type CropId, type FarmerWorkKind, type FarmPlan, type FarmState, type FarmTile, type FishSpecies,
-  type MachineryId, type PondFishInstance, type Season, type SelectedTarget, type StructureType, type ToolMode,
+  type MachineryId, type PondFishInstance, type Season, type SelectedTarget, type StructureInstance, type StructureType, type ToolMode,
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
 import {
-  FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, SMOKEHOUSE_FLUE, WAREHOUSE_LANTERN, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
+  FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES, WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
   type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
 } from "./styleBAtlas";
 
@@ -63,14 +63,27 @@ const MOUSE_DRAG_THRESHOLD = 7;
 const TOUCH_DRAG_THRESHOLD = 9;
 const MAX_PAINT_SIDE = 12;
 const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
-  barn: .023, warehouse: .021, coop: .020, fishing_booth: .020, windmill: .025,
-  preserves_kitchen: .020, creamery: .020, smokehouse: .020, farm_stand: .020,
+  // Calibrated against painted eaves, excluding transparent canvas margins.
+  barn: .0145, warehouse: .020, coop: .015, fishing_booth: .0155, windmill: .025,
+  preserves_kitchen: .022, creamery: .022, smokehouse: .019, farm_stand: .016,
 };
 const STRUCTURE_SCALE: Partial<Record<StructureType, number>> = {
   ...BUILDING_SCALE, wild_tree: .019, rock: .018, tractor: .021, bench: .018,
 };
+function placedFootprint(structure: StructureInstance) {
+  // Original saves placed a single tile and have no recorded dimensions.
+  return getStructureFootprint(structure.type, {
+    footprintW: structure.footprintW ?? 1, footprintH: structure.footprintH ?? 1,
+  });
+}
+
+function buildingScale(type: StructureType, w: number, h: number) {
+  const nominal = getStructureFootprint(type);
+  return (STRUCTURE_SCALE[type] ?? .019) * (w + h) / (nominal.w + nominal.h);
+}
+
 const GATE_SPAN = .96;
-const GATE_SWING = 1.36;
+const GATE_SWING = 1.48;
 const P = STYLE_B;
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
@@ -82,10 +95,10 @@ const lerp = THREE.MathUtils.lerp;
 const damp = THREE.MathUtils.damp;
 
 const MEADOW_PIGMENTS: Record<Season, readonly [base: string, sun: string, hollow: string]> = {
-  spring: ["#9ea969", "#bbc47e", "#6c8551"],
-  summer: [P.meadow, "#d3c36b", P.meadowDark],
-  autumn: ["#b4a066", "#d7b77b", "#91774d"],
-  winter: ["#bcc4a1", "#e8e4c1", "#8f9d7f"],
+  spring: ["#9da571", "#b9bf86", "#718456"],
+  summer: ["#9da15a", "#cabd73", "#6b7a4b"],
+  autumn: ["#b0a06e", "#d1b480", "#8d7953"],
+  winter: ["#bdc2a5", "#e5e2c5", "#919c83"],
 };
 
 function isWorkshop(type: string): type is WorkshopArt {
@@ -243,24 +256,57 @@ class GroundPaint {
       const moisture = Math.round(tile.moisture * 7);
       const wet = tile.moisture > .5;
       const fertility = tile.fertility ?? .72;
-      const soilTone = fertility >= .8 ? "rich" : fertility < .38 ? "dry" : "balanced";
+      const soilTone = fertility >= .85 ? "rich" : fertility <= .45 ? "dry" : "balanced";
       const graze = Math.round(tile.grazed * 5);
       const locked = !unlocked.has(parcelId);
       const edges = DIRECTIONS.map(([dx, dz]) => getTile(state, x + dx, z + dz));
       const joins = edges.map(neighbor => neighbor?.ground === ground);
+      const shoulders = ground === "grass" || ground === "meadow_flower"
+        ? edges.map(neighbor => Boolean(neighbor?.ground === "path" || neighbor?.structure)) : [];
+      const shore: TilePoint[] = [];
+      if (ground === "water") {
+        for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) {
+          if (getTile(state, x + dx, z + dz)?.ground !== "water") shore.push({ x: dx, z: dz });
+        }
+      }
       const borders = edges.map(neighbor => Boolean(neighbor && !unlocked.has(neighbor.parcelId) !== locked));
       const key = [ground, ground === "soil" && moisture, ground === "soil" && wet, ground === "soil" && soilTone, graze, locked, tile.enclosureId,
-        ...joins, ...borders].join("/");
+        ...joins, ...borders, Boolean(tile.crop || tile.structure), ...shoulders, ...shore.map(cell => `${cell.x},${cell.z}`)].join("/");
       if (this.keys.get(id) === key) continue;
       this.keys.set(id, key);
-      this.paintTile(tile, moisture / 7, wet, soilTone, graze / 5, locked, joins, borders);
+      this.paintTile(tile, moisture / 7, wet, soilTone, graze / 5, locked, joins, borders, shoulders, shore);
       changed = true;
     }
     if (changed) this.texture.needsUpdate = true;
   }
 
+  private readonly pondWash = makeCanvas(18);
+
+  private paintPondDepth(g: CanvasRenderingContext2D, shore: TilePoint[]) {
+    const { canvas, context } = this.pondWash;
+    const samples = canvas.width - 2;
+    const image = context.createImageData(canvas.width, canvas.height);
+    for (let j = 0; j < canvas.height; j++) for (let i = 0; i < canvas.width; i++) {
+      const x = (i - .5) / samples, z = (j - .5) / samples;
+      let distance = 1.76;
+      for (const bank of shore) {
+        const dx = x - clamp(x, bank.x, bank.x + 1);
+        const dz = z - clamp(z, bank.z, bank.z + 1);
+        distance = Math.min(distance, Math.hypot(dx, dz));
+      }
+      const depth = THREE.MathUtils.smoothstep(distance, .02, 1.71);
+      const pixel = (j * canvas.width + i) * 4;
+      image.data[pixel] = lerp(169, 61, depth);
+      image.data[pixel + 1] = lerp(194, 112, depth);
+      image.data[pixel + 2] = lerp(149, 105, depth);
+      image.data[pixel + 3] = 255;
+    }
+    context.putImageData(image, 0, 0);
+    g.drawImage(canvas, -1 / samples, -1 / samples, canvas.width / samples, canvas.height / samples);
+  }
+
   private paintTile(tile: FarmTile, moisture: number, wet: boolean, soilTone: "rich" | "dry" | "balanced",
-    graze: number, locked: boolean, joins: boolean[], borders: boolean[]) {
+    graze: number, locked: boolean, joins: boolean[], borders: boolean[], shoulders: boolean[], shore: TilePoint[]) {
     const { context: g, canvas } = this.surface;
     const { x, z, ground } = tile;
     const scale = canvas.width / WORLD_SIZE;
@@ -276,21 +322,45 @@ class GroundPaint {
     const rand = seededInk(x * 7221 + z * 3167 + this.seed);
     if (ground === "path" || ground === "soil" || ground === "water") {
       const [right, left, bottom, top] = joins;
-      const horizontal = ground === "path" && (left || right) && !top && !bottom;
-      const vertical = ground === "path" && (top || bottom) && !left && !right;
       const inset = ground === "water" ? .018 : .06;
       const shape = new Path2D();
-      const x0 = left ? -.22 : inset + (vertical ? .1 : 0) + rand() * .047;
-      const x1 = right ? 1.22 : 1 - inset - (vertical ? .1 : 0) - rand() * .047;
-      const z0 = top ? -.22 : inset + (horizontal ? .11 : 0) + rand() * .048;
-      const z1 = bottom ? 1.22 : 1 - inset - (horizontal ? .11 : 0) - rand() * .048;
+      const x0 = left ? -.22 : inset + rand() * .047;
+      const x1 = right ? 1.22 : 1 - inset - rand() * .047;
+      const z0 = top ? -.22 : inset + rand() * .048;
+      const z1 = bottom ? 1.22 : 1 - inset - rand() * .048;
       const radius = ground === "soil" ? .16 : .28;
-      shape.roundRect(x0, z0, x1 - x0, z1 - z0, [
-        top && left ? 0 : radius, top && right ? 0 : radius,
-        bottom && right ? 0 : radius, bottom && left ? 0 : radius,
-      ]);
-      const soil = soilTone === "rich" ? (wet ? "#68483d" : "#8e5b41")
-        : soilTone === "dry" ? (wet ? "#86604a" : "#bd8959") : (wet ? "#745043" : "#a66e49");
+      if (ground === "path") {
+        // Every connection crosses the shared tile edge at the same width and position.
+        shape.moveTo(.16, .16);
+        if (top) {
+          shape.quadraticCurveTo(.23, .12, .23, -.15);
+          shape.lineTo(.77, -.15);
+          shape.quadraticCurveTo(.77, .12, .84, .16);
+        } else shape.quadraticCurveTo(.5, .065, .84, .16);
+        if (right) {
+          shape.quadraticCurveTo(.88, .23, 1.15, .23);
+          shape.lineTo(1.15, .77);
+          shape.quadraticCurveTo(.88, .77, .84, .84);
+        } else shape.quadraticCurveTo(.935, .5, .84, .84);
+        if (bottom) {
+          shape.quadraticCurveTo(.77, .88, .77, 1.15);
+          shape.lineTo(.23, 1.15);
+          shape.quadraticCurveTo(.23, .88, .16, .84);
+        } else shape.quadraticCurveTo(.5, .935, .16, .84);
+        if (left) {
+          shape.quadraticCurveTo(.12, .77, -.15, .77);
+          shape.lineTo(-.15, .23);
+          shape.quadraticCurveTo(.12, .23, .16, .16);
+        } else shape.quadraticCurveTo(.065, .5, .16, .16);
+        shape.closePath();
+      } else {
+        shape.roundRect(x0, z0, x1 - x0, z1 - z0, [
+          top && left ? 0 : radius, top && right ? 0 : radius,
+          bottom && right ? 0 : radius, bottom && left ? 0 : radius,
+        ]);
+      }
+      const soil = soilTone === "rich" ? (wet ? "#554038" : "#72523e")
+        : soilTone === "dry" ? (wet ? "#847367" : "#aa9684") : (wet ? "#745043" : "#a66e49");
       const fill = ground === "water" ? P.pond : ground === "path" ? P.path : soil;
       // Feather the outside before placing the smaller ink contours and furrows.
       g.strokeStyle = ground === "water" ? "#53674779" : fill + "48";
@@ -303,39 +373,100 @@ class GroundPaint {
       g.fill(shape);
       g.save();
       g.clip(shape);
-      wash(g, .17, .2, .94, ground === "water" ? "#b3c49b" : P.pathLight,
-        ground === "soil" ? (wet ? "28" : soilTone === "dry" ? "67" : "51") : "57");
-      wash(g, .82, .91, .77, ground === "water" ? P.deep : P.furrow,
-        ground === "soil" ? (soilTone === "rich" ? "a5" : soilTone === "dry" ? "68" : "92") : "45");
-      if (ground === "soil") {
+      if (ground === "water") {
+        this.paintPondDepth(g, shore);
+      } else if (ground === "path") {
+        // Sample the same washes on either side of a tile boundary.
+        for (let nz = z - 1; nz <= z + 1; nz++) for (let nx = x - 1; nx <= x + 1; nx++) {
+          const noise = seededInk(nx * 4103 + nz * 7853 + this.seed);
+          wash(g, nx - x + noise(), nz - z + noise(), .55 + noise() * .49,
+            noise() < .53 ? P.pathLight : P.earth, "65");
+        }
+      } else {
+        wash(g, .17, .2, .94, soilTone === "dry" ? "#ddcbbb" : P.pathLight,
+          wet ? "20" : soilTone === "rich" ? "29" : "50");
+        wash(g, .82, .91, .77, P.furrow, soilTone === "dry" ? "36" : "74");
         for (let i = 0; i < 4; i++) {
-          const row = .18 + i * .197 + rand() * .039;
-          const start = x0 + .025 + rand() * .12, end = x1 - start + x0;
-          inkStroke(g, wet ? "#3b2b28ad" : "#5e4031a3", .021 + rand() * .031, start, row, end - start, .09);
-          inkStroke(g, wet ? "#bd92716b" : "#efb178a5", .014 + rand() * .021, start + .031, row - .05, end - start - .041, .095);
+          const row = (u: number) => .19 + i * .195 + Math.sin((x + u) * 2.65 + z * 1.28 + i) * .027;
+          const start = left ? -.01 : x0 + .045, end = right ? 1.01 : x1 - .04;
+          for (const highlight of [false, true]) {
+            const offset = highlight ? -.044 : 0;
+            g.beginPath();
+            g.moveTo(start, row(start) + offset);
+            for (let j = 1; j <= 8; j++) {
+              const u = lerp(start, end, j / 8);
+              g.lineTo(u, row(u) + offset);
+            }
+            g.strokeStyle = highlight ? (soilTone === "dry" ? "#d7c6ac94" : "#edba7870")
+              : soilTone === "dry" ? "#69584e91" : "#442e27b0";
+            g.lineWidth = highlight ? .018 : .035;
+            g.stroke();
+          }
+        }
+        if (soilTone === "dry") {
+          for (let i = 0; i < 8; i++) {
+            const u = .16 + rand() * .68, v = .13 + rand() * .73;
+            g.beginPath();
+            g.moveTo(u-.06,v-.03);
+            g.lineTo(u,v);
+            g.lineTo(u+.021,v+.065);
+            g.moveTo(u,v);
+            g.lineTo(u+.084,v-.023);
+            g.strokeStyle = "#685a518b";
+            g.lineWidth = .014;
+            g.stroke();
+          }
         }
       }
-      for (let i = 0; i < (ground === "water" ? 13 : 30); i++) {
+      for (let i = 0; i < (ground === "water" ? 0 : soilTone === "rich" ? 44 : 24); i++) {
         const x1 = rand(), z1 = rand(), r = rand();
-        if (ground === "water") {
-          inkStroke(g, i % 3 ? "#d6e4b95c" : "#2b665a50", .009 + r * .014, x1, z1, .09 + r * .17, (r - .5) * .055);
-        } else {
-          inkStroke(g, i % 2 ? "#49332b46" : "#ffda9a71", .008 + r * .012, x1, z1, .041 + r * .053, -.029 - r * .044);
-          if (i % 4 === 0) inkStroke(g, "#49332b53", .012, x1 - .01, z1 - .035, .076, .032);
-        }
+        inkStroke(g, i % 2 ? "#49332b56" : "#ffda9a71", .008 + r * .012, x1, z1, .028 + r * .047, -.023 - r * .038);
+        if (i % 4 === 0) inkStroke(g, "#49332b53", .012, x1 - .01, z1 - .035, .056, .028);
       }
       if (ground === "soil" && wet) wash(g, .55, .61, .61, "#3e3334", moisture > .75 ? "41" : "24");
       g.restore();
       if (ground === "water") {
-        g.strokeStyle = "#d4d5a198";
-        g.lineWidth = .018;
-        g.stroke(shape);
+        DIRECTIONS.forEach(([dx, dz], i) => {
+          if (joins[i]) return;
+          const edgeX = dx > 0 ? x1 : dx < 0 ? x0 : 0;
+          const edgeZ = dz > 0 ? z1 : dz < 0 ? z0 : 0;
+          for (let j = 0; j < 4; j++) {
+            const along = .15 + j * .22 + rand() * .045;
+            const px = edgeX + Math.abs(dz) * along - dx * .031;
+            const pz = edgeZ + Math.abs(dx) * along - dz * .031;
+            const length = .058 + rand() * .11;
+            inkStroke(g, "#e4dfb694", .016, px, pz, Math.abs(dz) * length, Math.abs(dx) * length);
+            if (rand() < .32) {
+              inkStroke(g, "#6c8250aa", .018, px + dx * .06, pz + dz * .06, -.02, -.11);
+              inkStroke(g, "#96a36ba6", .014, px + dx * .06, pz + dz * .06, .05, -.075);
+            }
+          }
+        });
       }
     } else if (graze > 0) {
       for (let i = 0; i < 5; i++) {
         wash(g, .27 + rand() * .5, .22 + rand() * .55, .17 + rand() * .23, i % 2 ? P.pathLight : P.grassEdge, graze > .5 ? "90" : "48");
       }
     }
+    shoulders.forEach((shoulder, i) => {
+      if (!shoulder || tile.crop || tile.structure) return;
+      const [dx, dz] = DIRECTIONS[i];
+      const along = .25 + rand() * .44;
+      const px = .5 + dx * .38 + Math.abs(dz) * (along - .5);
+      const pz = .5 + dz * .38 + Math.abs(dx) * (along - .5);
+      for (let j = 0; j < 3; j++) {
+        const u = px + (rand() - .5) * .17, v = pz + (rand() - .5) * .13;
+        if (j === 0) {
+          g.fillStyle = "#b69b767d";
+          g.beginPath();
+          g.ellipse(u, v, .047, .024, -.27, 0, TAU);
+          g.fill();
+        } else {
+          inkStroke(g, "#66734d88", .014, u, v, -.028, -.075);
+          inkStroke(g, "#a5a371a0", .013, u, v, .037, -.054);
+        }
+      }
+    });
     if (locked) {
       g.fillStyle = "#e4d6a34e";
       g.fillRect(0, 0, 1, 1);
@@ -575,10 +706,15 @@ const SHADOW_COLORS = {
 const GROUND_VERTEX = /* glsl */`
   uniform sampler2D uHeightMap;
   uniform float uLift;
+  uniform vec4 uPad;
+  uniform float uPadHeight;
   varying vec2 vGround;
   void main() {
     vGround = position.xz + modelMatrix[3].xz;
     float y = texture2D(uHeightMap, (vGround * 2.0 + 0.5) / ${GRID + 1}.0).r;
+    if (all(greaterThanEqual(vGround, uPad.xy)) && all(lessThanEqual(vGround, uPad.zw))) {
+      y = max(y, uPadHeight);
+    }
     gl_Position = projectionMatrix * viewMatrix * vec4(vGround.x, y + uLift, vGround.y, 1.0);
   }
 `;
@@ -663,14 +799,23 @@ interface Figure {
   mesh: ArtMesh;
   art: StyleBSprite;
   shadow: GroundMesh | null;
+  pad?: FoundationArt;
   contact: "base" | "foundation" | "warehouse" | "shelter" | "pier" | "workshop" | "stand" | "bench" | "cart" | "giant" | null;
   billboard: boolean;
   scale: number;
 }
 
+interface FoundationArt {
+  w: number;
+  h: number;
+  height: number;
+  bounds: THREE.Vector4;
+  material: THREE.MeshBasicMaterial;
+}
+
 interface AnimatedFigure {
   figure: Figure;
-  type: "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "coop" | "fishing_booth"
+  type: "fine" | "heirloom" | "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "coop" | "fishing_booth"
     | "eco" | WorkshopArt | "farm_stand" | "giant";
   x: number;
   z: number;
@@ -706,6 +851,7 @@ interface TileArt {
   animated: AnimatedFigure[];
   figures: Figure[];
   gate?: GateArt;
+  pad?: FoundationArt;
   materials: THREE.Material[];
   pond?: PondArt;
 }
@@ -723,6 +869,7 @@ interface FarmerArt {
   figure: Figure;
   cargo?: ArtMesh;
   chatter?: { text: string; mesh: ArtMesh };
+  workRing?: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   work?: { kind: FarmerWorkKind; remaining: number; duration: number };
 }
 
@@ -921,6 +1068,7 @@ export class FarmScene {
   private readonly paintFish: ArtMesh[] = [];
   private readonly taskMarks: ArtMesh[] = [];
   private readonly gapMarks: ArtMesh[] = [];
+  private readonly placementFrames: GroundMesh[] = [];
   private readonly planFrames: GroundMesh[] = [];
   private readonly planGhosts: ArtMesh[] = [];
   private readonly hoverMark: ArtMesh;
@@ -1249,10 +1397,59 @@ export class FarmScene {
     shadow?.material.dispose();
   }
 
-  private removeFarmer({ figure, cargo, chatter }: FarmerArt) {
+  private removeFarmer({ figure, cargo, chatter, workRing }: FarmerArt) {
     this.removeFigure(figure);
     cargo?.removeFromParent();
     if (chatter) this.removeChatter(chatter.mesh);
+    workRing?.removeFromParent();
+    workRing?.material.dispose();
+  }
+
+  private makeWorkRing() {
+    const material = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uProgress: { value: 0 },
+        uInk: { value: new THREE.Color("#49332b") },
+        uCream: { value: new THREE.Color("#fff9eb") },
+        uWheat: { value: new THREE.Color("#e6a83a") },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 ringUv;
+        void main() {
+          ringUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform float uProgress;
+        uniform vec3 uInk;
+        uniform vec3 uCream;
+        uniform vec3 uWheat;
+        varying vec2 ringUv;
+        void main() {
+          vec2 point = ringUv * 2. - 1.;
+          float angle = atan(point.x, point.y);
+          // Vary the outline slightly around the ring to suggest an inked stroke.
+          float radius = length(point) + .016 * sin(3. * angle) + .012 * cos(5. * angle);
+          float edge = fwidth(length(point)) * .5;
+          float stroke = abs(radius - .69);
+          float alpha = 1. - smoothstep(.23 - edge, .23 + edge, stroke);
+          float paper = 1. - smoothstep(.15 - edge, .15 + edge, stroke);
+          float arc = abs(fract(angle / 6.2831853 - uProgress * .5 + .5) - .5);
+          float arcEdge = edge / 4.34;
+          float fill = 1. - smoothstep(uProgress * .5 - arcEdge, uProgress * .5 + arcEdge, arc);
+          gl_FragColor = vec4(mix(uInk, mix(uCream, uWheat, fill), paper), alpha);
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+    const ring = new THREE.Mesh(this.geometry(.5), material);
+    ring.scale.set(.36, .36, 1);
+    ring.renderOrder = 5;
+    this.figureRoot.add(ring);
+    return ring;
   }
 
   private removeCompanion({ figure, sleep }: CompanionArt) {
@@ -1275,7 +1472,10 @@ export class FarmScene {
 
   private groundDecal(parent: THREE.Object3D, lift: number, order: number, fragmentShader: string, uniforms: Record<string, THREE.IUniform>, additive = false) {
     const material = new THREE.ShaderMaterial({
-      uniforms: { uHeightMap: { value: this.terrain.heightMap }, uLift: { value: lift }, ...uniforms },
+      uniforms: {
+        uHeightMap: { value: this.terrain.heightMap }, uLift: { value: lift },
+        uPad: { value: new THREE.Vector4(1, 1, 0, 0) }, uPadHeight: { value: 0 }, ...uniforms,
+      },
       vertexShader: GROUND_VERTEX, fragmentShader, transparent: true, depthWrite: false,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
@@ -1310,10 +1510,11 @@ export class FarmScene {
     return geometry;
   }
 
-  private placeGroundDecal(mesh: GroundMesh, minX: number, minZ: number, maxX: number, maxZ: number) {
-    const x = clamp(Math.floor(minX * 2), 0, GRID), z = clamp(Math.floor(minZ * 2), 0, GRID);
-    const width = clamp(Math.ceil(maxX * 2), 0, GRID) - x;
-    const depth = clamp(Math.ceil(maxZ * 2), 0, GRID) - z;
+  private placeGroundDecal(mesh: GroundMesh, minX: number, minZ: number, maxX: number, maxZ: number, outside = false) {
+    const edge = (value: number) => outside ? value : clamp(value, 0, GRID);
+    const x = edge(Math.floor(minX * 2)), z = edge(Math.floor(minZ * 2));
+    const width = edge(Math.ceil(maxX * 2)) - x;
+    const depth = edge(Math.ceil(maxZ * 2)) - z;
     mesh.visible = width > 0 && depth > 0;
     if (!mesh.visible) return;
     mesh.geometry = this.groundPatch(width, depth);
@@ -1326,13 +1527,23 @@ export class FarmScene {
     });
   }
 
-  private placeGroundMark(mark: GroundMesh, art: StyleBSprite, x: number, z: number, size: number, opacity: number) {
+  private placeGroundMark(mark: GroundMesh, art: StyleBSprite, x: number, z: number, size: number, opacity: number, outside = false) {
     const left = x - size / 2, top = z - size / 2;
     const uniforms = mark.material.uniforms;
     uniforms.uMap.value = art.texture;
     uniforms.uBounds.value.set(left, top, size, size);
     uniforms.uOpacity.value = opacity;
-    this.placeGroundDecal(mark, left, top, x + size / 2, z + size / 2);
+    this.placeGroundDecal(mark, left, top, x + size / 2, z + size / 2, outside);
+  }
+
+  private applyFoundation(mesh: GroundMesh, pad?: FoundationArt) {
+    const { uPad, uPadHeight } = mesh.material.uniforms;
+    if (pad) {
+      uPad.value.copy(pad.bounds);
+      uPadHeight.value = pad.height;
+    } else {
+      uPad.value.set(1, 1, 0, 0);
+    }
   }
 
   private updateShadow(figure: Figure) {
@@ -1374,12 +1585,12 @@ export class FarmScene {
     const warehouse = contact === "warehouse";
     const shelter = contact === "shelter";
     const pier = contact === "pier";
-    const contactX = foundation ? x - .45 : warehouse ? x + .14 : pier ? x - .26 : x;
+    const contactX = figure.pad ? x : foundation ? x - .45 : warehouse ? x + .14 : pier ? x - .26 : x;
     const workshop = contact === "workshop";
     const wide = contact === "stand" || contact === "bench" || contact === "cart" || contact === "giant";
-    const contactZ = foundation ? z + .78 : warehouse ? z + .22 : pier ? z + .26 : shelter ? z + .35 : workshop ? z + .15 : z;
-    const across = contact ? width * (pier ? .25 : workshop || wide ? .35 : .29) : 0;
-    const along = contact
+    const contactZ = figure.pad ? z : foundation ? z + .78 : warehouse ? z + .22 : pier ? z + .26 : shelter ? z + .35 : workshop ? z + .15 : z;
+    const across = figure.pad ? (figure.pad.w + figure.pad.h) * .30 : contact ? width * (pier ? .25 : workshop || wide ? .35 : .29) : 0;
+    const along = figure.pad ? Math.min(figure.pad.w, figure.pad.h) * .52 : contact
       ? (foundation ? .91 : warehouse || workshop ? .68 : shelter ? .60
         : contact === "bench" ? .21 : contact === "giant" ? .52 : Math.min(.44, width * .15 + .045))
       : 0;
@@ -1396,7 +1607,7 @@ export class FarmScene {
     const padding = this.shadowLight.uPenumbra.value * Math.max(width, Math.hypot(vx, vz));
     let left = Math.min(minX - padding, contactX - reach), back = Math.min(minZ - padding, contactZ - reach);
     let rightEdge = Math.max(maxX + padding, contactX + reach), front = Math.max(maxZ + padding, contactZ + reach);
-    if (foundation) {
+    if (foundation && !figure.pad) {
       const annexX = x + .40, annexZ = z - 1.30, annexWidth = width * .20, annexDepth = .64;
       uniforms.uAnnexContact.value.set(annexX, annexZ, annexWidth, annexDepth);
       const annexReach = Math.hypot(annexWidth, annexDepth) * Math.SQRT1_2;
@@ -1404,7 +1615,7 @@ export class FarmScene {
       back = Math.min(back, annexZ - annexReach);
       rightEdge = Math.max(rightEdge, annexX + annexReach);
       front = Math.max(front, annexZ + annexReach);
-    } else if (warehouse) {
+    } else if (warehouse && !figure.pad) {
       const deckX = x + .48, deckZ = z + .43, deckWidth = width * .23, deckDepth = .34;
       uniforms.uAnnexContact.value.set(deckX, deckZ, deckWidth, deckDepth);
       const deckReach = Math.hypot(deckWidth, deckDepth) * Math.SQRT1_2;
@@ -1416,13 +1627,14 @@ export class FarmScene {
     this.placeGroundDecal(shadow, left, back, rightEdge, front);
   }
 
-  private lightPool(parent: THREE.Object3D, x: number, z: number, width: number, depth: number, color: string) {
+  private lightPool(parent: THREE.Object3D, x: number, z: number, width: number, depth: number, color: string, pad?: FoundationArt) {
     const pool = this.groundDecal(parent, .025, -2, SPILL_FRAGMENT, {
       uPool: { value: new THREE.Vector4(x, z, width, depth) },
       uIntensity: { value: 0 }, uWarm: { value: new THREE.Color(color) },
     }, true);
     const reach = Math.hypot(width, depth) * Math.SQRT1_2;
     this.placeGroundDecal(pool, x - reach, z - reach, x + reach, z + reach);
+    this.applyFoundation(pool, pad);
     pool.visible = false;
     return pool;
   }
@@ -1469,7 +1681,7 @@ export class FarmScene {
       || (!crop && !structure && (tile.ground === "grass" || tile.ground === "meadow_flower"));
     return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52, seasonal && (state.clock.season ?? "spring"),
       crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed, crop?.isGiant,
-      structure?.type, structure?.type === "gate" ? structure.placedAt : null, structure?.damaged, structure?.variantSeed,
+      structure?.type, structure?.isPart, structure?.footprintW, structure?.footprintH, crop?.quality, crop && crop.growth >= 1, structure?.type === "gate" ? structure.placedAt : null, structure?.damaged, structure?.variantSeed,
       structure?.type === "trough" && (structure.feedLevel ?? .5) < .25,
       tile.ground === "water" && Boolean(tile.fish), connections, pest?.type].join("/");
   }
@@ -1497,6 +1709,7 @@ export class FarmScene {
       hingeZ + Math.sin(heading) * GATE_SPAN / 2);
     mesh.rotation.set(0, -heading, 0);
     mesh.rotateZ(Math.atan2(rise, GATE_SPAN));
+    this.updateShadow(leaf);
   }
 
   private drawFence(state: FarmState, tile: FarmTile, group: THREE.Group, figures: Figure[]) {
@@ -1539,10 +1752,85 @@ export class FarmScene {
     }
   }
 
+  private foundationHeight(x: number, z: number, w: number, h: number, pier: boolean) {
+    let top = -Infinity;
+    for (let dz = 0; dz <= h; dz += .5) {
+      for (let dx = 0; dx <= w; dx += .5) top = Math.max(top, this.terrain.height(x + dx, z + dz));
+    }
+    return top + (pier ? .20 : .10);
+  }
+
+  private foundation(parent: THREE.Group, materials: THREE.Material[], x: number, z: number,
+    w: number, h: number, type: StructureType) {
+    const timber = h === 1;
+    const pier = type === "fishing_booth";
+    const inset = .026;
+    const floor = (px: number, pz: number) => this.terrain.height(x + px, z + pz);
+    const top = this.foundationHeight(x, z, w, h, pier);
+    const positions: number[] = [], colors: number[] = [];
+    const quad = (a: number[], b: number[], c: number[], d: number[], tint: string, variation = 1) => {
+      positions.push(...a, ...b, ...c, ...a, ...c, ...d);
+      const color = new THREE.Color(tint).multiplyScalar(variation);
+      for (let i = 0; i < 6; i++) colors.push(color.r, color.g, color.b);
+    };
+    const horizontal = (x0: number, z0: number, x1: number, z1: number, y: number, tint: string, variation = 1) =>
+      quad([x0,y,z0], [x1,y,z0], [x1,y,z1], [x0,y,z1], tint, variation);
+    const rand = seededInk(tileIndex(x, z) + 539);
+    horizontal(inset, inset, w - inset, h - inset, -.01, P.base);
+    const rows = timber ? 7 : h * 5, columns = timber ? 2 : w * 4;
+    for (let row = 0; row < rows; row++) {
+      const z0 = lerp(inset, h - inset, row / rows), z1 = lerp(inset, h - inset, (row + 1) / rows);
+      const edge = (i: number) => lerp(inset, w - inset, clamp((i + (row % 2 ? .35 : 0)) / columns, 0, 1));
+      for (let col = -1; col < columns; col++) {
+        const x0 = edge(col), x1 = edge(col + 1);
+        if (x1 - x0 < .025) continue;
+        horizontal(x0 + .008, z0 + .007, x1 - .008, z1 - .007, 0,
+          timber ? P.woodLight : P.stone, .82 + rand() * .28);
+        if (rand() < .55) horizontal(x0 + .019, z0 + .019, x1 - .02, z0 + .028, .001, P.paper, .69);
+      }
+    }
+    const wall = (ax: number, az: number, bx: number, bz: number, tint: string) => {
+      const lowA = pier ? -.075 : floor(ax, az) - top - .022;
+      const lowB = pier ? -.075 : floor(bx, bz) - top - .022;
+      quad([ax,-.01,az], [bx,-.01,bz], [bx,lowB,bz], [ax,lowA,az], tint, .86 + rand() * .18);
+    };
+    for (let edge = 0; edge < 2; edge++) {
+      const sideZ = edge ? h - inset : inset, sideX = edge ? w - inset : inset;
+      for (let i = 0; i < w * 5; i++) {
+        const a = lerp(inset, w - inset, i / (w * 5)), b = lerp(inset, w - inset, (i + 1) / (w * 5));
+        wall(a, sideZ, b, sideZ, i % 2 ? P.base : P.woodDark);
+      }
+      for (let i = 0; i < h * 5; i++) {
+        const a = lerp(inset, h - inset, i / (h * 5)), b = lerp(inset, h - inset, (i + 1) / (h * 5));
+        wall(sideX, a, sideX, b, i % 2 ? P.base : P.woodDark);
+      }
+    }
+    if (pier) {
+      for (const px of [.13, w - .13]) for (const pz of [.12, h - .12]) {
+        const bottom = floor(px, pz) - top - .025;
+        quad([px-.065,-.065,pz+.06], [px+.065,-.065,pz+.06],
+          [px+.065,bottom,pz+.06], [px-.065,bottom,pz+.06], P.wood);
+        quad([px+.065,-.065,pz-.06], [px+.065,-.065,pz+.06],
+          [px+.065,bottom,pz+.06], [px+.065,bottom,pz-.06], P.woodDark);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    const material = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, top, z);
+    mesh.userData = { foundation: true, buildingAnchor: { x, z } };
+    parent.add(mesh);
+    materials.push(material);
+    return { w, h, height: top, bounds: new THREE.Vector4(x, z, x + w, z + h), material };
+  }
+
   private drawTile(state: FarmState, tile: FarmTile, key: string): TileArt {
     const group = new THREE.Group(), animated: AnimatedFigure[] = [], figures: Figure[] = [];
     const materials: THREE.Material[] = [];
     const { crop, fish, structure, pest } = tile;
+    if (structure?.isPart === true) return { key, group, animated, figures, materials };
     const season = state.clock.season ?? "spring";
     const x = tile.x + .5, z = tile.z + .5;
     const rand = seededInk(state.seed + tileIndex(tile.x, tile.z) * 8819);
@@ -1564,6 +1852,7 @@ export class FarmScene {
     };
     let pond: PondArt | undefined;
     let gate: GateArt | undefined;
+    let pad: FoundationArt | undefined;
     if (tile.ground === "water" && fish) {
       pond = {
         swimmer: addEffect(this.atlas.fish(fish.species), 0, true),
@@ -1581,22 +1870,39 @@ export class FarmScene {
       const figure = add(art, scale, stage >= 2 || (tree && stage === 1), x, z, 0, giant ? "giant" : "base");
       const detail = giant ? addEffect(this.atlas.decoration("machine_sparkle"), 2, true) : undefined;
       animated.push({ figure, type: giant ? "giant" : "foliage", x, z, phase, detail });
+      if (crop.growth >= 1 && (crop.quality === "fine" || crop.quality === "heirloom")) {
+        const quality = crop.quality;
+        const glint = addEffect(this.atlas.cropGlint(quality), 2, true);
+        animated.push({ figure, type: quality, x, z, phase, detail: glint });
+      }
     }
     if (structure) {
       if (isFence(tile)) {
         gate = this.drawFence(state, tile, group, figures);
       } else {
         const type = structure.type;
-        const scale = STRUCTURE_SCALE[type] ?? .019;
+        const { w, h } = placedFootprint(structure);
+        const x = tile.x + w / 2, z = tile.z + h / 2;
+        const scale = buildingScale(type, w, h);
+        if (w * h > 1) pad = this.foundation(group, materials, tile.x, tile.z, w, h, type);
+        const rise = pad ? pad.height - this.terrain.height(x, z) : 0;
         const lowFeed = type === "trough" && (structure.feedLevel ?? .5) < .25;
         const contact = type === "barn" ? "foundation" : type === "warehouse" ? "warehouse"
           : type === "coop" ? "shelter" : type === "fishing_booth" ? "pier" : isWorkshop(type) ? "workshop"
             : type === "farm_stand" ? "stand" : type === "bench" ? "bench" : "base";
         const figure = add(this.atlas.structure(type, false, lowFeed, season), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1),
-          true, x, z, 0, contact);
+          true, x, z, rise, contact);
+        if (BUILDING_SCALE[type]) {
+          figure.mesh.userData.buildingAnchor = { x: tile.x, z: tile.z };
+          if (pad) {
+            figure.pad = pad;
+            if (figure.shadow) this.applyFoundation(figure.shadow, pad);
+          }
+        }
         if (type === "wild_tree") animated.push({ figure, type: "foliage", x, z, phase });
         if (type === "windmill") {
           const rotor = this.makeFigure(this.atlas.decoration("windmill_sails"), 1, group, true, null);
+          if (pad && rotor.shadow) this.applyFoundation(rotor.shadow, pad);
           figures.push(rotor);
           const droplets = Array.from({ length: 4 }, () => addEffect(this.atlas.decoration("flour_dust"), 3, true));
           animated.push({ figure, type, x, z, phase, rotor, angle: phase, droplets });
@@ -1605,7 +1911,7 @@ export class FarmScene {
           const detail = addEffect(this.atlas.decoration("glow"), 2, true);
           detail.material.blending = THREE.AdditiveBlending;
           const spill = type === "warehouse"
-            ? this.lightPool(group, x + 1.0, z - .37, 1.7, 1.25, "#ffc078")
+            ? this.lightPool(group, x, z, w * .83, h * .69, "#ffc078", pad)
             : this.lightPool(group, x + .19, z + .13, 1.7, 1.42, "#f6b960");
           materials.push(spill.material);
           animated.push({ figure, type, x, z, phase, detail, spill });
@@ -1621,8 +1927,8 @@ export class FarmScene {
           detail.material.blending = THREE.AdditiveBlending;
           const coop = type === "coop";
           const spill = coop
-            ? this.lightPool(group, x + .21, z + .78, 1.27, .90, "#ffc078")
-            : this.lightPool(group, x + .69, z - .08, 1.18, .82, "#f6b960");
+            ? this.lightPool(group, x, z, w * .83, h * .77, "#ffc078", pad)
+            : this.lightPool(group, x, z, w * .79, h * .80, "#f6b960", pad);
           materials.push(spill.material);
           const shimmer = coop ? undefined : addEffect(this.atlas.decoration("machine_sparkle"), 3, true);
           if (shimmer) shimmer.material.blending = THREE.AdditiveBlending;
@@ -1632,7 +1938,7 @@ export class FarmScene {
           const detail = this.effect(this.atlas.farmhouseLights(), group);
           detail.material.blending = THREE.AdditiveBlending;
           detail.renderOrder = 2;
-          const spill = this.lightPool(group, x - .33, z + 1.12, 2.25, 1.48, "#ffc078");
+          const spill = this.lightPool(group, x, z, w * .92, h * .82, "#ffc078", pad);
           const droplets = Array.from({ length: 9 }, () => {
             const smoke = this.effect(this.atlas.decoration("hearth_smoke"), group);
             smoke.material = smoke.material.clone();
@@ -1644,18 +1950,18 @@ export class FarmScene {
           animated.push({ figure, type: "farmhouse", x, z, phase, detail, droplets, spill });
         }
         if (isWorkshop(type) || type === "farm_stand") {
-          const output = isWorkshop(type) ? addEffect(this.atlas.workshopOutput(type), 1) : undefined;
+          const workshop = isWorkshop(type);
+          const output = workshop ? addEffect(this.atlas.workshopOutput(type), 3, true) : undefined;
+          const droplets = workshop ? Array.from({ length: 6 }, () =>
+            addEffect(this.atlas.decoration(type === "smokehouse" ? "hearth_smoke" : "workshop_steam"), 3, true)) : undefined;
           if (type === "smokehouse") {
-            const droplets = Array.from({ length: 6 }, () => addEffect(this.atlas.decoration("hearth_smoke"), 3, true));
             animated.push({ figure, type, x, z, phase, output, droplets });
           } else {
             const detail = addEffect(this.atlas.workshopLights(type), 2, true);
             detail.material.blending = THREE.AdditiveBlending;
-            const lampX = type === "farm_stand" ? x + .49 : x + .18;
-            const lampZ = type === "farm_stand" ? z + .15 : z + .72;
-            const spill = this.lightPool(group, lampX, lampZ, 1.32, .88, "#f6b960");
+            const spill = this.lightPool(group, x, z, w * .82, h * .76, "#f6b960", pad);
             materials.push(spill.material);
-            animated.push({ figure, type, x, z, phase, detail, spill, output });
+            animated.push({ figure, type, x, z, phase, detail, spill, output, droplets });
           }
         }
         if (type === "sprinkler") {
@@ -1679,11 +1985,14 @@ export class FarmScene {
     }
     if (group.children.length) this.figureRoot.add(group);
     for (const { shadow } of figures) if (shadow) materials.push(shadow.material);
-    return { key, group, animated, figures, materials, pond, gate };
+    return { key, group, animated, figures, materials, pond, gate, pad };
   }
 
   private removeTile({ group, materials }: TileArt) {
     group.removeFromParent();
+    for (const child of group.children) {
+      if (child instanceof THREE.Mesh && child.userData.foundation) child.geometry.dispose();
+    }
     for (const material of materials) material.dispose();
   }
 
@@ -1726,7 +2035,8 @@ export class FarmScene {
       }
       if (tile.ground === "soil") this.soilTiles.push(tile);
       if (tile.ground === "water") this.waterTiles.push(tile);
-      if (tile.ground === "water" && (tile.x + 2 * tile.z) % 3 !== 0 && waterIndex < 80) {
+      if (tile.ground === "water" && !tile.fish && (tile.x + 2 * tile.z) % 7 === 0 && waterIndex < 80
+        && DIRECTIONS.some(([dx, dz]) => getTile(state, tile.x + dx, tile.z + dz)?.ground !== "water")) {
         const x = tile.x + .29 + .43 * ((index * .418) % 1), z = tile.z + .31 + .35 * ((index * .659) % 1);
         let entry = this.pondRipples[waterIndex];
         if (!entry) {
@@ -1846,13 +2156,21 @@ export class FarmScene {
     const winter = state.clock.season === "winter";
     const now = Date.now();
     const motion = this.reducedMotion ? .35 : 1;
+    const crew = state.farmers?.length ? state.farmers : [state.player];
     for (const [index, { animated, figures, pond, gate }] of this.tileArt) {
       const tile = state.tiles[index];
       const structure = tile?.structure;
       const active = (structure?.activeUntil ?? 0) > now;
-      if (gate && tile?.structure?.type === "gate" && tile.structure.placedAt === gate.placedAt) {
-        const target = Number(Boolean(tile.structure.isOpen));
-        const eased = damp(this.gateAngles.get(index) ?? target, target, 10, dt);
+      const gateIsCurrent = gate && structure?.type === "gate" && structure.placedAt === gate.placedAt;
+      if (gateIsCurrent) {
+        const passing = (structure.passingOpenUntil ?? 0) > now || crew.some(farmer => {
+          const dx = farmer.x - (tile.x + .5);
+          const dz = farmer.z - (tile.z + .5);
+          return (farmer.moving && dx * dx + dz * dz <= 1.15 ** 2)
+            || (Math.floor(farmer.x) === tile.x && Math.floor(farmer.z) === tile.z);
+        });
+        const target = structure.isOpen ? 1 : passing ? (structure.passingSwingDir ?? 1) : 0;
+        const eased = damp(this.gateAngles.get(index) ?? 0, target, target ? 14 : 6.5, dt);
         const amount = Math.abs(eased - target) < .002 ? target : eased;
         this.gateAngles.set(index, amount);
         this.poseGate(gate, amount);
@@ -1864,7 +2182,19 @@ export class FarmScene {
       }
       for (const entry of animated) {
         const { figure, type, x, z, phase, detail, rotor, droplets, spill, output } = entry;
-        if (type === "foliage" || type === "giant") {
+        if ((type === "fine" || type === "heirloom") && detail) {
+          const heirloom = type === "heirloom";
+          const pulse = this.reducedMotion ? .65 : .55 + .45 * Math.sin(t * 2.8 + phase);
+          const size = heirloom ? .72 : .38;
+          detail.position.copy(figure.mesh.position)
+            .addScaledVector(this.cameraRight, heirloom ? .10 : .21)
+            .addScaledVector(this.cameraUp, figure.mesh.scale.y * .68)
+            .addScaledVector(this.cameraToward, .10);
+          detail.quaternion.copy(this.camera.quaternion);
+          detail.scale.set(size, size, 1);
+          detail.material.opacity = .45 + .48 * pulse;
+          detail.visible = true;
+        } else if (type === "foliage" || type === "giant") {
           const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44)
             * (.009 + wind * .055) * (type === "giant" ? .32 : 1);
           figure.mesh.quaternion.copy(this.camera.quaternion);
@@ -1883,7 +2213,13 @@ export class FarmScene {
           }
         } else if (type === "windmill" && rotor && droplets) {
           entry.angle = ((entry.angle ?? phase) + dt * motion * (.24 + wind * 1.7) * (active ? 2.4 : 1)) % TAU;
-          this.placeBillboard(rotor.mesh, x + .19, figure.mesh.position.y + 1.51, z + .19, 2.91, 2.91, entry.angle);
+          const span = WINDMILL_SPAN * figure.scale;
+          rotor.mesh.position.copy(figure.mesh.position)
+            .addScaledVector(this.cameraUp, WINDMILL_HUB * figure.scale)
+            .addScaledVector(this.cameraToward, .075);
+          rotor.mesh.quaternion.copy(this.camera.quaternion);
+          rotor.mesh.rotateZ(entry.angle);
+          rotor.mesh.scale.set(span, span, 1);
           for (const [i, puff] of droplets.entries()) {
             puff.visible = active;
             if (!active) continue;
@@ -1934,12 +2270,19 @@ export class FarmScene {
           if (output) {
             output.visible = structure?.batchState === "ready";
             if (output.visible) {
-              this.alignBuildingLight(figure, output);
+              const size = .68;
+              output.position.copy(figure.mesh.position)
+                .addScaledVector(this.cameraRight, type === "creamery" ? .46 : -.37)
+                .addScaledVector(this.cameraUp, .11 + (this.reducedMotion ? 0 : .044 * Math.sin(t * 2.8 + phase)))
+                .addScaledVector(this.cameraToward, .17);
+              output.quaternion.copy(this.camera.quaternion);
+              output.scale.set(size, size * .76, 1);
               output.material.color.copy(this.tint);
             }
           }
-          if (type === "smokehouse" && droplets) {
-            this.animateSmoke(figure, droplets, SMOKEHOUSE_FLUE, t, phase, wind, processing ? droplets.length : 0, .73);
+          if (isWorkshop(type) && droplets) {
+            this.animateSmoke(figure, droplets, WORKSHOP_FLUES[type], t, phase, wind,
+              processing ? droplets.length : 0, type === "creamery" ? .61 : .82);
           }
           if (detail && spill) {
             const night = THREE.MathUtils.smoothstep(this.nightAmount, winter ? .035 : .09, .62);
@@ -1994,7 +2337,9 @@ export class FarmScene {
           this.placeFigure(figure, x, z, .18 + Math.sin(t * 4.2 + phase) * .075, .09 * Math.sin(t * 2.3 + phase));
         }
       }
-      for (const figure of figures) this.updateShadow(figure);
+      for (const figure of figures) {
+        if (!gateIsCurrent || figure !== gate.leaf) this.updateShadow(figure);
+      }
     }
   }
 
@@ -2229,6 +2574,8 @@ export class FarmScene {
       let entry = this.farmers.get(id);
       const workKind = farmer.working && !farmer.ridingTractor
         ? (("workKind" in farmer ? farmer.workKind : undefined) ?? "till") : null;
+      const progress = "id" in farmer ? farmer.workProgress : undefined;
+      const duration = "id" in farmer ? (farmer.workDuration ?? 0) : 0;
       const previousWork = entry?.work;
       const remaining = farmer.workAnimTimer;
       // Capture the countdown on each new chore so shorter and longer jobs both finish their gesture.
@@ -2237,7 +2584,8 @@ export class FarmScene {
         duration: previousWork?.kind === workKind && remaining <= previousWork.remaining
           ? previousWork.duration : remaining,
       } : undefined;
-      let workPhase = work ? clamp(1 - remaining / work.duration, 0, 1) : (t * 1.45 + phase * .1) % 1;
+      let workPhase = workKind && progress !== undefined ? clamp(progress, 0, 1)
+        : work ? clamp(1 - remaining / work.duration, 0, 1) : (t * 1.45 + phase * .1) % 1;
       if (this.reducedMotion) workPhase = workKind === "build" || workKind === "till" ? .25 : .5;
 
       let pose: FarmerPose = "idle";
@@ -2270,6 +2618,18 @@ export class FarmScene {
       const stretch = motion ? 1 + motion.stretch * stroke : 1;
       this.placeFigure(figure, x, z, bob, roll, farmer.facing, stretch);
       this.updateShadow(figure);
+      if (farmer.working && duration >= .85 && progress !== undefined && progress > .02 && progress < .995) {
+        const ring = entry.workRing ??= this.makeWorkRing();
+        ring.visible = true;
+        ring.material.uniforms.uProgress.value = progress;
+        ring.position.copy(figure.mesh.position)
+          .addScaledVector(this.cameraRight, .4)
+          .addScaledVector(this.cameraUp, figure.mesh.scale.y * (1 - art.pivotY))
+          .addScaledVector(this.cameraToward, .12);
+        ring.quaternion.copy(this.camera.quaternion);
+      } else if (entry.workRing) {
+        entry.workRing.visible = false;
+      }
       if (carrying) {
         const cargoArt = carrying.kind === "workshop_input" || carrying.kind === "merchant_trade"
           || (carrying.kind === "harvest" && HARVEST_ITEMS[carrying.itemId].kind === "artisan" && carrying.itemId !== "flour")
@@ -2415,6 +2775,7 @@ export class FarmScene {
     if (clock.season === "winter") this.tint.lerp(this.winterTint, .28 * (1 - this.nightAmount));
     this.tint.lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse);
     for (const material of this.solidMaterials.values()) material.color.copy(this.tint);
+    for (const { pad } of this.tileArt.values()) pad?.material.color.copy(this.tint);
     const arcIndex = SUN_ARC.findIndex(frame => frame.at > time);
     const before = SUN_ARC[arcIndex - 1], after = SUN_ARC[arcIndex];
     const arc = THREE.MathUtils.smoothstep(time, before.at, after.at);
@@ -2427,7 +2788,7 @@ export class FarmScene {
     this.shadowLight.uShadowTint.value.copy(SHADOW_COLORS.daylight).lerp(SHADOW_COLORS.golden, golden)
       .lerp(SHADOW_COLORS.moon, this.nightAmount).lerp(SHADOW_COLORS.overcast, cloud * .77);
     this.shadowLight.uCastOpacity.value = lerp(.46, .18, this.nightAmount) * lerp(1, .19, cloud) + pulse * .07;
-    this.shadowLight.uContactOpacity.value = lerp(.48, .38, this.nightAmount) * lerp(1, .74, cloud);
+    this.shadowLight.uContactOpacity.value = lerp(clock.season === "winter" ? .57 : .48, .38, this.nightAmount) * lerp(1, .74, cloud);
     this.shadowLight.uPenumbra.value = .014 + this.nightAmount * .013 + cloud * .042;
     this.terrain.light(this.tint, this.sun, 1.45 * lerp(1, .30, this.nightAmount) * lerp(1, .25, cloud));
   }
@@ -2664,6 +3025,42 @@ export class FarmScene {
       && !(state.plans ?? []).some(plan => plan.x === tile.x && plan.z === tile.z && plan.kind === "stock_fish");
   }
 
+  private placementFootprint(state: FarmState, type: MachineryId, x: number, z: number,
+    frames: GroundMesh[], index: number, lift: number) {
+    const { w, h } = getStructureFootprint(type);
+    let valid = true;
+    for (const cell of getFootprintTiles(x, z, w, h)) {
+      const tile = getTile(state, cell.x, cell.z);
+      const allowed = Boolean(tile && state.unlockedParcels.includes(tile.parcelId) && tile.ground !== "water"
+        && !tile.crop && !tile.structure && (type !== "tractor" || (tile.enclosureId == null && tile.ground !== "soil")));
+      valid &&= allowed;
+      const edges = Number(cell.x === x) | (Number(cell.x === x + w - 1) << 1)
+        | (Number(cell.z === z) << 2) | (Number(cell.z === z + h - 1) << 3);
+      const art = this.atlas.placementCell(allowed, edges);
+      const frame = frames[index] ?? (frames[index] = this.makeGroundMark(art, lift, 4));
+      const anchor = tile?.structure ? resolveStructureAnchor(state, cell.x, cell.z) : null;
+      const pad = anchor ? this.tileArt.get(tileIndex(anchor.x, anchor.z))?.pad : undefined;
+      this.applyFoundation(frame, pad);
+      frame.renderOrder = lift > .05 ? 5 : 4;
+      this.placeGroundMark(frame, art, cell.x + .5, cell.z + .5, 1, 1, true);
+      index++;
+    }
+    return { w, h, valid, index };
+  }
+
+  private placeBuildingGhost(ghost: ArtMesh, type: MachineryId, x: number, z: number, w: number, h: number, valid: boolean) {
+    const art = this.atlas.placementBuilding(type);
+    const scale = buildingScale(type, w, h);
+    const centerX = x + w / 2, centerZ = z + h / 2;
+    ghost.material.map = art.texture;
+    ghost.material.color.set(valid ? "#ffebbe" : "#e28169");
+    ghost.material.opacity = valid ? .68 : .62;
+    ghost.geometry = this.geometry(art.pivotY);
+    const ground = w * h > 1 ? this.foundationHeight(x, z, w, h, type === "fishing_booth")
+      : this.terrain.height(centerX, centerZ);
+    this.placeBillboard(ghost, centerX, ground + .044, centerZ, art.pixelWidth * scale, art.pixelHeight * scale);
+  }
+
   private updatePlans(state: FarmState, plans: FarmPlan[], t: number) {
     let frameIndex = 0;
     let ghostIndex = 0;
@@ -2672,16 +3069,24 @@ export class FarmScene {
       const fish = kind === "stock_fish", machine = kind === "operate_machine";
       const tile = fish || machine ? getTile(state, x, z) : null;
       if ((fish && tile?.ground !== "water") || (machine && !tile?.structure)) continue;
-      const frameArt = this.atlas.planFrame(fish || machine || kind === "demolish" ? kind : "default");
-      let frame = this.planFrames[frameIndex++];
-      if (!frame) {
-        frame = this.makeGroundMark(frameArt, .041, 1);
-        this.planFrames.push(frame);
+      const placement = kind === "place_machinery" && plan.machineryId
+        ? this.placementFootprint(state, plan.machineryId, x, z, this.planFrames, frameIndex, .041) : null;
+      if (placement) frameIndex = placement.index;
+      else {
+        const frameArt = this.atlas.planFrame(fish || machine || kind === "demolish" ? kind : "default");
+        let frame = this.planFrames[frameIndex++];
+        if (!frame) {
+          frame = this.makeGroundMark(frameArt, .041, 1);
+          this.planFrames.push(frame);
+        }
+        const opacity = plan.kind !== "demolish" && plan.claimedByFarmerId
+          ? (this.reducedMotion ? .96 : .86 + .13 * Math.sin(t * 2.9 + x * .25 + z * .3))
+          : .94;
+        const anchor = resolveStructureAnchor(state, x, z);
+        this.applyFoundation(frame, anchor ? this.tileArt.get(tileIndex(anchor.x, anchor.z))?.pad : undefined);
+        frame.renderOrder = 1;
+        this.placeGroundMark(frame, frameArt, x + .5, z + .5, 1, opacity);
       }
-      const opacity = plan.kind !== "demolish" && plan.claimedByFarmerId
-        ? (this.reducedMotion ? .96 : .86 + .13 * Math.sin(t * 2.9 + x * .25 + z * .3))
-        : .94;
-      this.placeGroundMark(frame, frameArt, x + .5, z + .5, 1, opacity);
 
       const art = this.planGhostArt(plan);
       if (!art) continue;
@@ -2694,16 +3099,18 @@ export class FarmScene {
       }
       ghost.material.map = art.texture;
       ghost.geometry = this.geometry(art.pivotY);
-      const scale = plan.kind === "gate" ? .012 : plan.kind === "fence" ? .014
-        : plan.kind === "place_machinery" && plan.machineryId ? BUILDING_SCALE[plan.machineryId] ?? .018 : .018;
-      const centerX = x + .5, centerZ = z + .5;
+      const scale = plan.kind === "gate" ? .012 : plan.kind === "fence" ? .014 : .018;
+      const { w, h } = tile?.structure ? placedFootprint(tile.structure) : { w: 1, h: 1 };
+      const centerX = x + w / 2, centerZ = z + h / 2;
       const y = this.terrain.height(centerX, centerZ) + .05;
-      if (fish) {
+      if (placement && plan.machineryId) {
+        this.placeBuildingGhost(ghost, plan.machineryId, x, z, placement.w, placement.h, placement.valid);
+      } else if (fish) {
         this.fishBlueprint(ghost, art, centerX, centerZ, t, .055);
       } else if (machine && tile?.structure) {
         const machineType = tile.structure.type;
-        const height = machineType === "windmill" ? 2.63 : machineType === "warehouse" ? 2.85
-          : this.atlas.structure(machineType).pixelHeight * (BUILDING_SCALE[machineType] ?? .017);
+        const height = (machineType === "windmill" ? 128 : this.atlas.structure(machineType).pixelHeight)
+          * buildingScale(machineType, w, h);
         const pulse = .5 + .5 * Math.sin(t * 2.9 + x * .25 + z * .3);
         ghost.material.color.set("#ffdf96");
         ghost.material.opacity = .67 + .18 * pulse;
@@ -2721,6 +3128,7 @@ export class FarmScene {
 
   private updateSelection(state: FarmState, t: number) {
     this.selectionMark.visible = false;
+    this.applyFoundation(this.selectionMark);
     const target = this.options.selectedTarget;
     if (!target) return;
     const pulse = this.reducedMotion ? 0 : Math.sin(t * 4.1);
@@ -2734,7 +3142,15 @@ export class FarmScene {
     }
     if (target.kind === "building" || target.kind === "field") {
       if (getTile(state, target.x, target.z)) {
-        this.placeGroundMark(this.selectionMark, this.selectionFrameArt, target.x + .5, target.z + .5, 1.1, opacity);
+        const tile = target.kind === "building"
+          ? resolveStructureAnchor(state, target.x, target.z) : getTile(state, target.x, target.z);
+        const { w, h } = target.kind === "building" && tile?.structure ? placedFootprint(tile.structure) : { w: 1, h: 1 };
+        if (tile) {
+          this.placeGroundMark(this.selectionMark, this.selectionFrameArt, tile.x + w / 2, tile.z + h / 2, 1.1, opacity);
+          this.applyFoundation(this.selectionMark, this.tileArt.get(tileIndex(tile.x, tile.z))?.pad);
+          this.selectionMark.material.uniforms.uBounds.value.set(tile.x - .05, tile.z - .05, w + .1, h + .1);
+          this.placeGroundDecal(this.selectionMark, tile.x - .05, tile.z - .05, tile.x + w + .05, tile.z + h + .05);
+        }
       }
       return;
     }
@@ -2802,27 +3218,31 @@ export class FarmScene {
     const showingRange = paint?.crossedTile && paint.tool === tool && this.canPaint(tool);
     this.hoverMark.visible = Boolean(plot && !carriedId && !showingRange && (!stocking || plot.ground === "water"));
     this.ghost.visible = false;
+    let footprintCount = 0;
+    const placing = tool === "machinery" || tool === "building";
+    if (hover && !carriedId && placing && !this.options.isVisiting()) {
+      const type = this.options.getPlacementMachinery();
+      const footprint = this.placementFootprint(state, type, hover.x, hover.z, this.placementFrames, 0, .061);
+      footprintCount = footprint.index;
+      this.hoverMark.visible = false;
+      this.placeBuildingGhost(this.ghost, type, hover.x, hover.z, footprint.w, footprint.h, footprint.valid);
+    }
+    for (let i = footprintCount; i < this.placementFrames.length; i++) this.placementFrames[i].visible = false;
     if (plot && this.hoverMark.visible) {
       const x = plot.x + .5, z = plot.z + .5;
       this.hoverMark.material = this.effectMaterial(fishFrame ?? (tool === "none" ? this.inspectArt : this.hoverArt));
       this.layFlat(this.hoverMark, x, z, .98, .98, .053);
       const unlocked = state.unlockedParcels.includes(plot.parcelId);
-      const machinePlacement = tool === "machinery" || tool === "building";
       if (fishArt && !this.options.isVisiting() && this.canStockFish(state, plot)) {
         this.fishBlueprint(this.ghost, fishArt, x, z, t, .061);
-      } else if ((tool === "plant" || machinePlacement) && !this.options.isVisiting() && unlocked && !plot.crop && !plot.structure && plot.ground !== "water"
-        && !plans.some(plan => plan.x === plot.x && plan.z === plot.z && plan.kind === (tool === "plant" ? "plant" : "place_machinery"))) {
-        const machinery = machinePlacement ? this.options.getPlacementMachinery() : null;
-        const entry = machinery ? this.atlas.structure(machinery)
-          : plot.ground === "soil" ? this.atlas.crop(this.options.getCrop(), 0, 0) : null;
-        if (entry) {
-          this.ghost.material.map = entry.texture;
-          this.ghost.material.color.set("#fff");
-          this.ghost.material.opacity = .68;
-          this.ghost.geometry = this.geometry(entry.pivotY);
-          const scale = machinery ? BUILDING_SCALE[machinery] ?? .018 : .018;
-          this.placeBillboard(this.ghost, x, this.terrain.height(x, z) + .05, z, entry.pixelWidth * scale, entry.pixelHeight * scale);
-        }
+      } else if (tool === "plant" && !this.options.isVisiting() && unlocked && plot.ground === "soil" && !plot.crop && !plot.structure
+        && !plans.some(plan => plan.x === plot.x && plan.z === plot.z && plan.kind === "plant")) {
+        const entry = this.atlas.crop(this.options.getCrop(), 0, 0);
+        this.ghost.material.map = entry.texture;
+        this.ghost.material.color.set("#fff");
+        this.ghost.material.opacity = .68;
+        this.ghost.geometry = this.geometry(entry.pivotY);
+        this.placeBillboard(this.ghost, x, this.terrain.height(x, z) + .05, z, entry.pixelWidth * .018, entry.pixelHeight * .018);
       }
     }
 
@@ -2970,9 +3390,24 @@ export class FarmScene {
         return { tile: { x, z }, ...identity };
       }
     }
+    if ((this.options.getTool() === "none" || this.options.getTool() === "demolish") && !this.carriedAnimalId()) {
+      const surfaces = [...this.tileArt.values()].flatMap(({ group }) =>
+        group.children.filter(child => child.userData.buildingAnchor));
+      for (const surface of surfaces) surface.updateWorldMatrix(true, false);
+      for (const hit of this.raycaster.intersectObjects(surfaces, false)) {
+        if (ground && hit.distance > ground.distance + .06) break;
+        const anchor = hit.object.userData.buildingAnchor as TilePoint;
+        const type = getTile(state, anchor.x, anchor.z)?.structure?.type;
+        if (hit.object.userData.foundation || (type && this.hitAlpha(this.atlas.structure(type), hit.uv, 0))) {
+          return { tile: anchor };
+        }
+      }
+    }
     if (!ground) return null;
     const x = Math.floor(ground.point.x), z = Math.floor(ground.point.z);
-    return inBounds(x, z) && getTile(state, x, z) ? { tile: { x, z } } : null;
+    const tool = this.options.getTool();
+    const tile = tool === "none" || tool === "demolish" ? resolveStructureAnchor(state, x, z) : getTile(state, x, z);
+    return tile ? { tile: { x: tile.x, z: tile.z } } : null;
   }
 
   private carriedAnimalId() {
@@ -3265,7 +3700,7 @@ export class FarmScene {
     for (const visitor of this.visitors.values()) this.removeVisitor(visitor);
     this.visitors.clear();
     if (this.merchant) this.removeFigure(this.merchant);
-    for (const mesh of [...this.planFrames, ...this.planGhosts]) mesh.material.dispose();
+    for (const mesh of [...this.placementFrames, ...this.planFrames, ...this.planGhosts]) mesh.material.dispose();
     for (const { mesh } of this.flies) mesh.material.dispose();
     for (const mesh of [this.selectionMark, this.dropMark, this.carriedAnimal, this.carryShadow]) mesh.material.dispose();
     this.terrain.dispose();

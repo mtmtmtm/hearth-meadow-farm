@@ -188,6 +188,10 @@ export interface StructureInstance {
   placedAt: number;
   /** Gates can be opened/closed; open gate breaks pen enclosure */
   isOpen?: boolean;
+  /** Transient pass-through window (ms timestamp) while a farmer swings a closed gate open without breaking enclosure */
+  passingOpenUntil?: number;
+  /** Swing direction (+1 or -1) when a farmer pushes through a closed gate */
+  passingSwingDir?: 1 | -1;
   /** Fences can be loosened by severe storms, creating a gap */
   damaged?: boolean;
   variantSeed: number;
@@ -211,6 +215,16 @@ export interface StructureInstance {
   batchQty?: number;
   /** Quality of the artisan batch */
   batchQuality?: QualityTier;
+  /** True on secondary tiles of a multi-tile building; the anchor tile holds primary state */
+  isPart?: boolean;
+  /** Anchor tile X coordinate for secondary tiles of a multi-tile building */
+  anchorX?: number;
+  /** Anchor tile Z coordinate for secondary tiles of a multi-tile building */
+  anchorZ?: number;
+  /** Building footprint width along X in tiles (defaults to 1 on legacy saves) */
+  footprintW?: number;
+  /** Building footprint depth along Z in tiles (defaults to 1 on legacy saves) */
+  footprintH?: number;
 }
 
 export interface PestInstance {
@@ -375,6 +389,12 @@ export interface FarmerAgent {
   working: boolean;
   workAnimTimer: number;
   workKind?: FarmerWorkKind;
+  /** Seconds elapsed on the current chore while in reach of the target */
+  workElapsed?: number;
+  /** Total seconds required to finish the current chore (varies by task type, skill & tractor) */
+  workDuration?: number;
+  /** Normalized 0..1 progress on the current timed chore */
+  workProgress?: number;
   ridingTractor: boolean;
   activeTask: QueuedTask | null;
   path: Array<{ x: number; z: number }>;
@@ -727,6 +747,16 @@ export function inBounds(x: number, z: number): boolean {
 export function getTile(state: FarmState, x: number, z: number): FarmTile | null {
   if (!inBounds(x, z)) return null;
   return state.tiles[tileIndex(x, z)] ?? null;
+}
+
+/** Resolves any tile belonging to a multi-tile building back to its primary anchor tile. */
+export function resolveStructureAnchor(state: FarmState, x: number, z: number): FarmTile | null {
+  const tile = getTile(state, x, z);
+  if (!tile?.structure) return tile;
+  if (tile.structure.isPart && typeof tile.structure.anchorX === "number" && typeof tile.structure.anchorZ === "number") {
+    return getTile(state, tile.structure.anchorX, tile.structure.anchorZ) ?? tile;
+  }
+  return tile;
 }
 
 export function getParcelForCoord(x: number, z: number): ParcelId {

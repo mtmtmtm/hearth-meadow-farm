@@ -29,22 +29,29 @@ Pure black `#000000`, cold white `#FFFFFF`, and neon or oversaturated hues are b
 - Apply sparse, short cross-hatches to earth, stone, bark, and the undersides of eaves. Clip grain and marks to their material planes and follow the local slope. Leave open paper between marks so the focal silhouette stays legible at farm zoom.
 - Leave `textureGrain` enabled for base art. Its seeded, source-atop paper-tooth speckling stays inside the alpha silhouette. Keep local wear clustered in believable places and use `seededInk` for any variation. Turn grain off for transparent emission and similar effects.
 
-## Scale and architectural hierarchy
+## Scale, footprints, and architectural hierarchy
 
-Read the Farmhouse first, the Warehouse second, then the Animal House, Fishing Booth, and Windmill. Use facade mass and footprint to establish that hierarchy. Windmill sails can extend beyond the tower. Farmer and livestock stay below building eaves, and ordinary crops and props occupy the low foreground. Mature orchard trees are canopy-scale landmarks.
+Read the Farmhouse (`barn`) first, the Warehouse & Windmill second, then the artisan workshops, Animal House, Fishing Booth, and Farm Stand. Major buildings occupy real multi-tile footprints (`STRUCTURE_FOOTPRINTS` in `src/lib/catalog.ts`), centered at `(anchorX + w/2, anchorZ + h/2)` atop terrain-hugging foundation pads:
 
-| Asset | Logical canvas | World units per logical px | World plane width × height |
-| --- | --- | --- | --- |
-| Farmhouse (`barn`) | 230 × 195 | 0.023 | 5.29 × 4.49 |
-| Warehouse (`warehouse`) | 176 × 150 | 0.021 | 3.70 × 3.15 |
-| Animal House (`coop`) | 168 × 148 | 0.020 | 3.36 × 2.96 |
-| Fishing Booth (`fishing_booth`) | 160 × 142 | 0.020 | 3.20 × 2.84 |
-| Windmill (`windmill`) | 65 × 113 tower, separate 122 × 122 sails | 0.025 tower | 1.63 × 2.83 tower, 2.91 × 2.91 sails |
-| Farmer | 106 × 100 base poses | 0.0225 | 2.39 × 2.25 |
-| Livestock | Cow 105 × 59, sheep 78 × 54, birds 55 × 43 | 0.023, 0.022, 0.021 respectively | 2.42 × 1.36, 1.72 × 1.19, 1.16 × 0.90 |
-| Field crops | 42 × 42 early, 66 × 76 mature | 0.021, wheat 0.0192 | About 0.88 × 0.88 early, 1.39 × 1.60 mature |
+- **2×2 buildings (`w=2, h=2`):** Farmhouse (`barn`), Farm Warehouse (`warehouse`), Timber Windmill (`windmill`), Preserves Kitchen (`preserves_kitchen`), Stone Creamery (`creamery`) — grounded on continuous warm stone/cobble aprons with visible front lips on sloped terrain.
+- **2×1 buildings (`w=2, h=1`):** Animal House (`coop`), Alder Smokehouse (`smokehouse`), Fishing Booth (`fishing_booth`), Roadside Farm Stand (`farm_stand`) — grounded on matched timber decks/pilings or stone aprons.
+- **1×1 structures (`w=1, h=1`):** Equipment, pest guardians, fences, gates, lanterns, benches, wild trees, and rocks.
 
-These dimensions describe the padded plane. Judge actual height from the ink silhouette. A tile spans one world unit. Check upright building previews at the same scale as placed buildings.
+Give each artisan workshop a distinct roofline and unmistakable daytime batch tells:
+- **Stone Creamery (2×2):** low gambrel roof, whitewashed stone, round vent cupola, side cooling porch with churn & milk cans.
+- **Preserves Kitchen (2×2):** steep cottage gable, brick chimney, projecting bay window with jar shelf, front herb planter.
+- **Alder Smokehouse (2×1):** tall narrow cedar tower, hipped roof, louvered ridge smoke vent, stacked woodpile.
+- Idle workshops stay calm; simmering batches emit visible smoke/steam from their own flues; ready batches display bobbing porch goods (~0.65 scale) readable in bright daylight.
+
+Keep placement ghosts and queued building plans outlining every cell in the `w×h` footprint—light fill for valid open cells, rust diagonal hatching with an `×` for blocked cells—with the upright building ghost centered over the full diamond.
+
+## Terrain, soil, water, and HUD cohesion
+
+- Keep meadow ground saturation slightly restrained (~10–14% calmer) so foreground crops, farmers, livestock, companions, and swinging gates read cleanly across all four seasons, including winter snow.
+- Carry dirt path washes and tilled soil furrows continuously across adjacent tiles, clustering grass tufts and pebbles along path shoulders, fence bases, and building pad lips.
+- Differentiate **Rich soil** (dark crumbly loam with warm specks) from **Tired soil** (dusty cracked warm-greyish earth, clearly distinct from dirt paths) and show ripe **Fine** (cream glints) and **Heirloom** (warm wheat-gold halo) crop quality cues directly in the beds.
+- Shade connected pond tiles by distance from shore (pale jade shallows, deeper jade-teal interior, broken foam & reeds only on exposed banks).
+- Align 2D HUD surfaces (`src/app/globals.css`) and thumbnails (`src/renderer/styleBPreviews.ts`) to the same bible paper (`#FFE6B4` / `#FFEBBC`), subtle paper-tooth grain, warm cast shadow ellipses on a shared ground baseline, footprint-scaled preview framing, and shared isometric `FootprintStamp` badges.
 
 ## Lighting, shadows, and night glow
 

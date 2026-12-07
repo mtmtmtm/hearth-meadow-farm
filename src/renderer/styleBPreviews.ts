@@ -1,7 +1,8 @@
 "use client";
 
+import { getStructureFootprint } from "@/lib/catalog";
 import type { AnimalSpecies, CompanionSpecies, CropId, FishSpecies, HarvestItemId, MachineryId } from "@/lib/types";
-import { StyleBAtlas, type StyleBSprite } from "./styleBAtlas";
+import { StyleBAtlas, WINDMILL_HUB, WINDMILL_SPAN, type StyleBSprite } from "./styleBAtlas";
 
 export type ShopPreviewKey =
   | { kind: "crop"; id: CropId }
@@ -14,7 +15,8 @@ export type ShopPreviewKey =
   | { kind: "farmer"; accentColor: string };
 
 const SIZE = 96;
-const PADDING = 9;
+const BASELINE = SIZE - 13;
+let previewAtlas: StyleBAtlas | undefined;
 const previewUrls = new Map<string, string>();
 
 function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
@@ -38,26 +40,7 @@ function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
   }
 }
 
-function windmillCanvas(atlas: StyleBAtlas, tower: StyleBSprite): HTMLCanvasElement {
-  const base = tower.texture.image as HTMLCanvasElement;
-  const sails = atlas.decoration("windmill_sails").texture.image as HTMLCanvasElement;
-  const density = base.width / tower.pixelWidth;
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 144 * density;
-  const context = canvas.getContext("2d");
-  if (!context) return base;
-
-  const center = canvas.width / 2;
-  const ground = 138 * density;
-  context.drawImage(base, center - base.width / 2, ground - base.height * (1 - tower.pivotY));
-  context.translate(center, ground - 71 * density);
-  context.rotate(Math.PI / 6);
-  const span = sails.width * .95;
-  context.drawImage(sails, -span / 2, -span / 2, span, span);
-  return canvas;
-}
-
-function sourceCanvas(atlas: StyleBAtlas, key: ShopPreviewKey): HTMLCanvasElement {
+function previewSprite(atlas: StyleBAtlas, key: ShopPreviewKey): StyleBSprite {
   let sprite: StyleBSprite;
   switch (key.kind) {
     case "crop":
@@ -74,7 +57,6 @@ function sourceCanvas(atlas: StyleBAtlas, key: ShopPreviewKey): HTMLCanvasElemen
       break;
     case "machinery":
       sprite = atlas.structure(key.id, false);
-      if (key.id === "windmill") return windmillCanvas(atlas, sprite);
       break;
     case "harvest":
       sprite = harvestSprite(atlas, key.id);
@@ -86,7 +68,7 @@ function sourceCanvas(atlas: StyleBAtlas, key: ShopPreviewKey): HTMLCanvasElemen
       sprite = atlas.farmer("idle", key.accentColor);
       break;
   }
-  return sprite.texture.image as HTMLCanvasElement;
+  return sprite;
 }
 
 function inkBounds(canvas: HTMLCanvasElement) {
@@ -120,20 +102,40 @@ export function getStyleBPreviewUrl(key: ShopPreviewKey): string | null {
   const context = canvas.getContext("2d");
   if (!context) return null;
 
-  const atlas = new StyleBAtlas();
-  try {
-    const source = sourceCanvas(atlas, key);
-    const bounds = inkBounds(source);
-    if (!bounds) return null;
-    const scale = (SIZE - PADDING * 2) / Math.max(bounds.width, bounds.height);
+  const atlas = previewAtlas ??= new StyleBAtlas();
+  const sprite = previewSprite(atlas, key);
+  const source = sprite.texture.image as HTMLCanvasElement;
+  const footprint = key.kind === "machinery" ? getStructureFootprint(key.id) : { w: 1, h: 1 };
+  const area = footprint.w * footprint.h;
+  const windmill = key.kind === "machinery" && key.id === "windmill";
+  const bounds = inkBounds(windmill ? atlas.placementBuilding("windmill").texture.image as HTMLCanvasElement : source);
+  if (!bounds) return null;
+  const limit = area >= 4 ? 76 : area === 2 ? 70 : 63;
+  const scale = limit / Math.max(bounds.width, bounds.height);
+  const shadowWidth = Math.min(limit * .49, Math.max(area >= 4 ? 29 : area === 2 ? 24 : 11, bounds.width * scale * .46));
+  context.fillStyle = "#51362B3D";
+  context.beginPath();
+  context.ellipse(SIZE / 2, BASELINE + 1, shadowWidth, area >= 4 ? 6 : area === 2 ? 5 : 4, 0, 0, Math.PI * 2);
+  context.fill();
+  context.imageSmoothingQuality = "low";
+
+  if (windmill) {
+    const logicalScale = scale * source.width / sprite.pixelWidth;
+    const width = sprite.pixelWidth * logicalScale, height = sprite.pixelHeight * logicalScale;
+    context.drawImage(source, (SIZE - width) / 2, BASELINE - height * (1 - sprite.pivotY), width, height);
+    const sails = atlas.decoration("windmill_sails").texture.image as HTMLCanvasElement;
+    const span = WINDMILL_SPAN * logicalScale;
+    context.save();
+    context.translate(SIZE / 2, BASELINE - WINDMILL_HUB * logicalScale);
+    context.rotate(Math.PI / 6);
+    context.drawImage(sails, -span / 2, -span / 2, span, span);
+    context.restore();
+  } else {
     const width = bounds.width * scale, height = bounds.height * scale;
-    context.imageSmoothingQuality = "high";
     context.drawImage(source, bounds.left, bounds.top, bounds.width, bounds.height,
-      (SIZE - width) / 2, (SIZE - height) / 2, width, height);
-    const url = canvas.toDataURL("image/png");
-    previewUrls.set(cacheKey, url);
-    return url;
-  } finally {
-    atlas.dispose();
+      (SIZE - width) / 2, BASELINE - height, width, height);
   }
+  const url = canvas.toDataURL("image/png");
+  previewUrls.set(cacheKey, url);
+  return url;
 }

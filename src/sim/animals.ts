@@ -7,7 +7,7 @@ import type {
   StructureInstance,
   StructureType,
 } from "../lib/types";
-import { getTile, tileIndex, WORLD_SIZE } from "../lib/types";
+import { getTile, resolveStructureAnchor, tileIndex, WORLD_SIZE } from "../lib/types";
 import {
   ANIMAL_CATALOG,
   ANIMAL_NAMES,
@@ -16,7 +16,7 @@ import {
   BABY_LABELS,
   MACHINERY_CATALOG,
 } from "../lib/catalog";
-import { DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
+import { buildingFootprintTiles, DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
 import { isWorldEventActive } from "./events";
 import { clamp, createRng, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
@@ -137,10 +137,16 @@ export function coopAccepts(s: StructureInstance | null | undefined, species: An
   return coopSpecies(s).includes(species);
 }
 
-/** Does a building at (x,z) border tiles of pen `enclosureId` (its wall is part of that pen)? */
+/**
+ * Does the building at (x,z) border tiles of pen `enclosureId` (its wall is part
+ * of that pen)? Multi-tile buildings are checked along their whole footprint.
+ */
 export function bordersPen(state: FarmState, x: number, z: number, enclosureId: number): boolean {
-  for (const [dx, dz] of DIRS4) {
-    if (getTile(state, x + dx, z + dz)?.enclosureId === enclosureId) return true;
+  const cells = getTile(state, x, z)?.structure ? buildingFootprintTiles(state, x, z) : [{ x, z }];
+  for (const c of cells) {
+    for (const [dx, dz] of DIRS4) {
+      if (getTile(state, c.x + dx, c.z + dz)?.enclosureId === enclosureId) return true;
+    }
   }
   return false;
 }
@@ -158,8 +164,11 @@ export function findMatchingCoop(state: FarmState, species: AnimalSpecies, fromX
   let barnD = Infinity;
   for (const t of state.tiles) {
     const s = t?.structure;
-    if (!s || (s.type !== "coop" && s.type !== "barn")) continue;
-    const d = Math.hypot(t.x + 0.5 - fromX, t.z + 0.5 - fromZ);
+    // Anchor tiles only: they hold the assignment, and each building is listed once.
+    if (!s || s.isPart || (s.type !== "coop" && s.type !== "barn")) continue;
+    // Distance to the nearest tile of the building's footprint.
+    let d = Infinity;
+    for (const c of buildingFootprintTiles(state, t.x, t.z)) d = Math.min(d, Math.hypot(c.x + 0.5 - fromX, c.z + 0.5 - fromZ));
     if (s.type === "barn") {
       if (d < barnD) [barn, barnD] = [t, d];
       continue;
@@ -843,8 +852,10 @@ export function tickAnimals(
   const structures = collectStructures(state);
   const shelters = [...(structures.get("coop") ?? []), ...(structures.get("barn") ?? [])];
   const coops: CoopRef[] = [];
+  // Every footprint tile is listed (animals home to whichever side is nearest);
+  // the species assignment always comes from the building's anchor.
   for (const [x, z] of structures.get("coop") ?? []) {
-    coops.push({ x, z, species: coopSpecies(getTile(state, x, z)?.structure) });
+    coops.push({ x, z, species: coopSpecies(resolveStructureAnchor(state, x, z)?.structure) });
   }
   const troughs: TroughRef[] = [];
   for (const [x, z] of structures.get("trough") ?? []) {
@@ -1160,15 +1171,21 @@ export function herdingDestination(state: FarmState, a: AnimalInstance): { x: nu
   const coop = findMatchingCoop(state, a.species, a.x, a.z);
   if (!coop) return { x: a.x, z: a.z, coop: null };
   const loose: AnimalInstance = { ...a, enclosureId: null };
+  const s = coop.structure;
+  const w = Math.max(1, s?.footprintW ?? 1);
+  const h = Math.max(1, s?.footprintH ?? 1);
   let best: { t: FarmTile; score: number } | null = null;
+  // Rings around the building's full w×h footprint.
   for (let r = 1; r <= 5 && !best; r++) {
-    for (let dz = -r; dz <= r; dz++) {
-      for (let dx = -r; dx <= r; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
-        const t = getTile(state, coop.x + dx, coop.z + dz);
+    for (let z = coop.z - r; z <= coop.z + h - 1 + r; z++) {
+      for (let x = coop.x - r; x <= coop.x + w - 1 + r; x++) {
+        const ddx = x < coop.x ? coop.x - x : x > coop.x + w - 1 ? x - (coop.x + w - 1) : 0;
+        const ddz = z < coop.z ? coop.z - z : z > coop.z + h - 1 ? z - (coop.z + h - 1) : 0;
+        if (Math.max(ddx, ddz) !== r) continue;
+        const t = getTile(state, x, z);
         if (!t || t.ground === "water" || t.enclosureId !== null) continue;
         if (!canAnimalOccupy(state, loose, t.x, t.z)) continue;
-        const score = Math.hypot(dx, dz) + 0.1 * Math.hypot(t.x + 0.5 - a.x, t.z + 0.5 - a.z);
+        const score = Math.hypot(ddx, ddz) + 0.1 * Math.hypot(t.x + 0.5 - a.x, t.z + 0.5 - a.z);
         if (!best || score < best.score) best = { t, score };
       }
     }
@@ -1189,10 +1206,12 @@ export function settleHerdedAnimal(state: FarmState, a: AnimalInstance): boolean
   let pen: FarmTile | null = null;
   if (coop) {
     const penIds = new Set<number>();
-    for (let dz = -1; dz <= 1; dz++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const n = getTile(state, coop.x + dx, coop.z + dz);
-        if (n && n.enclosureId !== null && !isAnimalBarrier(n)) penIds.add(n.enclosureId);
+    for (const c of buildingFootprintTiles(state, coop.x, coop.z)) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const n = getTile(state, c.x + dx, c.z + dz);
+          if (n && n.enclosureId !== null && !isAnimalBarrier(n)) penIds.add(n.enclosureId);
+        }
       }
     }
     if (penIds.size > 0) {

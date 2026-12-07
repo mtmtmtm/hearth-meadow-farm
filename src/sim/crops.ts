@@ -10,7 +10,7 @@ import type {
   StructureType,
 } from "../lib/types";
 import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
-import { getTile } from "../lib/types";
+import { getTile, resolveStructureAnchor } from "../lib/types";
 import { clamp, createRng, currentSeason, hash01, hash32, isNightTime, isRainy, pushFarmEvent } from "./weather";
 import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
 import { crewSkill, hasScrapbook } from "./progression";
@@ -46,7 +46,22 @@ const LEAFY_CROPS: ReadonlySet<CropId> = new Set<CropId>([
 
 type Point = readonly [number, number];
 
-/** Collect positions of each structure type within unlocked land. */
+/**
+ * The structure holding a building's live state: the anchor for secondary
+ * tiles of a multi-tile building, otherwise the tile's own structure.
+ */
+export function liveStructureOf(state: FarmState, t: FarmTile): StructureInstance | null {
+  const s = t.structure;
+  if (!s?.isPart) return s;
+  return resolveStructureAnchor(state, t.x, t.z)?.structure ?? s;
+}
+
+/**
+ * Collect positions of each structure type within unlocked land. Every tile of
+ * a multi-tile building is listed so radius auras reach out from its whole
+ * footprint; use these only for boolean "within range" checks, never to count
+ * buildings (see `countBuildings`).
+ */
 export function collectStructures(state: FarmState): Map<StructureType, Point[]> {
   const unlocked = new Set(state.unlockedParcels);
   const out = new Map<StructureType, Point[]>();
@@ -60,6 +75,16 @@ export function collectStructures(state: FarmState): Map<StructureType, Point[]>
     list.push([t.x, t.z]);
   }
   return out;
+}
+
+/** Number of placed buildings of `type` on unlocked land (anchor tiles only, so a 2×2 counts once). */
+export function countBuildings(state: FarmState, type: StructureType): number {
+  const unlocked = new Set(state.unlockedParcels);
+  let n = 0;
+  for (const t of state.tiles) {
+    if (t.structure?.type === type && !t.structure.isPart && unlocked.has(t.parcelId)) n++;
+  }
+  return n;
 }
 
 /** Square (Chebyshev) radius check — a radius of 2 covers a 5×5 patch. */
@@ -106,10 +131,13 @@ interface MachineContext {
 function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: Set<string>): MachineContext {
   const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map() };
   for (const t of state.tiles) {
-    const s = t.structure;
-    if (!s || !unlocked.has(t.parcelId)) continue;
-    switch (s.type) {
+    const own = t.structure;
+    if (!own || !unlocked.has(t.parcelId)) continue;
+    // Secondary tiles of a multi-tile building read (never mutate) their anchor's live state.
+    const s = liveStructureOf(state, t) ?? own;
+    switch (own.type) {
       case "sprinkler": {
+        if (own.isPart) break;
         const charge = Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
         s.charge = charge;
         if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
@@ -290,9 +318,10 @@ function buildEnvironmentContext(state: FarmState, nowMs: number): CropEnvironme
     pastureAnimals: collectPastureAnimals(state),
   };
   for (const t of state.tiles) {
-    const s = t.structure;
-    if (!s || !unlocked.has(t.parcelId)) continue;
-    if (s.type === "sprinkler") {
+    const own = t.structure;
+    if (!own || !unlocked.has(t.parcelId)) continue;
+    const s = liveStructureOf(state, t) ?? own;
+    if (s.type === "sprinkler" && !own.isPart) {
       const charge = typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE;
       if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
       else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
@@ -433,7 +462,8 @@ export function tickCropsAndFlora(
   const clock = state.clock;
   const unlocked = new Set(state.unlockedParcels);
   const structures = collectStructures(state);
-  const windmills = structures.get("windmill");
+  // Coins are earned per windmill building (anchor tiles), never per footprint tile.
+  const windmillCount = countBuildings(state, "windmill");
   const machines = prepareMachines(state, dt, nowMs, unlocked);
   const boosted = machines.boostedGuardians;
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0xc0ffee));
@@ -553,8 +583,8 @@ export function tickCropsAndFlora(
   }
 
   // ---- Windmill artisan milling coins ----
-  if (windmills && windmills.length > 0) {
-    for (let i = 0; i < windmills.length; i++) {
+  if (windmillCount > 0) {
+    for (let i = 0; i < windmillCount; i++) {
       const expected = (dt / 120) * (0.5 + clock.windStrength); // ~30 coins/hour
       let coins = Math.floor(expected);
       if (rng() < expected - coins) coins++;

@@ -31,6 +31,7 @@ const { getTile } = typesMod;
 
 const T0 = Date.UTC(2026, 11, 7, 17, 0, 0);
 let passed = 0;
+const failures: string[] = [];
 
 function test(name: string, fn: () => void): void {
   try {
@@ -39,12 +40,24 @@ function test(name: string, fn: () => void): void {
     console.log(`  ✓ ${name}`);
   } catch (err) {
     console.error(`  ✗ ${name}`);
-    throw err;
+    console.error(`      ${err instanceof Error ? err.message.split("\n").join("\n      ") : String(err)}`);
+    failures.push(name);
   }
 }
 
 function act(state: FarmState, action: PlayerAction, nowMs = T0) {
   return applyPlayerAction(state, action, nowMs);
+}
+
+/** First anchor tile where a `type` building's whole footprint is free (optionally filtered). */
+function siteFor(
+  state: FarmState,
+  type: Parameters<typeof engine.canPlaceStructureAt>[3],
+  filter: (t: FarmState["tiles"][number]) => boolean = () => true
+): FarmState["tiles"][number] {
+  const t = state.tiles.find((n) => filter(n) && engine.canPlaceStructureAt(state, n.x, n.z, type));
+  assert.ok(t, `found an open site for ${type}`);
+  return t;
 }
 
 function runFor(state: FarmState, seconds: number, startMs: number, dt = 0.1): number {
@@ -117,7 +130,7 @@ test("starter homestead layout", () => {
 test("closed starter pen encloses all 5 animals", () => {
   const s = createInitialFarmState(T0);
   assert.ok(s.enclosure.closedPenCount >= 1);
-  assert.equal(s.enclosure.totalPenTiles, 15, "4x4 interior minus the coop");
+  assert.equal(s.enclosure.totalPenTiles, 14, "4x4 interior minus the 2×1 coop");
   assert.deepEqual(s.animals.map((a) => a.name).sort(), ["Clover", "Ginger", "Pippin", "Puddle", "Woolly"]);
   assert.deepEqual(s.animals.map((a) => a.species).sort(), ["chicken", "cow", "duck", "sheep", "sheep"]);
   for (const a of s.animals) {
@@ -277,8 +290,8 @@ test("very long absence is capped at 72h and stays stable", () => {
   const s = createInitialFarmState(T0);
   s.coins = 5000;
   act(s, { type: "buy_machinery", machineryId: "windmill" });
-  // (15,11) is the starter Warehouse now; the windmill goes beside it.
-  assert.ok(act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" }).ok);
+  // (14..15,10..11) is the starter 2×2 Warehouse now; the 2×2 windmill goes just west of it (12..13, 11..12).
+  assert.ok(act(s, { type: "place_machinery", x: 12, z: 11, machineryId: "windmill" }).ok);
   act(s, { type: "buy_machinery", machineryId: "trough" });
   act(s, { type: "place_machinery", x: 21, z: 17, machineryId: "trough" });
   const coins = s.coins;
@@ -1246,10 +1259,15 @@ test("Warehouse: animal barrier, buildable, old saves gain one, demolish packs i
   s.coins = 1000;
   assert.ok(act(s, { type: "buy_machinery", machineryId: "warehouse" }).ok);
   assert.ok(act(s, { type: "place_machinery", x: 12, z: 24, machineryId: "warehouse" }).ok);
-  assert.equal(s.tiles.filter((t) => t.structure?.type === "warehouse").length, 2);
+  const anchors = (st: FarmState) => st.tiles.filter((t) => t.structure?.type === "warehouse" && !t.structure.isPart);
+  assert.equal(anchors(s).length, 2, "two Warehouses (anchor tiles)");
+  assert.equal(s.tiles.filter((t) => t.structure?.type === "warehouse").length, 8, "each 2×2 Warehouse covers 4 tiles");
 
+  const clearStarterWarehouse = (st: FarmState) => {
+    for (const [x, z] of [[14, 10], [15, 10], [14, 11], [15, 11]]) getTile(st, x, z)!.structure = null;
+  };
   const old = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
-  getTile(old, 15, 11)!.structure = null;
+  clearStarterWarehouse(old);
   const inv = old.inventory as unknown as Record<string, unknown>;
   delete inv.feed;
   delete inv.fishFry;
@@ -1258,6 +1276,8 @@ test("Warehouse: animal barrier, buildable, old saves gain one, demolish packs i
   delete (old.inventory.machinery as Partial<FarmState["inventory"]["machinery"]>).warehouse;
   delete (old.market.multipliers as Partial<FarmState["market"]["multipliers"]>).koi;
   ensureFarmStateUpgraded(old);
+  assert.equal(getTile(old, 14, 10)!.structure?.type, "warehouse");
+  assert.equal(getTile(old, 14, 10)!.structure?.footprintW, 2, "restored as a full 2×2 at the starter anchor");
   assert.equal(getTile(old, 15, 11)!.structure?.type, "warehouse");
   assert.equal(old.inventory.feed, 18);
   assert.deepEqual(old.inventory.fishFry, { carp: 0, trout: 0, koi: 0 });
@@ -1266,22 +1286,44 @@ test("Warehouse: animal barrier, buildable, old saves gain one, demolish packs i
   assert.equal(old.inventory.machinery.warehouse, 0);
   assert.equal(old.market.multipliers.koi, 1);
   ensureFarmStateUpgraded(old);
-  assert.equal(old.tiles.filter((t) => t.structure?.type === "warehouse").length, 1, "idempotent");
+  assert.equal(anchors(old).length, 1, "idempotent");
 
+  // An old save with a rock on the starter spot gets a full 2×2 Warehouse nearby.
   const blocked = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
+  clearStarterWarehouse(blocked);
   getTile(blocked, 15, 11)!.structure = { type: "rock", placedAt: T0, variantSeed: 0.5 };
   ensureFarmStateUpgraded(blocked);
-  const spot = blocked.tiles.find((t) => t.structure?.type === "warehouse")!;
+  const spot = anchors(blocked)[0];
   assert.ok(spot, "placed nearby instead");
   assert.equal(spot.parcelId, "homestead");
-  assert.ok(Math.max(Math.abs(spot.x - 15), Math.abs(spot.z - 11)) <= 2, `at ${spot.x},${spot.z}`);
+  assert.equal(spot.structure!.footprintW, 2);
+  assert.equal(getTile(blocked, 15, 11)!.structure!.type, "rock", "the rock is untouched");
+  assert.ok(Math.max(Math.abs(spot.x - 14), Math.abs(spot.z - 10)) <= 3, `at ${spot.x},${spot.z}`);
+  for (const t of blocked.tiles) if (t.structure?.isPart && t.structure.type === "warehouse") {
+    assert.deepEqual([t.structure.anchorX, t.structure.anchorZ], [spot.x, spot.z]);
+  }
 
+  // A homestead too crowded for any 2×2 site falls back to a legacy 1×1 Warehouse.
+  const crowded = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
+  clearStarterWarehouse(crowded);
+  for (const t of crowded.tiles) {
+    if (t.parcelId !== "homestead" || t.structure || t.crop || t.ground === "water" || t.enclosureId !== null) continue;
+    if (t.x === 16 && t.z === 10) continue;
+    t.structure = { type: "rock", placedAt: T0, variantSeed: 0.5 };
+  }
+  ensureFarmStateUpgraded(crowded);
+  const tiny = getTile(crowded, 16, 10)!.structure!;
+  assert.equal(tiny.type, "warehouse");
+  assert.deepEqual([tiny.footprintW, tiny.footprintH], [1, 1]);
+  assert.equal(crowded.tiles.filter((t) => t.structure?.type === "warehouse").length, 1);
+
+  // Demolishing a secondary tile clears the whole 2×2 Warehouse and refunds it once.
   const d = createInitialFarmState(T0);
   assert.ok(act(d, { type: "demolish", x: 15, z: 11 }).ok);
   assert.equal(d.inventory.machinery.warehouse, 1);
   tickSimulation(d, 0.1, T0 + 100);
   assert.equal(d.tiles.some((t) => t.structure?.type === "warehouse"), false, "not auto-respawned while in storage");
-  assert.ok(act(d, { type: "place_machinery", x: 15, z: 11, machineryId: "warehouse" }).ok);
+  assert.ok(act(d, { type: "place_machinery", x: 14, z: 10, machineryId: "warehouse" }).ok);
 });
 
 /* ---------------------------------------------------------------- */
@@ -1332,8 +1374,8 @@ test("windmill grinds carried wheat into 2 Artisan Flour for the Warehouse", () 
   s.coins = 1000;
   const f = rowan(s);
   act(s, { type: "buy_machinery", machineryId: "windmill" });
-  assert.ok(act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" }).ok);
-  const mill = getTile(s, 14, 11)!.structure!;
+  assert.ok(act(s, { type: "place_machinery", x: 12, z: 11, machineryId: "windmill" }).ok);
+  const mill = getTile(s, 12, 11)!.structure!;
   assert.equal(act(s, { type: "pickup_wheat_for_mill", farmerId: ROWAN }).ok, false, "no wheat yet");
   s.inventory.harvest.wheat = 2;
   const pick = act(s, { type: "pickup_wheat_for_mill", farmerId: ROWAN });
@@ -1341,7 +1383,7 @@ test("windmill grinds carried wheat into 2 Artisan Flour for the Warehouse", () 
   assert.equal(pick.sound, "plant");
   assert.equal(s.inventory.harvest.wheat, 1);
   assert.deepEqual(f.carrying, { kind: "wheat_to_mill", quantity: 1 });
-  const op = act(s, { type: "operate_machine", x: 14, z: 11, farmerId: ROWAN });
+  const op = act(s, { type: "operate_machine", x: 12, z: 11, farmerId: ROWAN });
   assert.ok(op.ok, op.message);
   assert.equal(op.sound, "harvest");
   assert.deepEqual(f.carrying, { kind: "harvest", itemId: "flour", quantity: 2 });
@@ -1350,10 +1392,10 @@ test("windmill grinds carried wheat into 2 Artisan Flour for the Warehouse", () 
   assert.equal(mill.lastOperatedAt, T0);
   assert.ok(act(s, { type: "deposit_warehouse", farmerId: ROWAN }).ok);
   assert.equal(s.inventory.harvest.flour, 2);
-  assert.ok(act(s, { type: "operate_machine", x: 14, z: 11 }).ok, "direct milling uses stored wheat");
+  assert.ok(act(s, { type: "operate_machine", x: 12, z: 11 }).ok, "direct milling uses stored wheat");
   assert.equal(s.inventory.harvest.wheat, 0);
   assert.equal(s.inventory.harvest.flour, 4);
-  const tune = act(s, { type: "operate_machine", x: 14, z: 11, farmerId: ROWAN });
+  const tune = act(s, { type: "operate_machine", x: 12, z: 11, farmerId: ROWAN });
   assert.ok(tune.ok);
   assert.match(tune.message ?? "", /\+35%/);
   assert.equal(s.inventory.harvest.flour, 4);
@@ -1365,7 +1407,7 @@ test("windmill growth aura: +25% passive, +35% while tended", () => {
   const s = createInitialFarmState(T0);
   s.coins = 1000;
   act(s, { type: "buy_machinery", machineryId: "windmill" });
-  act(s, { type: "place_machinery", x: 14, z: 11, machineryId: "windmill" });
+  act(s, { type: "place_machinery", x: 12, z: 11, machineryId: "windmill" });
   const near = getTile(s, 13, 16)!; // within 6
   act(s, { type: "till", x: 12, z: 24 });
   const far = getTile(s, 12, 24)!; // 13 away
@@ -1375,7 +1417,7 @@ test("windmill growth aura: +25% passive, +35% while tended", () => {
   tickSimulation(s, 1, T0 + 1000);
   assert.ok(Math.abs(near.crop!.growth / far.crop!.growth - 1.25) < 0.01, `passive ${near.crop!.growth / far.crop!.growth}`);
   near.crop!.growth = far.crop!.growth = 0;
-  act(s, { type: "operate_machine", x: 14, z: 11 }, T0 + 1000);
+  act(s, { type: "operate_machine", x: 12, z: 11 }, T0 + 1000);
   tickSimulation(s, 1, T0 + 2000);
   assert.ok(Math.abs(near.crop!.growth / far.crop!.growth - 1.35) < 0.01, `active ${near.crop!.growth / far.crop!.growth}`);
 });
@@ -1462,7 +1504,7 @@ test("add_plans: stock_fish only on open pond water, operate_machine only on mac
       { kind: "stock_fish", x: 12, z: 24, fishSpecies: "carp" }, // dry land
       { kind: "stock_fish", x: 30, z: 17, fishSpecies: "carp" }, // locked creek
       { kind: "operate_machine", x: 16, z: 15 }, // lantern
-      { kind: "operate_machine", x: 15, z: 11 }, // warehouse
+      { kind: "operate_machine", x: 15, z: 11 }, // warehouse (2×2 part tile → plan targets its anchor 14,10)
       { kind: "operate_machine", x: 19, z: 17 }, // fence
       { kind: "operate_machine", x: 12, z: 24 }, // grass
       { kind: "water", x: 21, z: 22 }, // pond: still rejected for other kinds
@@ -1471,7 +1513,7 @@ test("add_plans: stock_fish only on open pond water, operate_machine only on mac
   assert.ok(r.ok, r.message);
   assert.deepEqual(
     s.plans.map((p) => `${p.kind}@${p.x},${p.z}`).sort(),
-    ["operate_machine@15,11", "operate_machine@16,15", "stock_fish@23,24"]
+    ["operate_machine@14,10", "operate_machine@16,15", "stock_fish@23,24"]
   );
   assert.equal(s.plans.find((p) => p.kind === "stock_fish")!.fishSpecies, "carp");
 });
@@ -1572,7 +1614,10 @@ test("move_animal: drop an escaped animal back into the pen; refuse fences, buil
 
 test("set_coop_species: dedupes/validates, allows empty, only on an Animal House", () => {
   const s = createInitialFarmState(T0);
-  const coop = getTile(s, 23, 16)!.structure!;
+  // The 2×1 starter house is anchored at (22,16); (23,16) is its secondary tile and
+  // every set_coop_species below clicks that secondary tile.
+  const coop = getTile(s, 22, 16)!.structure!;
+  assert.equal(getTile(s, 23, 16)!.structure!.isPart, true);
   assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"], "starter coop welcomes all");
 
   const r = act(s, { type: "set_coop_species", x: 23, z: 16, species: ["duck", "chicken", "duck"] });
@@ -1628,7 +1673,7 @@ test("Animal Houses route new animals: ducks to the duck pen, cows to the cow pe
   const cowHome = engine.findMatchingCoop(s, "cow", 21.5, 18.5)!;
   assert.deepEqual([cowHome.x, cowHome.z], [14, 21], "cows home to the cow house even from the starter pen");
   const duckHome = engine.findMatchingCoop(s, "duck", 12.5, 21.5)!;
-  assert.deepEqual([duckHome.x, duckHome.z], [23, 16]);
+  assert.deepEqual([duckHome.x, duckHome.z], [22, 16], "the 2×1 starter house's anchor");
   const sheepHome = engine.findMatchingCoop(s, "sheep", 12.5, 21.5)!;
   assert.deepEqual([sheepHome.x, sheepHome.z], [14, 21], "unassigned species fall back to the nearest house");
 
@@ -1704,7 +1749,15 @@ test("computeCropEnvironment: rich organic plot outpaces dry bare soil (>2.2×)"
     (n) => n.parcelId === "golden_valley" && isOpenLand(n) && Math.max(Math.abs(n.x - rich.x), Math.abs(n.z - rich.z)) === 1
   );
   neighbors[0].wildflower = 0.9; // pollinator meadow
-  const millSite = neighbors[1] ?? s.tiles.find((n) => n.parcelId === "golden_valley" && isOpenLand(n) && n !== neighbors[0] && Math.max(Math.abs(n.x - rich.x), Math.abs(n.z - rich.z)) <= 4)!;
+  // The 2×2 windmill needs a clear footprint near the plot that leaves the pollinator meadow alone.
+  const millSite = siteFor(
+    s,
+    "windmill",
+    (n) =>
+      n.parcelId === "golden_valley" &&
+      Math.max(Math.abs(n.x - rich.x), Math.abs(n.z - rich.z)) <= 4 &&
+      !(neighbors[0].x - n.x >= 0 && neighbors[0].x - n.x <= 1 && neighbors[0].z - n.z >= 0 && neighbors[0].z - n.z <= 1)
+  );
   assert.ok(act(s, { type: "place_machinery", x: millSite.x, z: millSite.z, machineryId: "windmill" }).ok, "windmill built");
 
   // Dry plot: bare homestead land away from ponds, with the meadow around it mown flat.
@@ -1776,9 +1829,10 @@ test("computeCropEnvironment: sprinkler, weather, ladybugs, operated windmill & 
   assert.ok(base().factors.includes("Sprinkler Mist"));
   assert.ok(act(s, { type: "place_machinery", x: spots[1].x, z: spots[1].z, machineryId: "ladybug_box" }).ok);
   assert.ok(base().factors.includes("Ladybug Soil"));
-  assert.ok(act(s, { type: "place_machinery", x: spots[2].x, z: spots[2].z, machineryId: "windmill" }).ok);
+  const mill = siteFor(s, "windmill", (n) => n.parcelId === "homestead" && Math.max(Math.abs(n.x - t.x), Math.abs(n.z - t.z)) <= 3);
+  assert.ok(act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" }).ok);
   assert.ok(base().factors.includes("Windmill Breeze"));
-  act(s, { type: "operate_machine", x: spots[2].x, z: spots[2].z }, T0 + 1000);
+  act(s, { type: "operate_machine", x: mill.x, z: mill.z }, T0 + 1000);
   const tuned = base();
   assert.ok(tuned.factors.includes("Windmill Breeze+") && !tuned.factors.includes("Windmill Breeze"));
   assert.ok(Math.abs(tuned.multiplier - 1.35 * 1.18 * 1.1 * 1.35) < 1e-9, `tuned ${tuned.multiplier}`);
@@ -1915,7 +1969,8 @@ console.log("\nDirect building & tractor fence rule");
 test("place_machinery: spends owned stock first, else builds directly with coins", () => {
   const s = createInitialFarmState(T0);
   s.coins = 1000;
-  const open = s.tiles.filter((t) => t.parcelId === "homestead" && isOpenLand(t) && t.enclosureId === null);
+  const home = (t: Tile) => t.parcelId === "homestead" && t.enclosureId === null;
+  const open: Tile[] = [siteFor(s, "fishing_booth", home)];
   assert.equal(s.inventory.machinery.fishing_booth, 0);
   const direct = act(s, { type: "place_machinery", x: open[0].x, z: open[0].z, machineryId: "fishing_booth" });
   assert.ok(direct.ok, direct.message);
@@ -1925,6 +1980,7 @@ test("place_machinery: spends owned stock first, else builds directly with coins
   assert.equal(getTile(s, open[0].x, open[0].z)!.structure!.type, "fishing_booth");
 
   // Owned stock is used before coins.
+  open.push(siteFor(s, "windmill", home));
   assert.ok(act(s, { type: "buy_machinery", machineryId: "windmill" }).ok);
   const coins = s.coins;
   const owned = act(s, { type: "place_machinery", x: open[1].x, z: open[1].z, machineryId: "windmill" });
@@ -1934,6 +1990,7 @@ test("place_machinery: spends owned stock first, else builds directly with coins
   assert.equal(s.inventory.machinery.windmill, 0);
 
   // Too poor and nothing owned: clean failure, nothing built.
+  open.push(siteFor(s, "warehouse", home));
   s.coins = 50;
   const poor = act(s, { type: "place_machinery", x: open[2].x, z: open[2].z, machineryId: "warehouse" });
   assert.equal(poor.ok, false);
@@ -1942,6 +1999,7 @@ test("place_machinery: spends owned stock first, else builds directly with coins
   assert.equal(s.coins, 50);
 
   // Animal House built straight from the bar gets its default residents.
+  open.push(siteFor(s, "coop", home));
   s.coins = 500;
   assert.ok(act(s, { type: "place_machinery", x: open[3].x, z: open[3].z, machineryId: "coop" }).ok);
   assert.ok(Array.isArray(getTile(s, open[3].x, open[3].z)!.structure!.assignedSpecies));
@@ -3158,4 +3216,317 @@ test("long offline catch-up with every A+B+C system stays sane", () => {
   assertSane(s);
 });
 
+/* ---------------------------------------------------------------- */
+console.log("\nMulti-tile building footprints");
+const { resolveStructureAnchor } = typesMod;
+
+/** Tiles holding a `type` structure (anchor + parts). */
+function cellsOf(state: FarmState, type: string): string[] {
+  return state.tiles.filter((t) => t.structure?.type === type).map((t) => `${t.x},${t.z}`).sort();
+}
+
+test("starter barn (2×2), Warehouse (2×2) & Animal House (2×1) footprints resolve to their anchors", () => {
+  const s = createInitialFarmState(T0);
+  const expectFootprint = (type: string, ax: number, az: number, w: number, h: number) => {
+    const anchor = getTile(s, ax, az)!;
+    assert.equal(anchor.structure!.type, type);
+    assert.equal(anchor.structure!.isPart, undefined, `${type} anchor is not a part`);
+    assert.deepEqual([anchor.structure!.footprintW, anchor.structure!.footprintH], [w, h]);
+    const cells: string[] = [];
+    for (let dz = 0; dz < h; dz++) {
+      for (let dx = 0; dx < w; dx++) {
+        cells.push(`${ax + dx},${az + dz}`);
+        if (dx === 0 && dz === 0) continue;
+        const part = getTile(s, ax + dx, az + dz)!;
+        assert.equal(part.structure!.type, type);
+        assert.equal(part.structure!.isPart, true);
+        assert.deepEqual([part.structure!.anchorX, part.structure!.anchorZ], [ax, az]);
+        assert.deepEqual([part.structure!.footprintW, part.structure!.footprintH], [w, h]);
+        assert.equal(resolveStructureAnchor(s, ax + dx, az + dz), anchor, `${type} part resolves to anchor`);
+      }
+    }
+    assert.deepEqual(cellsOf(s, type), cells.sort(), `${type} covers exactly its footprint`);
+  };
+  expectFootprint("barn", 17, 10, 2, 2);
+  expectFootprint("warehouse", 14, 10, 2, 2);
+  expectFootprint("coop", 22, 16, 2, 1);
+  assert.equal(getTile(s, 23, 16)!.structure!.assignedSpecies, undefined, "parts carry no house state");
+  // The footpath meets the barn's south door; a 1-tile breezeway separates Warehouse and Barn.
+  assert.equal(getTile(s, 17, 12)!.ground, "path");
+  assert.equal(getTile(s, 16, 10)!.structure, null);
+  assert.equal(getTile(s, 16, 11)!.structure, null);
+  assert.equal(s.enclosure.openGaps.length, 0, "the breezeway is not a fence gap");
+  assert.ok(engine.STARTER_WAREHOUSE.x === 14 && engine.STARTER_WAREHOUSE.z === 10);
+  // Garden & apple tree untouched.
+  assert.equal(getTile(s, 11, 11)!.crop!.id, "apple_tree");
+  for (let x = 11; x <= 14; x++) assert.equal(getTile(s, x, 13)!.structure, null);
+});
+
+test("place_machinery stamps every footprint cell; any blocked cell rejects the whole building", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const free = (t: Tile) => t.parcelId === "homestead" && t.enclosureId === null;
+  const mill = siteFor(s, "windmill", free);
+  const r = act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" });
+  assert.ok(r.ok, r.message);
+  assert.deepEqual(cellsOf(s, "windmill"), [`${mill.x},${mill.z}`, `${mill.x + 1},${mill.z}`, `${mill.x},${mill.z + 1}`, `${mill.x + 1},${mill.z + 1}`].sort());
+  assert.equal(getTile(s, mill.x + 1, mill.z + 1)!.structure!.isPart, true);
+
+  const smoke = siteFor(s, "smokehouse", free);
+  assert.ok(act(s, { type: "place_machinery", x: smoke.x, z: smoke.z, machineryId: "smokehouse" }).ok);
+  assert.deepEqual(cellsOf(s, "smokehouse"), [`${smoke.x},${smoke.z}`, `${smoke.x + 1},${smoke.z}`].sort());
+  assert.equal(getTile(s, smoke.x, smoke.z)!.structure!.batchState, "idle", "anchor holds the workshop state");
+  assert.equal(getTile(s, smoke.x + 1, smoke.z)!.structure!.batchState, undefined);
+
+  const coins = s.coins;
+  const reject = (x: number, z: number, why: string, pattern: RegExp) => {
+    const before = JSON.stringify(s.tiles.map((t) => t.structure));
+    const res = act(s, { type: "place_machinery", x, z, machineryId: "windmill" });
+    assert.equal(res.ok, false, why);
+    assert.match(res.message ?? "", pattern, `${why}: ${res.message}`);
+    assert.equal(engine.canPlaceStructureAt(s, x, z, "windmill"), false, why);
+    assert.equal(JSON.stringify(s.tiles.map((t) => t.structure)), before, `${why}: nothing stamped`);
+    assert.equal(s.coins, coins, `${why}: nothing spent`);
+  };
+  reject(20, 21, "one cell is pond water", /pond/);
+  reject(16, 9, "one cell is the barn", /clear 2×2 site/);
+  reject(13, 12, "one cell has a crop", /crop/);
+  reject(26, 12, "one cell is on a locked parcel", /isn't unlocked/);
+  reject(mill.x + 1, mill.z + 1, "overlapping another windmill", /clear 2×2 site/);
+  assert.equal(engine.canPlaceStructureAt(s, 35, 12, "windmill"), false, "off the map edge");
+});
+
+test("add_plans: building plans need a clear footprint and may not overlap queued buildings", () => {
+  const s = createInitialFarmState(T0);
+  const free = (t: Tile) => t.parcelId === "homestead" && t.enclosureId === null;
+  const a = siteFor(s, "windmill", free);
+  const r = act(s, {
+    type: "add_plans",
+    plans: [
+      { kind: "place_machinery", x: a.x, z: a.z, machineryId: "windmill" },
+      { kind: "place_machinery", x: a.x + 1, z: a.z + 1, machineryId: "creamery" }, // overlaps the queued windmill
+      { kind: "place_machinery", x: a.x - 1, z: a.z, machineryId: "smokehouse" }, // overlaps at (a.x, a.z)
+      { kind: "place_machinery", x: 16, z: 9, machineryId: "windmill" }, // barn in the way
+      { kind: "place_machinery", x: 20, z: 21, machineryId: "windmill" }, // pond in the way
+    ],
+  });
+  assert.ok(r.ok, r.message);
+  assert.deepEqual(s.plans.map((p) => `${p.machineryId}@${p.x},${p.z}`), [`windmill@${a.x},${a.z}`]);
+  // Re-planning the same anchor simply replaces that plan.
+  assert.ok(act(s, { type: "add_plans", plans: [{ kind: "place_machinery", x: a.x, z: a.z, machineryId: "creamery" }] }).ok);
+  assert.deepEqual(s.plans.map((p) => `${p.machineryId}@${p.x},${p.z}`), [`creamery@${a.x},${a.z}`]);
+  // Demolish plans on a secondary tile target the building's anchor.
+  assert.ok(act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 15, z: 11 }] }).ok);
+  assert.ok(s.plans.some((p) => p.kind === "demolish" && p.x === 14 && p.z === 10));
+  assert.equal(act(s, { type: "add_plans", plans: [{ kind: "demolish", x: 18, z: 11 }] }).ok, false, "barn part is protected");
+});
+
+test("clicking a secondary tile operates / assigns the anchor", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const mill = siteFor(s, "windmill", (t) => t.parcelId === "homestead" && t.enclosureId === null);
+  act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" });
+  const op = act(s, { type: "operate_machine", x: mill.x + 1, z: mill.z + 1 }, T0 + 500);
+  assert.ok(op.ok, op.message);
+  const anchor = getTile(s, mill.x, mill.z)!.structure!;
+  assert.equal(anchor.activeUntil, T0 + 500 + 120_000, "anchor windmill was tuned");
+  assert.equal(getTile(s, mill.x + 1, mill.z + 1)!.structure!.activeUntil, undefined, "part stays stateless");
+  assert.ok(act(s, { type: "auto_interact", x: mill.x + 1, z: mill.z }, T0 + 900).ok, "auto_interact on a part works too");
+
+  // Warehouse deposit via any tile of the 2×2.
+  rowan(s).carrying = { kind: "harvest", itemId: "turnip", quantity: 2 };
+  const before = s.inventory.harvest.turnip;
+  assert.ok(act(s, { type: "operate_machine", x: 15, z: 11, farmerId: ROWAN }).ok);
+  assert.equal(s.inventory.harvest.turnip, before + 2);
+
+  // Species assignment through the coop's east (secondary) tile.
+  assert.ok(act(s, { type: "set_coop_species", x: 23, z: 16, species: ["duck"] }).ok);
+  assert.deepEqual(getTile(s, 22, 16)!.structure!.assignedSpecies, ["duck"]);
+  assert.equal(getTile(s, 23, 16)!.structure!.assignedSpecies, undefined);
+
+  // Artisan workshop: deliver + collect through a part tile.
+  const creamery = siteFor(s, "creamery", (t) => t.parcelId === "homestead" && t.enclosureId === null);
+  assert.ok(act(s, { type: "place_machinery", x: creamery.x, z: creamery.z, machineryId: "creamery" }).ok);
+  s.inventory.harvest.milk = 1;
+  assert.ok(act(s, { type: "pickup_workshop_input", farmerId: ROWAN, targetType: "creamery", itemId: "milk" }).ok);
+  const del = act(s, { type: "deliver_workshop_input", x: creamery.x + 1, z: creamery.z + 1, farmerId: ROWAN });
+  assert.ok(del.ok, del.message);
+  const cs = getTile(s, creamery.x, creamery.z)!.structure!;
+  assert.equal(cs.batchState, "processing");
+  cs.batchProgress = 1;
+  cs.batchState = "ready";
+  const col = act(s, { type: "collect_workshop_output", x: creamery.x, z: creamery.z + 1, farmerId: ROWAN });
+  assert.ok(col.ok, col.message);
+  assert.equal(cs.batchState, "idle");
+});
+
+test("demolishing any secondary tile clears the whole footprint and refunds once", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const free = (t: Tile) => t.parcelId === "homestead" && t.enclosureId === null;
+  const mill = siteFor(s, "windmill", free);
+  act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" });
+  const coins = s.coins;
+  const d = act(s, { type: "demolish", x: mill.x + 1, z: mill.z + 1 });
+  assert.ok(d.ok, d.message);
+  assert.deepEqual(cellsOf(s, "windmill"), []);
+  assert.equal(s.inventory.machinery.windmill, 1, "refunded exactly once");
+  assert.equal(s.coins, coins);
+
+  const smoke = siteFor(s, "smokehouse", free);
+  act(s, { type: "place_machinery", x: smoke.x, z: smoke.z, machineryId: "smokehouse" });
+  assert.ok(act(s, { type: "remove_structure", x: smoke.x + 1, z: smoke.z }).ok);
+  assert.deepEqual(cellsOf(s, "smokehouse"), []);
+  assert.equal(s.inventory.machinery.smokehouse, 1);
+
+  // Barn (any tile) and the last Animal House (any tile) stay put.
+  assert.equal(act(s, { type: "demolish", x: 18, z: 11 }).ok, false);
+  assert.equal(act(s, { type: "demolish", x: 23, z: 16 }).ok, false);
+  assert.deepEqual(cellsOf(s, "barn").length, 4);
+  assert.deepEqual(cellsOf(s, "coop"), ["22,16", "23,16"]);
+
+  // A second 2×1 Animal House counts as ONE more house: the starter one becomes demolishable, then the last is protected again.
+  const house = siteFor(s, "coop", free);
+  assert.ok(act(s, { type: "place_machinery", x: house.x, z: house.z, machineryId: "coop" }).ok);
+  assert.ok(act(s, { type: "demolish", x: 23, z: 16 }).ok, "two houses: starter one can go");
+  assert.deepEqual(cellsOf(s, "coop"), [`${house.x},${house.z}`, `${house.x + 1},${house.z}`].sort());
+  assert.equal(act(s, { type: "demolish", x: house.x + 1, z: house.z }).ok, false, "a 2×1 house counts once — it is the last one");
+
+  // Two Warehouses (8 tiles) count as two; demolishing one via a part tile leaves the other whole.
+  const wh = siteFor(s, "warehouse", free);
+  assert.ok(act(s, { type: "place_machinery", x: wh.x, z: wh.z, machineryId: "warehouse" }).ok);
+  assert.equal(cellsOf(s, "warehouse").length, 8);
+  assert.ok(act(s, { type: "demolish", x: 15, z: 10 }).ok);
+  assert.equal(cellsOf(s, "warehouse").length, 4);
+  assert.equal(s.inventory.machinery.warehouse, 1);
+});
+
+test("multi-tile windmills & workshops never double-tick or double-count", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const free = (t: Tile) => t.parcelId === "homestead" && t.enclosureId === null;
+  const mill = siteFor(s, "windmill", free);
+  act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" });
+  assert.equal(cellsOf(s, "windmill").length, 4);
+  assert.equal(cropsMod.countBuildings(s, "windmill"), 1, "one windmill building");
+
+  // Windmill coin income: identical to a legacy 1×1 windmill under the same seed.
+  const legacy = JSON.parse(JSON.stringify(s)) as FarmState;
+  for (const t of legacy.tiles) if (t.structure?.type === "windmill" && t.structure.isPart) t.structure = null;
+  Object.assign(getTile(legacy, mill.x, mill.z)!.structure!, { footprintW: 1, footprintH: 1 });
+  const big = cropsMod.tickCropsAndFlora(s, 600, T0 + 600_000);
+  const small = cropsMod.tickCropsAndFlora(legacy, 600, T0 + 600_000);
+  assert.ok(big.coinsFromWindmill > 0);
+  assert.equal(big.coinsFromWindmill, small.coinsFromWindmill, "2×2 windmill earns like one windmill");
+
+  // Artisan batch advances once per tick.
+  const cr = siteFor(s, "creamery", free);
+  act(s, { type: "place_machinery", x: cr.x, z: cr.z, machineryId: "creamery" });
+  const anchor = getTile(s, cr.x, cr.z)!.structure!;
+  anchor.batchState = "processing";
+  anchor.batchProgress = 0;
+  // Even a part tile carrying stray batch fields (e.g. from a bad import) must not tick.
+  Object.assign(getTile(s, cr.x + 1, cr.z)!.structure!, { batchState: "processing", batchProgress: 0 });
+  const twin = JSON.parse(JSON.stringify(s)) as FarmState;
+  for (const t of twin.tiles) if (t.structure?.type === "creamery" && t.structure.isPart) t.structure = null;
+  progressionMod.tickWorkshops(s, 5, T0);
+  progressionMod.tickWorkshops(twin, 5, T0);
+  const p = anchor.batchProgress!;
+  assert.ok(p > 0 && p < 1);
+  assert.equal(p, getTile(twin, cr.x, cr.z)!.structure!.batchProgress, "same progress as a single-tile creamery");
+  assert.equal(getTile(s, cr.x + 1, cr.z)!.structure!.batchProgress, 0, "part never ticks");
+
+  // The farm stand & Animal House lookups return each building once, by anchor.
+  const home = engine.findMatchingCoop(s, "duck", 23.9, 17.2)!;
+  assert.deepEqual([home.x, home.z], [22, 16]);
+});
+
+test("multi-tile building walls seal a pen along their full length", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  // Fence ring 10..14 × 19..23 with a 2-tile hole on the north wall at (11..12, 19).
+  for (let z = 19; z <= 23; z++) {
+    for (let x = 10; x <= 14; x++) {
+      const edge = x === 10 || x === 14 || z === 19 || z === 23;
+      if (!edge || (z === 19 && (x === 11 || x === 12))) continue;
+      assert.ok(act(s, { type: "place_fence", x, z }).ok, `fence ${x},${z}`);
+    }
+  }
+  assert.equal(getTile(s, 12, 21)!.enclosureId, null, "open before the smokehouse");
+  const r = act(s, { type: "place_machinery", x: 11, z: 19, machineryId: "smokehouse" });
+  assert.ok(r.ok, r.message);
+  assert.match(r.message ?? "", /Built|placed/);
+  assert.ok(getTile(s, 12, 21)!.enclosureId !== null, "2×1 smokehouse seals the 2-tile gap");
+  // An animal dropped inside the pen stays enclosed; a part tile is a solid barrier.
+  const animal = s.animals[0];
+  assert.ok(act(s, { type: "move_animal", animalId: animal.id, x: 12.5, z: 21.5 }).ok);
+  assert.ok(animal.enclosed);
+  assert.equal(engine.canAnimalOccupy(s, animal, 12, 19), false, "part tile is a wall");
+  // Taking it down through the part tile re-opens the pen.
+  assert.ok(act(s, { type: "demolish", x: 12, z: 19 }).ok);
+  assert.equal(getTile(s, 12, 21)!.enclosureId, null);
+});
+
+test("legacy 1×1 saves grow buildings into free footprints and keep tightly packed ones 1×1", () => {
+  const base = createInitialFarmState(T0);
+  const legacy = JSON.parse(JSON.stringify(base)) as FarmState;
+  // Rebuild the pre-footprint layout: every building a single tile, coop at (23,16), path from (17,11).
+  for (const t of legacy.tiles) {
+    if (t.structure?.isPart) t.structure = null;
+    if (t.structure) {
+      delete t.structure.footprintW;
+      delete t.structure.footprintH;
+    }
+  }
+  const coopState = getTile(legacy, 22, 16)!.structure!;
+  getTile(legacy, 22, 16)!.structure = null;
+  getTile(legacy, 23, 16)!.structure = coopState; // (24,16) is a pen fence → no room for 2×1
+  const wh = getTile(legacy, 14, 10)!.structure!;
+  getTile(legacy, 14, 10)!.structure = null;
+  getTile(legacy, 15, 11)!.structure = wh;
+  getTile(legacy, 17, 11)!.ground = "path";
+  // A windmill packed beside a rock stays 1×1; one with room grows to 2×2.
+  getTile(legacy, 10, 20)!.structure = { type: "windmill", placedAt: T0, variantSeed: 0.3 };
+  getTile(legacy, 11, 20)!.structure = { type: "rock", placedAt: T0, variantSeed: 0.4 };
+  getTile(legacy, 10, 23)!.structure = { type: "windmill", placedAt: T0, variantSeed: 0.6 };
+  const fenceBefore = JSON.stringify(getTile(legacy, 24, 16)!.structure);
+
+  ensureFarmStateUpgraded(legacy);
+
+  const barn = getTile(legacy, 17, 10)!.structure!;
+  assert.deepEqual([barn.footprintW, barn.footprintH], [2, 2], "barn grew into free tiles");
+  for (const [x, z] of [[18, 10], [17, 11], [18, 11]]) {
+    const p = getTile(legacy, x, z)!.structure!;
+    assert.equal(p.type, "barn");
+    assert.deepEqual([p.isPart, p.anchorX, p.anchorZ], [true, 17, 10]);
+  }
+  const house = getTile(legacy, 23, 16)!.structure!;
+  assert.deepEqual([house.footprintW, house.footprintH], [1, 1], "boxed-in coop stays 1×1");
+  assert.equal(JSON.stringify(getTile(legacy, 24, 16)!.structure), fenceBefore, "the fence is untouched");
+  assert.deepEqual([...house.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"]);
+  const w = getTile(legacy, 15, 11)!.structure!;
+  assert.deepEqual([w.footprintW, w.footprintH], [2, 2], "legacy Warehouse grew to 2×2");
+  assert.equal(getTile(legacy, 16, 12)!.structure!.isPart, true);
+  assert.equal(legacy.tiles.filter((t) => t.structure?.type === "warehouse" && !t.structure.isPart).length, 1, "no extra Warehouse spawned");
+  const packed = getTile(legacy, 10, 20)!.structure!;
+  assert.deepEqual([packed.footprintW, packed.footprintH], [1, 1]);
+  assert.equal(getTile(legacy, 11, 20)!.structure!.type, "rock", "rock preserved");
+  assert.equal(getTile(legacy, 10, 21)!.structure, null, "nothing stamped around a packed building");
+  const roomy = getTile(legacy, 10, 23)!.structure!;
+  assert.deepEqual([roomy.footprintW, roomy.footprintH], [2, 2]);
+  assert.equal(cropsMod.countBuildings(legacy, "windmill"), 2);
+
+  // Idempotent: a second upgrade changes nothing.
+  const snap = JSON.stringify(legacy.tiles);
+  ensureFarmStateUpgraded(legacy);
+  assert.equal(JSON.stringify(legacy.tiles), snap);
+  // The legacy coop still works from its single tile.
+  assert.ok(act(legacy, { type: "set_coop_species", x: 23, z: 16, species: ["cow"] }).ok);
+  assertSane(legacy);
+});
+
+if (failures.length > 0) {
+  console.error(`\n${failures.length} check(s) failed (${passed} passed):\n  - ${failures.join("\n  - ")}\n`);
+  process.exit(1);
+}
 console.log(`\nAll ${passed} checks passed ✔\n`);

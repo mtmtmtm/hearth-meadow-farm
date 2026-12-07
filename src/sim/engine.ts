@@ -19,7 +19,7 @@ import type {
   StructureType,
   WelcomeBackSummary,
 } from "../lib/types";
-import { getParcelForCoord, getTile, tileIndex, WORLD_SIZE } from "../lib/types";
+import { getParcelForCoord, getTile, resolveStructureAnchor, tileIndex, WORLD_SIZE } from "../lib/types";
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
@@ -35,7 +35,9 @@ import {
   FARM_EVENTS_CATALOG,
   FENCE_REPAIR_COST,
   GATE_COST,
+  getFootprintTiles,
   getNextFarmerHireCost,
+  getStructureFootprint,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
   MACHINERY_CATALOG,
@@ -159,7 +161,7 @@ function rollMarket(seed: number, epochMs: number): { multipliers: Record<Harves
 }
 
 const STARTER_PATH: Array<[number, number]> = [
-  [17, 11], [17, 12], [17, 13], [17, 14], [17, 15], [17, 16], [17, 17], [17, 18], [17, 19],
+  [17, 12], [17, 13], [17, 14], [17, 15], [17, 16], [17, 17], [17, 18], [17, 19],
   [17, 20], [18, 20], [18, 21], [19, 21], [20, 21], [21, 21],
   // Little spur curving to the garden beds
   [16, 14], [15, 14], [15, 15],
@@ -296,7 +298,7 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
   }
   for (const t of Array.isArray(state.tiles) ? state.tiles : []) {
     const st = t?.structure;
-    if (st?.type === "coop" && !Array.isArray(st.assignedSpecies)) st.assignedSpecies = [...DEFAULT_COOP_SPECIES];
+    if (st?.type === "coop" && !st.isPart && !Array.isArray(st.assignedSpecies)) st.assignedSpecies = [...DEFAULT_COOP_SPECIES];
     // Living soil: older saves start every non-water tile at the default fertility.
     if (t && t.ground !== "water" && (typeof t.fertility !== "number" || !Number.isFinite(t.fertility))) t.fertility = DEFAULT_FERTILITY;
   }
@@ -320,14 +322,15 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     if (!market.multipliers || typeof market.multipliers !== "object") market.multipliers = emptyRecord(HARVEST_ITEM_IDS, 1);
     for (const id of HARVEST_ITEM_IDS) if (typeof market.multipliers[id] !== "number") market.multipliers[id] = 1;
   }
+  migrateLegacyFootprints(state);
   ensureWarehouse(state);
   if (state.inventory && state.market && state.stats) {
     ensureProgressionState(state, state.lastSimulatedAt ?? state.createdAt ?? 0);
   }
 }
 
-/** Starter Warehouse spot (just south-west of the barn, by the garden). */
-export const STARTER_WAREHOUSE = { x: 15, z: 11 } as const;
+/** Starter Warehouse anchor (2×2 just west of the barn, north of the garden). */
+export const STARTER_WAREHOUSE = { x: 14, z: 10 } as const;
 /** Starter Hay & Water Trough inside the starter pen. */
 export const STARTER_TROUGH = { x: 20, z: 16 } as const;
 
@@ -340,37 +343,179 @@ function isOpenWarehouseSite(state: FarmState, t: FarmTile | null): t is FarmTil
 
 /**
  * Old saves predate the Warehouse: give them one at the starter spot (or the
- * nearest open homestead tile). Skipped when a Warehouse is already placed or
- * packed away in storage, so demolishing one never respawns it.
+ * nearest open homestead site). A full 2×2 site is preferred; when the
+ * homestead is too crowded a legacy 1×1 Warehouse is placed instead. Skipped
+ * when a Warehouse is already placed or packed away in storage, so
+ * demolishing one never respawns it.
  */
 function ensureWarehouse(state: FarmState): void {
   if (!Array.isArray(state.tiles) || state.tiles.length === 0 || !state.inventory) return;
   if ((state.inventory.machinery?.warehouse ?? 0) > 0) return;
   for (const t of state.tiles) if (t?.structure?.type === "warehouse") return;
-  let site: FarmTile | null = null;
+  const { w, h } = getStructureFootprint("warehouse");
   const { x: cx, z: cz } = STARTER_WAREHOUSE;
-  for (let r = 0; r <= WORLD_SIZE && !site; r++) {
-    for (let dz = -r; dz <= r && !site; dz++) {
-      for (let dx = -r; dx <= r; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
-        const t = getTile(state, cx + dx, cz + dz);
-        // Never drop a building into an existing pen.
-        if (isOpenWarehouseSite(state, t) && t.enclosureId === null) {
-          site = t;
-          break;
+  const siteOk = (ax: number, az: number, fw: number, fh: number) =>
+    getFootprintTiles(ax, az, fw, fh).every(({ x, z }) => {
+      const t = getTile(state, x, z);
+      // Never drop a building into an existing pen.
+      return isOpenWarehouseSite(state, t) && t.enclosureId === null;
+    });
+  let found: { x: number; z: number; w: number; h: number } | null = null;
+  for (const [fw, fh] of [[w, h], [1, 1]] as const) {
+    for (let r = 0; r <= WORLD_SIZE && !found; r++) {
+      for (let dz = -r; dz <= r && !found; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+          if (siteOk(cx + dx, cz + dz, fw, fh)) {
+            found = { x: cx + dx, z: cz + dz, w: fw, h: fh };
+            break;
+          }
         }
       }
     }
+    if (found) break;
   }
-  if (!site) return;
-  site.structure = {
-    type: "warehouse",
-    placedAt: state.createdAt ?? state.lastSimulatedAt ?? 0,
-    variantSeed: hash01(state.seed ?? 0, site.x, site.z, 0x3a2e),
-  };
-  if (site.ground === "meadow_flower") site.ground = "grass";
-  site.wildflower = Math.min(site.wildflower ?? 0, 0.2);
+  if (!found) return;
+  const seed = hash01(state.seed ?? 0, found.x, found.z, 0x3a2e);
+  const extra: Partial<StructureInstance> = found.w * found.h === 1 ? { footprintW: 1, footprintH: 1 } : {};
+  stampStructure(state, found.x, found.z, "warehouse", extra, state.createdAt ?? state.lastSimulatedAt ?? 0, () => seed, {
+    w: found.w,
+    h: found.h,
+  });
+  for (const { x, z } of getFootprintTiles(found.x, found.z, found.w, found.h)) {
+    const t = getTile(state, x, z)!;
+    t.wildflower = Math.min(t.wildflower ?? 0, 0.2);
+  }
   recomputeEnclosures(state);
+}
+
+/* Multi-tile building footprints ---------------------------------- */
+
+/**
+ * Stamps a structure anchored at (ax, az): the anchor holds the primary state
+ * (and `footprintW`/`footprintH` for multi-tile buildings); every other tile
+ * of the footprint gets a lightweight `isPart` pointer back to the anchor.
+ * Wildflower ground under the footprint is trampled back to grass.
+ * Callers validate the site first (see `canPlaceStructureAt`).
+ */
+export function stampStructure(
+  state: Pick<FarmState, "tiles">,
+  ax: number,
+  az: number,
+  type: StructureType,
+  extra: Partial<StructureInstance> = {},
+  nowMs: number,
+  rng: () => number,
+  footprint?: { w: number; h: number }
+): StructureInstance | null {
+  const fs = state as FarmState;
+  const anchor = getTile(fs, ax, az);
+  if (!anchor) return null;
+  const { w, h } = footprint ?? getStructureFootprint(type);
+  const variantSeed = rng();
+  const multi = w * h > 1;
+  const s: StructureInstance = {
+    type,
+    placedAt: nowMs,
+    variantSeed,
+    ...extra,
+    ...(multi ? { footprintW: w, footprintH: h } : {}),
+  };
+  anchor.structure = s;
+  if (anchor.ground === "meadow_flower") anchor.ground = "grass";
+  if (!multi) return s;
+  for (const { x, z } of getFootprintTiles(ax, az, w, h)) {
+    if (x === ax && z === az) continue;
+    const t = getTile(fs, x, z);
+    if (!t) continue;
+    t.structure = { type, placedAt: nowMs, variantSeed, isPart: true, anchorX: ax, anchorZ: az, footprintW: w, footprintH: h };
+    if (t.ground === "meadow_flower") t.ground = "grass";
+  }
+  return s;
+}
+
+/** Footprint of the building whose anchor tile is `anchor` (1×1 for anything else). */
+export function footprintOfAnchor(anchor: FarmTile): { w: number; h: number } {
+  const s = anchor.structure;
+  if (!s) return { w: 1, h: 1 };
+  if (typeof s.footprintW === "number" && typeof s.footprintH === "number") {
+    return { w: Math.max(1, s.footprintW), h: Math.max(1, s.footprintH) };
+  }
+  // Anchors without explicit dimensions are 1×1 (legacy or small equipment).
+  return { w: 1, h: 1 };
+}
+
+/** All tiles covered by the building anchored at `anchor` (only tiles that actually belong to it). */
+export function buildingTiles(state: FarmState, anchor: FarmTile): FarmTile[] {
+  const { w, h } = footprintOfAnchor(anchor);
+  const out: FarmTile[] = [];
+  for (const { x, z } of getFootprintTiles(anchor.x, anchor.z, w, h)) {
+    const t = getTile(state, x, z);
+    if (!t?.structure) continue;
+    const s = t.structure;
+    const own = t === anchor || (s.isPart && s.anchorX === anchor.x && s.anchorZ === anchor.z);
+    if (own) out.push(t);
+  }
+  return out;
+}
+
+/** Why a `type` footprint can't go at anchor (x,z), or null when every tile is free. */
+function footprintBlocker(state: FarmState, x: number, z: number, type: StructureType): string | null {
+  const { w, h } = getStructureFootprint(type);
+  const big = w * h > 1;
+  for (const p of getFootprintTiles(x, z, w, h)) {
+    const t = getTile(state, p.x, p.z);
+    if (!t) return big ? "The building would hang off the edge of the farm." : "That spot is off the edge of the farm.";
+    if (!isUnlocked(state, t)) return `${PARCEL_CATALOG[t.parcelId].name} isn't unlocked yet.`;
+    if (t.ground === "water") return "That would sink in the pond!";
+    if (t.structure) return big ? `Not enough room — this building needs a clear ${w}×${h} site.` : "Something is already built here.";
+    if (t.crop) return "Harvest or clear the crop first.";
+    if (type === "tractor" && t.enclosureId !== null) return "Tractors stay outside fenced animal pens.";
+  }
+  return null;
+}
+
+/** Can a `type` structure be anchored at (x,z)? Every footprint tile must be in bounds, unlocked, dry, and empty. */
+export function canPlaceStructureAt(state: FarmState, x: number, z: number, type: StructureType): boolean {
+  return footprintBlocker(state, Math.floor(x), Math.floor(z), type) === null;
+}
+
+/**
+ * Legacy saves stored every building as a single tile. Grow each one into its
+ * catalog footprint when the extra tiles are free; otherwise pin it at 1×1 so
+ * nothing already on the farm is overwritten.
+ */
+function migrateLegacyFootprints(state: FarmState): void {
+  if (!Array.isArray(state.tiles) || !Array.isArray(state.unlockedParcels)) return;
+  let grew = false;
+  for (const t of state.tiles) {
+    const s = t?.structure;
+    if (!s || s.isPart) continue;
+    if (typeof s.footprintW === "number" && typeof s.footprintH === "number") continue;
+    const { w, h } = getStructureFootprint(s.type);
+    if (w * h <= 1) continue;
+    const free = getFootprintTiles(t.x, t.z, w, h).every(({ x, z }) => {
+      if (x === t.x && z === t.z) return true;
+      const n = getTile(state, x, z);
+      return !!n && isUnlocked(state, n) && n.ground !== "water" && !n.structure && !n.crop && !n.fish;
+    });
+    if (!free) {
+      s.footprintW = 1;
+      s.footprintH = 1;
+      continue;
+    }
+    s.footprintW = w;
+    s.footprintH = h;
+    for (const { x, z } of getFootprintTiles(t.x, t.z, w, h)) {
+      if (x === t.x && z === t.z) continue;
+      const n = getTile(state, x, z)!;
+      n.structure = { type: s.type, placedAt: s.placedAt, variantSeed: s.variantSeed, isPart: true, anchorX: t.x, anchorZ: t.z, footprintW: w, footprintH: h };
+      if (n.ground === "meadow_flower") n.ground = "grass";
+      if (n.ground === "soil") n.plannedCrop = null;
+    }
+    grew = true;
+  }
+  if (grew && Array.isArray(state.animals)) recomputeEnclosures(state);
 }
 
 export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
@@ -423,13 +568,13 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
   }
 
   const place = (x: number, z: number, type: StructureType, extra: Partial<StructureInstance> = {}) => {
-    const t = tiles[tileIndex(x, z)];
-    t.structure = { type, placedAt: nowMs - 86_400_000, variantSeed: rand(), ...extra };
-    if (t.ground === "meadow_flower") t.ground = "grass";
+    stampStructure({ tiles }, x, z, type, extra, nowMs - 86_400_000, rand);
   };
 
+  // 2×2 barn; the footpath starts at its south front door (17,12).
   place(17, 10, "barn");
-  place(23, 16, "coop", { assignedSpecies: [...DEFAULT_COOP_SPECIES] });
+  // 2×1 Animal House along the pen's north wall (22..23, 16).
+  place(22, 16, "coop", { assignedSpecies: [...DEFAULT_COOP_SPECIES] });
   place(16, 15, "lantern");
   // The second lantern sits just outside the pen's west fence (19,19 is a fence post).
   place(18, 19, "lantern");
@@ -479,7 +624,7 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
     makeAnimal("animal-puddle", "duck", "Puddle", 22.5, 17.5, rand(), 0.6),
   ];
 
-  // Farm Warehouse: farmers deposit harvests here and pick up feed sacks.
+  // Farm Warehouse (2×2, 14..15 × 10..11): a 1-tile breezeway at x = 16 separates it from the barn.
   place(STARTER_WAREHOUSE.x, STARTER_WAREHOUSE.z, "warehouse");
   // A half-full trough in the pen so feed hauling starts right away.
   place(STARTER_TROUGH.x, STARTER_TROUGH.z, "trough", { feedLevel: 0.55, charge: 0.55, lastOperatedAt: nowMs - 600_000 });
@@ -857,7 +1002,7 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
     list.push(t);
     pens.set(t.enclosureId, list);
   }
-  const assigned = state.tiles.filter((t) => t.structure?.type === "coop" && coopAccepts(t.structure, species));
+  const assigned = state.tiles.filter((t) => t.structure?.type === "coop" && !t.structure.isPart && coopAccepts(t.structure, species));
 
   // 1. A pen with a matching Animal House inside or along its wall (largest such pen wins).
   let best: FarmTile[] | null = null;
@@ -867,11 +1012,13 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
   }
   if (best && best.length > 0) return randomSpotOn(best[Math.floor(rng() * best.length)], rng);
 
-  // 2. Open ground right next to a matching Animal House.
+  // 2. Open ground right next to a matching Animal House (anywhere around its full footprint).
   for (const c of assigned) {
-    for (const [dx, dz] of [[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
-      const t = getTile(state, c.x + dx, c.z + dz);
-      if (isSpawnableTile(state, t)) return { x: t.x + 0.5, z: t.z + 0.5 };
+    for (const part of buildingTiles(state, c)) {
+      for (const [dx, dz] of [[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
+        const t = getTile(state, part.x + dx, part.z + dz);
+        if (isSpawnableTile(state, t)) return { x: t.x + 0.5, z: t.z + 0.5 };
+      }
     }
   }
 
@@ -881,7 +1028,9 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
   if (best && best.length > 0) return randomSpotOn(best[Math.floor(rng() * best.length)], rng);
 
   // 4. Beside the coop / barn.
-  const shelter = state.tiles.find((t) => t.structure?.type === "coop") ?? state.tiles.find((t) => t.structure?.type === "barn");
+  const shelter =
+    state.tiles.find((t) => t.structure?.type === "coop" && !t.structure.isPart) ??
+    state.tiles.find((t) => t.structure?.type === "barn" && !t.structure.isPart);
   const cx = shelter ? shelter.x : 17;
   const cz = shelter ? shelter.z : 17;
   for (let r = 1; r < 6; r++) {
@@ -907,7 +1056,8 @@ function isMachinery(type: StructureType): type is MachineryId {
 
 function coopCount(state: FarmState): number {
   let n = 0;
-  for (const t of state.tiles) if (t.structure?.type === "coop") n++;
+  // Count buildings by their anchor tile only: a 2×1 Animal House is one house, not two.
+  for (const t of state.tiles) if (t.structure?.type === "coop" && !t.structure.isPart) n++;
   return n;
 }
 
@@ -940,6 +1090,18 @@ function releasePlanTasks(state: FarmState, planIds: ReadonlySet<string> | null)
     p.working = false;
   }
   p.taskQueue = p.taskQueue.filter((t) => !matches(t.planId));
+}
+
+/** Does a queued building plan (other than one anchored exactly at (x,z), which gets replaced) overlap this footprint? */
+function plannedBuildingOverlaps(state: FarmState, x: number, z: number, type: StructureType): boolean {
+  const { w, h } = getStructureFootprint(type);
+  for (const p of state.plans) {
+    if (p.kind !== "place_machinery" || !p.machineryId) continue;
+    if (p.x === x && p.z === z) continue;
+    const o = getStructureFootprint(p.machineryId);
+    if (p.x < x + w && x < p.x + o.w && p.z < z + h && z < p.z + o.h) return true;
+  }
+  return false;
 }
 
 function removePlansAt(state: FarmState, x: number, z: number): number {
@@ -1106,12 +1268,33 @@ function consumeFeed(state: FarmState, farmer: FarmerAgent | undefined): "carrie
 const NO_FEED = "No feed sacks — buy feed or grind crops into feed at the Warehouse.";
 
 function forTilesInRadius(state: FarmState, cx: number, cz: number, r: number, fn: (t: FarmTile) => void): void {
-  for (let dz = -r; dz <= r; dz++) {
-    for (let dx = -r; dx <= r; dx++) {
-      const t = getTile(state, cx + dx, cz + dz);
+  forTilesNearFootprint(state, cx, cz, 1, 1, r, fn);
+}
+
+/** Visits each unlocked tile within Chebyshev radius `r` of a w×h footprint anchored at (ax, az), once. */
+function forTilesNearFootprint(state: FarmState, ax: number, az: number, w: number, h: number, r: number, fn: (t: FarmTile) => void): void {
+  for (let z = az - r; z <= az + h - 1 + r; z++) {
+    for (let x = ax - r; x <= ax + w - 1 + r; x++) {
+      const t = getTile(state, x, z);
       if (t && isUnlocked(state, t)) fn(t);
     }
   }
+}
+
+/** Like `landTile`, but resolves any tile of a multi-tile building to its anchor. */
+function anchorTile(state: FarmState, x: number, z: number): FarmTile | ActionResult {
+  const tile = landTile(state, x, z);
+  if (isResult(tile)) return tile;
+  const anchor = resolveStructureAnchor(state, tile.x, tile.z) ?? tile;
+  return isUnlocked(state, anchor) ? anchor : tile;
+}
+
+/** Remove a whole building (anchor + every part tile); returns the anchor's structure. */
+function clearBuilding(state: FarmState, anchor: FarmTile): StructureInstance | null {
+  const s = anchor.structure;
+  for (const t of buildingTiles(state, anchor)) t.structure = null;
+  anchor.structure = null;
+  return s;
 }
 
 /** Applies one player action, mutating `state`. Every PlayerAction case is handled. */
@@ -1250,7 +1433,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     }
 
     case "fill_trough": {
-      const tile = landTile(state, action.x, action.z);
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       const trough = tile.structure;
       if (trough?.type !== "trough") return fail("There's no trough here.");
@@ -1314,8 +1497,10 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     }
 
     case "operate_machine": {
-      const tile = landTile(state, action.x, action.z);
+      // Clicking any tile of a multi-tile building works its anchor.
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
+      const { w: fw, h: fh } = footprintOfAnchor(tile);
       const s = tile.structure;
       if (!s || !isMachinery(s.type)) return fail("There's no machine to operate here.");
       const farmer = findFarmer(state, action.farmerId);
@@ -1400,7 +1585,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           const welcomed = coopSpecies(s);
           let cheered = 0;
           for (const a of state.animals) {
-            if (!welcomed.includes(a.species) || Math.hypot(a.x - (tile.x + 0.5), a.z - (tile.z + 0.5)) > def.radius + 2) continue;
+            if (!welcomed.includes(a.species) || Math.hypot(a.x - (tile.x + fw / 2), a.z - (tile.z + fh / 2)) > def.radius + 2) continue;
             a.happiness = clamp(a.happiness + 3, 0, 100);
             cheered++;
           }
@@ -1414,7 +1599,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           const r = def.radius;
           let pond = false;
           let fed = 0;
-          forTilesInRadius(state, tile.x, tile.z, r, (t) => {
+          forTilesNearFootprint(state, tile.x, tile.z, fw, fh, r, (t) => {
             if (t.ground !== "water") return;
             pond = true;
             if (!t.fish) return;
@@ -1523,7 +1708,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     }
 
     case "remove_structure": {
-      const tile = landTile(state, action.x, action.z);
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       const s = tile.structure;
       if (!s) {
@@ -1538,7 +1723,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (s.type === "barn") return fail("The barn is a permanent farm landmark.");
       if (s.type === "coop" && coopCount(state) <= 1) return fail("Your last Animal House is a permanent farm landmark.");
       const before = snapshotEnclosure(state);
-      tile.structure = null;
+      clearBuilding(state, tile);
       let base: string;
       if ((MACHINERY_IDS as string[]).includes(s.type)) {
         const id = s.type as MachineryId;
@@ -1551,14 +1736,15 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     }
 
     case "demolish": {
-      const tile = landTile(state, action.x, action.z);
+      // Any tile of a multi-tile building demolishes the whole footprint (refunded once).
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       const s = tile.structure;
       if (s && PERMANENT_STRUCTURES.has(s.type)) return fail("The farmhouse and coop stay put.");
       if (s && isProtectedStructure(state, s)) return fail("Keep at least one Animal House on the farm.");
       if (s) {
         const before = snapshotEnclosure(state);
-        tile.structure = null;
+        clearBuilding(state, tile);
         let base: string;
         if (isMachinery(s.type)) {
           state.inventory.machinery[s.type] = (state.inventory.machinery[s.type] ?? 0) + 1;
@@ -1585,10 +1771,19 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       let added = 0;
       let cancelled = 0;
       for (const raw of action.plans ?? []) {
-        const x = Math.floor(raw.x);
-        const z = Math.floor(raw.z);
-        const tile = getTile(state, x, z);
+        let x = Math.floor(raw.x);
+        let z = Math.floor(raw.z);
+        let tile = getTile(state, x, z);
         if (!tile || !isUnlocked(state, tile)) continue;
+        // Demolish / operate plans on any tile of a multi-tile building target its anchor.
+        if ((raw.kind === "demolish" || raw.kind === "operate_machine") && tile.structure?.isPart) {
+          const anchor = resolveStructureAnchor(state, x, z);
+          if (anchor && anchor !== tile && isUnlocked(state, anchor)) {
+            tile = anchor;
+            x = anchor.x;
+            z = anchor.z;
+          }
+        }
         if (raw.kind === "stock_fish") {
           // Fry only go into open pond water.
           if (tile.ground !== "water" || tile.fish) continue;
@@ -1605,7 +1800,12 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           if (!hasDemolishable(state, tile)) continue;
         }
         if (raw.kind === "plant" && raw.cropId && !CROP_CATALOG[raw.cropId]) continue;
-        if (raw.kind === "place_machinery" && (!raw.machineryId || !MACHINERY_CATALOG[raw.machineryId])) continue;
+        if (raw.kind === "place_machinery") {
+          if (!raw.machineryId || !MACHINERY_CATALOG[raw.machineryId]) continue;
+          // Every footprint tile must be free now, and no other queued building may overlap it.
+          if (!canPlaceStructureAt(state, x, z, raw.machineryId)) continue;
+          if (plannedBuildingOverlaps(state, x, z, raw.machineryId)) continue;
+        }
         removePlansAt(state, x, z);
         const plan: FarmPlan = {
           id: `plan-${Math.floor(nowMs).toString(36)}-${(planCounter = (planCounter + 1) % 1_000_000).toString(36)}-${Math.floor(rng() * 1e6).toString(36)}`,
@@ -1659,10 +1859,9 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (isResult(tile)) return tile;
       const def = MACHINERY_CATALOG[action.machineryId];
       if (!def) return fail("Unknown machinery.");
-      if (tile.ground === "water") return fail("That would sink in the pond!");
-      if (tile.structure) return fail("Something is already built here.");
-      if (tile.crop) return fail("Harvest or clear the crop first.");
-      if (action.machineryId === "tractor" && tile.enclosureId !== null) return fail("Tractors stay outside fenced animal pens.");
+      // Validate every tile of the building's w×h footprint.
+      const blocker = footprintBlocker(state, tile.x, tile.z, action.machineryId);
+      if (blocker) return fail(blocker);
       if (action.machineryId === "tractor" && tile.ground === "soil") return fail("Park the tractor off tilled fields so crops stay safe.");
       // Spend owned stock first; otherwise build directly with coins.
       let coinsDelta = 0;
@@ -1677,10 +1876,16 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
         state.player.ridingTractor = false;
         if (state.farmers[0]) state.farmers[0].ridingTractor = false;
       }
-      tile.structure = { type: action.machineryId, placedAt: nowMs, variantSeed: rng() };
-      if (action.machineryId === "coop") tile.structure.assignedSpecies = [...DEFAULT_COOP_SPECIES];
-      if (tile.ground === "meadow_flower") tile.wildflower = Math.min(tile.wildflower, 0.4);
-      if (isWorkshopType(action.machineryId)) tile.structure.batchState = "idle";
+      const extra: Partial<StructureInstance> = {};
+      if (action.machineryId === "coop") extra.assignedSpecies = [...DEFAULT_COOP_SPECIES];
+      if (isWorkshopType(action.machineryId)) extra.batchState = "idle";
+      const { w, h } = getStructureFootprint(action.machineryId);
+      for (const p of getFootprintTiles(tile.x, tile.z, w, h)) {
+        const t = getTile(state, p.x, p.z)!;
+        if (t.ground === "meadow_flower") t.wildflower = Math.min(t.wildflower, 0.4);
+      }
+      stampStructure(state, tile.x, tile.z, action.machineryId, extra, nowMs, rng);
+      // Nudges any animal standing inside the new footprint onto open ground nearby.
       recomputeEnclosures(state);
       advanceWish(state, "build_structure", 1, nowMs);
       if (coinsDelta !== 0) {
@@ -2075,7 +2280,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     }
 
     case "set_coop_species": {
-      const tile = getTile(state, Math.floor(action.x), Math.floor(action.z));
+      const tile = resolveStructureAnchor(state, Math.floor(action.x), Math.floor(action.z));
       const s = tile?.structure;
       if (!tile || s?.type !== "coop") return fail("Select an Animal House to assign its residents.");
       const requested = Array.isArray(action.species) ? action.species : [];
@@ -2095,13 +2300,13 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       return pickupWorkshopInput(state, findFarmer(state, action.farmerId), action.targetType, action.itemId);
 
     case "deliver_workshop_input": {
-      const tile = landTile(state, action.x, action.z);
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       return deliverWorkshopInput(state, tile, findFarmer(state, action.farmerId), nowMs);
     }
 
     case "collect_workshop_output": {
-      const tile = landTile(state, action.x, action.z);
+      const tile = anchorTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       return collectWorkshopOutput(state, tile, findFarmer(state, action.farmerId), nowMs);
     }

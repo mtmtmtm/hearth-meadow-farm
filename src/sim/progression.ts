@@ -30,6 +30,7 @@ import type {
   VillagerVisitor,
   WishKind,
 } from "../lib/types";
+import { resolveStructureAnchor } from "../lib/types";
 import {
   ARTISAN_RECIPES,
   CROP_CATALOG,
@@ -712,7 +713,8 @@ export function tickWorkshops(state: FarmState, dt: number, nowMs: number): numb
   const speed = workshopSpeed(state);
   for (const t of state.tiles) {
     const s = t.structure;
-    if (!s || s.batchState !== "processing" || !isUnlockedTile(state, t)) continue;
+    // Only anchor tiles tick: a 2×2 workshop must never advance its batch 4×.
+    if (!s || s.isPart || s.batchState !== "processing" || !isUnlockedTile(state, t)) continue;
     const recipe = recipeFor(s.type);
     if (!recipe) continue;
     s.batchProgress = Math.min(1, (s.batchProgress ?? 0) + (dt / recipe.processSeconds) * speed);
@@ -749,6 +751,7 @@ export function pickupWorkshopInput(
 }
 
 export function deliverWorkshopInput(state: FarmState, tile: FarmTile, farmer: FarmerAgent | undefined, nowMs: number): ActionResult {
+  tile = workshopAnchor(state, tile);
   if (!farmer) return fail("That farmer isn't on the farm.");
   const s = tile.structure;
   const recipe = recipeFor(s?.type);
@@ -772,6 +775,7 @@ export function deliverWorkshopInput(state: FarmState, tile: FarmTile, farmer: F
 }
 
 export function collectWorkshopOutput(state: FarmState, tile: FarmTile, farmer: FarmerAgent | undefined, nowMs: number): ActionResult {
+  tile = workshopAnchor(state, tile);
   const s = tile.structure;
   const recipe = recipeFor(s?.type);
   if (!s || !recipe) return fail("There's no artisan workshop here.");
@@ -799,8 +803,15 @@ export function collectWorkshopOutput(state: FarmState, tile: FarmTile, farmer: 
   return { ok: true, message: `${who} collected ${qty} ${tier}${itemName(itemId)} from the sill!`, sound: "harvest" };
 }
 
+/** Secondary tiles of a multi-tile workshop hand off to the anchor that holds the batch. */
+function workshopAnchor(state: FarmState, tile: FarmTile): FarmTile {
+  if (!tile.structure?.isPart) return tile;
+  return resolveStructureAnchor(state, tile.x, tile.z) ?? tile;
+}
+
 /** A farmer stirring / tending a processing batch nudges it +20%. */
 export function tendWorkshop(state: FarmState, tile: FarmTile, farmer: FarmerAgent | undefined, nowMs: number): ActionResult {
+  tile = workshopAnchor(state, tile);
   const s = tile.structure;
   const recipe = recipeFor(s?.type);
   if (!s || !recipe) return fail("There's no artisan workshop here.");
@@ -897,7 +908,7 @@ function findFarmStand(state: FarmState): FarmTile | null {
   let best: FarmTile | null = null;
   let bestD = Infinity;
   for (const t of state.tiles) {
-    if (t.structure?.type !== "farm_stand" || !isUnlockedTile(state, t)) continue;
+    if (t.structure?.type !== "farm_stand" || t.structure.isPart || !isUnlockedTile(state, t)) continue;
     const d = Math.hypot(t.x + 0.5 - VILLAGE_ENTRANCE.x, t.z + 0.5 - VILLAGE_ENTRANCE.z);
     if (d < bestD) {
       best = t;
