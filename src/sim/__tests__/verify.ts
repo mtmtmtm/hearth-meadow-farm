@@ -1488,4 +1488,180 @@ test("auto_interact nets mature fish, stocks empty water, operates machines", ()
   assertSane(copy);
 });
 
+
+/* ---------------------------------------------------------------- */
+console.log("\nPick & drop animals, Animal House assignments");
+
+function lockedLandTile(s: FarmState) {
+  const t = s.tiles.find((q) => !s.unlockedParcels.includes(q.parcelId) && q.ground !== "water" && !q.structure);
+  assert.ok(t, "a locked land tile exists");
+  return t;
+}
+
+test("move_animal: drop an escaped animal back into the pen; refuse fences, buildings & locked land", () => {
+  const s = createInitialFarmState(T0);
+  const clover = s.animals.find((a) => a.name === "Clover")!;
+  const penId = getTile(s, 21, 18)!.enclosureId;
+  assert.ok(penId !== null);
+
+  // Clover has wandered out onto the meadow and is flagged escaped.
+  clover.x = clover.targetX = 12.5;
+  clover.z = clover.targetZ = 24.5;
+  clover.state = "escaping";
+  clover.vx = 0.4;
+  recomputeEnclosures(s);
+  clover.escaped = true;
+  s.enclosure.escapedAnimalIds = [clover.id];
+  assert.equal(clover.enclosed, false);
+  const happy = clover.happiness;
+
+  const fenceDrop = act(s, { type: "move_animal", animalId: clover.id, x: 19.5, z: 17.5 });
+  assert.equal(fenceDrop.ok, false, "fence post");
+  assert.equal(fenceDrop.message, "Drop the animal on open unlocked ground or inside a fenced pen.");
+  assert.equal(act(s, { type: "move_animal", animalId: clover.id, x: 23.2, z: 16.7 }).ok, false, "coop");
+  assert.equal(act(s, { type: "move_animal", animalId: clover.id, x: 17.5, z: 10.5 }).ok, false, "barn");
+  assert.equal(act(s, { type: "move_animal", animalId: clover.id, x: 22.5, z: 23.5 }).ok, false, "cows can't be dropped in the pond");
+  const locked = lockedLandTile(s);
+  assert.equal(act(s, { type: "move_animal", animalId: clover.id, x: locked.x + 0.5, z: locked.z + 0.5 }).ok, false, "locked parcel");
+  assert.equal(act(s, { type: "move_animal", animalId: clover.id, x: -3, z: 4 }).ok, false, "off the map");
+  assert.equal(act(s, { type: "move_animal", animalId: "animal-nobody", x: 21.5, z: 18.5 }).ok, false, "unknown animal");
+  assert.equal(clover.x, 12.5, "failed drops leave the animal where it was");
+  assert.equal(clover.escaped, true);
+
+  const r = act(s, { type: "move_animal", animalId: clover.id, x: 21.7, z: 18.2 });
+  assert.ok(r.ok, r.message);
+  assert.equal(r.sound, "cow");
+  assert.equal(r.message, "Placed Clover safely inside the pen!");
+  assert.equal(clover.x, 21.5);
+  assert.equal(clover.z, 18.5);
+  assert.equal(clover.targetX, 21.5);
+  assert.equal(clover.targetZ, 18.5);
+  assert.equal(clover.vx, 0);
+  assert.equal(clover.vz, 0);
+  assert.equal(clover.state, "grazing");
+  assert.equal(clover.stateTimer, 2.5);
+  assert.equal(clover.enclosed, true);
+  assert.equal(clover.enclosureId, penId);
+  assert.equal(clover.escaped, false);
+  assert.equal(clover.happiness, Math.min(100, happy + 4));
+  assert.ok(!s.enclosure.escapedAnimalIds.includes(clover.id));
+
+  // Lift Ginger out of the pen onto open meadow.
+  const ginger = s.animals.find((a) => a.name === "Ginger")!;
+  const out = act(s, { type: "move_animal", animalId: ginger.id, x: 12.5, z: 24.5 });
+  assert.ok(out.ok, out.message);
+  assert.equal(out.message, "Moved Ginger to the meadow (unenclosed).");
+  assert.equal(ginger.enclosed, false);
+  assert.equal(ginger.enclosureId, null);
+  assert.equal(ginger.escaped, false);
+
+  // Ducks may be dropped onto pond water.
+  const puddle = s.animals.find((a) => a.name === "Puddle")!;
+  const splash = act(s, { type: "move_animal", animalId: puddle.id, x: 21.5, z: 23.5 });
+  assert.ok(splash.ok, splash.message);
+  assert.equal(splash.sound, "duck");
+
+  runFor(s, 20, T0);
+  assert.ok(insidePen(clover), "Clover stays in the pen after the drop");
+  assert.equal(clover.enclosed, true);
+  assertSane(s);
+});
+
+test("set_coop_species: dedupes/validates, allows empty, only on an Animal House", () => {
+  const s = createInitialFarmState(T0);
+  const coop = getTile(s, 23, 16)!.structure!;
+  assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"], "starter coop welcomes all");
+
+  const r = act(s, { type: "set_coop_species", x: 23, z: 16, species: ["duck", "chicken", "duck"] });
+  assert.ok(r.ok, r.message);
+  assert.equal(r.sound, "fence");
+  assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "duck"]);
+
+  const junk = ["sheep", "dragon", "sheep"] as unknown as ("sheep")[];
+  assert.ok(act(s, { type: "set_coop_species", x: 23, z: 16, species: junk }).ok);
+  assert.deepEqual(coop.assignedSpecies, ["sheep"]);
+
+  assert.ok(act(s, { type: "set_coop_species", x: 23, z: 16, species: [] }).ok, "empty = unassigned");
+  assert.deepEqual(coop.assignedSpecies, []);
+
+  assert.equal(act(s, { type: "set_coop_species", x: 17, z: 10, species: ["cow"] }).ok, false, "barn");
+  assert.equal(act(s, { type: "set_coop_species", x: 12, z: 24, species: ["cow"] }).ok, false, "grass");
+
+  // Legacy saves: coops without an assignment default to every species.
+  delete coop.assignedSpecies;
+  delete (s.inventory.machinery as Partial<Record<string, number>>).coop;
+  ensureFarmStateUpgraded(s);
+  assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"]);
+  assert.equal(s.inventory.machinery.coop, 0);
+});
+
+test("Animal Houses route new animals: ducks to the duck pen, cows to the cow pen; extra houses demolishable", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const starterPen = getTile(s, 21, 18)!.enclosureId!;
+
+  // Starter house: ducks & chickens only.
+  assert.ok(act(s, { type: "set_coop_species", x: 23, z: 16, species: ["duck", "chicken"] }).ok);
+
+  // Build a second pen (posts 10..14 x 19..23) whose east wall includes a new Animal House.
+  assert.ok(act(s, { type: "buy_machinery", machineryId: "coop" }).ok);
+  assert.equal(s.inventory.machinery.coop, 1);
+  for (let z = 19; z <= 23; z++) {
+    for (let x = 10; x <= 14; x++) {
+      const edge = x === 10 || x === 14 || z === 19 || z === 23;
+      if (!edge || (x === 14 && z === 21)) continue;
+      assert.ok(act(s, { type: "place_fence", x, z }).ok, `fence ${x},${z}`);
+    }
+  }
+  const placed = act(s, { type: "place_machinery", x: 14, z: 21, machineryId: "coop" });
+  assert.ok(placed.ok, placed.message);
+  const house2 = getTile(s, 14, 21)!.structure!;
+  assert.equal(house2.type, "coop");
+  assert.deepEqual([...house2.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"], "new houses welcome all by default");
+  const cowPen = getTile(s, 12, 21)!.enclosureId!;
+  assert.ok(cowPen !== null && cowPen !== starterPen, "second closed pen");
+  assert.ok(act(s, { type: "set_coop_species", x: 14, z: 21, species: ["cow"] }).ok);
+
+  const cowHome = engine.findMatchingCoop(s, "cow", 21.5, 18.5)!;
+  assert.deepEqual([cowHome.x, cowHome.z], [14, 21], "cows home to the cow house even from the starter pen");
+  const duckHome = engine.findMatchingCoop(s, "duck", 12.5, 21.5)!;
+  assert.deepEqual([duckHome.x, duckHome.z], [23, 16]);
+  const sheepHome = engine.findMatchingCoop(s, "sheep", 12.5, 21.5)!;
+  assert.deepEqual([sheepHome.x, sheepHome.z], [14, 21], "unassigned species fall back to the nearest house");
+
+  for (let i = 0; i < 3; i++) {
+    const now = T0 + i * 1000;
+    const before = s.animals.length;
+    assert.ok(act(s, { type: "buy_animal", species: "duck" }, now).ok);
+    const duck = s.animals[before];
+    assert.equal(duck.species, "duck");
+    assert.equal(duck.enclosureId, starterPen, "new duck lands in the duck-house pen");
+    assert.ok(duck.enclosed);
+
+    assert.ok(act(s, { type: "buy_animal", species: "cow" }, now + 500).ok);
+    const cow = s.animals[before + 1];
+    assert.equal(cow.species, "cow");
+    assert.equal(cow.enclosureId, cowPen, "new cow lands in the cow-house pen");
+    assert.ok(cow.x > 10 && cow.x < 14 && cow.z > 19 && cow.z < 23);
+  }
+
+  // Animals in the cow pen huddle beside their own house in a storm.
+  s.clock.weather = "storm";
+  runFor(s, 25, T0 + 10_000);
+  for (const a of s.animals.filter((q) => q.enclosureId === cowPen)) {
+    assert.ok(Math.hypot(a.x - 14.5, a.z - 21.5) < 2.6, `${a.name} huddles by the cow house`);
+  }
+  assertSane(s);
+
+  // With two houses, the extra one can be demolished and refunded; the last one stays.
+  const d = act(s, { type: "demolish", x: 14, z: 21 });
+  assert.ok(d.ok, d.message);
+  assert.equal(getTile(s, 14, 21)!.structure, null);
+  assert.equal(s.inventory.machinery.coop, 1, "refunded to storage");
+  const last = act(s, { type: "demolish", x: 23, z: 16 });
+  assert.equal(last.ok, false, "last Animal House is protected");
+  assert.equal(getTile(s, 23, 16)!.structure!.type, "coop");
+  assert.equal(act(s, { type: "demolish", x: 17, z: 10 }).ok, false, "barn protected");
+});
+
 console.log(`\nAll ${passed} checks passed ✔\n`);

@@ -114,6 +114,65 @@ function canStep(state: FarmState, x: number, z: number, nx: number, nz: number)
   return true;
 }
 
+const ORTHOGONAL: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+/**
+ * Walkable land tiles that orthogonally touch the unlocked pond body
+ * connected to `(waterX, waterZ)`. The pond center of a 3×3 pool has no
+ * land inside work reach, so chores aim at this shoreline instead.
+ */
+export function pondShoreTiles(
+  state: FarmState,
+  waterX: number,
+  waterZ: number
+): Array<{ x: number; z: number }> {
+  const sx = Math.floor(waterX);
+  const sz = Math.floor(waterZ);
+  if (!inBounds(sx, sz)) return [];
+  const origin = getTile(state, sx, sz);
+  if (!origin || origin.ground !== "water") return [];
+  if (!state.unlockedParcels.includes(origin.parcelId)) return [];
+
+  const seen = new Uint8Array(WORLD_SIZE * WORLD_SIZE);
+  const shoreSeen = new Uint8Array(WORLD_SIZE * WORLD_SIZE);
+  const stack: number[] = [];
+  const start = tileKey(sx, sz);
+  seen[start] = 1;
+  stack.push(start);
+  const shores: Array<{ x: number; z: number }> = [];
+
+  while (stack.length > 0) {
+    const index = stack.pop();
+    if (index == null) break;
+    const x = index % WORLD_SIZE;
+    const z = Math.floor(index / WORLD_SIZE);
+    for (const [dx, dz] of ORTHOGONAL) {
+      const nx = x + dx;
+      const nz = z + dz;
+      if (!inBounds(nx, nz)) continue;
+      const tile = getTile(state, nx, nz);
+      if (!tile || !state.unlockedParcels.includes(tile.parcelId)) continue;
+      const key = tileKey(nx, nz);
+      if (tile.ground === "water") {
+        if (seen[key]) continue;
+        seen[key] = 1;
+        stack.push(key);
+        continue;
+      }
+      if (shoreSeen[key]) continue;
+      if (!isTileWalkableForPlayer(state, nx, nz)) continue;
+      shoreSeen[key] = 1;
+      shores.push({ x: nx, z: nz });
+    }
+  }
+  return shores;
+}
+
 function octile(ax: number, az: number, bx: number, bz: number): number {
   const dx = Math.abs(ax - bx);
   const dz = Math.abs(az - bz);
@@ -346,4 +405,46 @@ export function findPath(
   const last = points[points.length - 1];
   if (last && capped[capped.length - 1] !== last) capped.push(last);
   return capped;
+}
+
+/**
+ * Path to the nearest reachable shoreline of the pond that contains
+ * `(waterX, waterZ)`. Empty when no shore can be reached, or when the
+ * farmer is already standing on the nearest shore tile's center.
+ */
+export function findPondShorePath(
+  state: FarmState,
+  startX: number,
+  startZ: number,
+  waterX: number,
+  waterZ: number
+): Array<{ x: number; z: number }> {
+  if (!Number.isFinite(startX) || !Number.isFinite(startZ) || !Number.isFinite(waterX) || !Number.isFinite(waterZ)) {
+    return [];
+  }
+  const shores = pondShoreTiles(state, waterX, waterZ);
+  if (shores.length === 0) return [];
+
+  const ranked = shores
+    .map((shore) => ({
+      shore,
+      dist: Math.hypot(startX - (shore.x + 0.5), startZ - (shore.z + 0.5)),
+    }))
+    .sort((a, b) => a.dist - b.dist);
+
+  const sx = Math.floor(startX);
+  const sz = Math.floor(startZ);
+  const limit = Math.min(ranked.length, 16);
+  for (let i = 0; i < limit; i += 1) {
+    const shore = ranked[i]?.shore;
+    if (!shore) continue;
+    if (sx === shore.x && sz === shore.z) {
+      const center = { x: shore.x + 0.5, z: shore.z + 0.5 };
+      if (Math.hypot(center.x - startX, center.z - startZ) <= 0.08) return [];
+      return [center];
+    }
+    const path = findPath(state, startX, startZ, shore.x + 0.5, shore.z + 0.5, false);
+    if (path.length > 0) return path;
+  }
+  return [];
 }

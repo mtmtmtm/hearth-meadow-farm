@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, ToolMode, WelcomeBackSummary } from "@/lib/types";
+import type { CropId, FarmState, FishSpecies, MachineryId, PlayerAction, SelectedTarget, ToolMode, WelcomeBackSummary } from "@/lib/types";
 import { Hotbar } from "@/components/hud/Hotbar";
+import { InspectorPanel } from "@/components/hud/InspectorPanel";
 import { NeighborsModal } from "@/components/hud/NeighborsModal";
 import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
 import { TopBar } from "@/components/hud/TopBar";
@@ -33,6 +34,10 @@ export interface FarmHUDProps {
   onDismissWelcomeBack: () => void;
   autonomous?: boolean;
   onToggleAutonomous?: () => void;
+  selectedTarget?: SelectedTarget | null;
+  onSelectTarget?: (target: SelectedTarget | null) => void;
+  carryingAnimalId?: string | null;
+  onSetCarryingAnimal?: (animalId: string | null) => void;
 }
 
 export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
@@ -57,6 +62,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onFocusCoord,
     welcomeBack,
     onDismissWelcomeBack,
+    selectedTarget = null,
+    onSelectTarget,
+    carryingAnimalId = null,
+    onSetCarryingAnimal,
   } = props;
 
   const [fallbackFish, setFallbackFish] = useState<FishSpecies>(props.selectedFish ?? "carp");
@@ -103,11 +112,30 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       ) {
         return;
       }
+      if (carryingAnimalId) {
+        onSetCarryingAnimal?.(null);
+        return;
+      }
+      if (selectedTarget) {
+        onSelectTarget?.(null);
+        return;
+      }
       onToolModeChange("none");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [neighborsOpen, noteOpen, onDismissWelcomeBack, onToolModeChange, shopOpen, welcomeBack]);
+  }, [
+    carryingAnimalId,
+    neighborsOpen,
+    noteOpen,
+    onDismissWelcomeBack,
+    onSelectTarget,
+    onSetCarryingAnimal,
+    onToolModeChange,
+    selectedTarget,
+    shopOpen,
+    welcomeBack,
+  ]);
 
   useEffect(() => {
     if (modalOpen) return;
@@ -119,11 +147,22 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       ) {
         return;
       }
+      if (carryingAnimalId) {
+        event.preventDefault();
+        onSetCarryingAnimal?.(null);
+        return;
+      }
       onToolModeChange("none");
     };
     window.addEventListener("contextmenu", onContext);
     return () => window.removeEventListener("contextmenu", onContext);
-  }, [modalOpen, onToolModeChange]);
+  }, [carryingAnimalId, modalOpen, onSetCarryingAnimal, onToolModeChange]);
+
+  const carriedAnimal = carryingAnimalId ? state.animals.find((animal) => animal.id === carryingAnimalId) : undefined;
+  const startCarryAnimal = (animalId: string) => {
+    if (!onSetCarryingAnimal) return;
+    onSetCarryingAnimal(carryingAnimalId === animalId ? null : animalId);
+  };
 
   const freshEvents = state.recentEvents
     .filter((event) => !event.createdAt || Date.now() - event.createdAt < 7000)
@@ -147,6 +186,12 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onOpenFarmers={() => openShop("farmers")}
         onOpenFeed={() => openShop("animals")}
       />
+
+      {carriedAnimal && (
+        <div className="pointer-events-none absolute left-1/2 top-16 z-40 max-w-[min(40rem,calc(100vw-2rem))] -translate-x-1/2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-center text-xs shadow-[0_2px_0_rgba(73,51,43,0.3)]">
+          Holding {carriedAnimal.name} · Click inside a fenced pen to drop · Right-click or Esc to cancel
+        </div>
+      )}
 
       <div className="pointer-events-none absolute left-3 top-20 flex w-[min(18rem,80vw)] flex-col gap-1.5">
         {freshEvents.map((event) => (
@@ -181,6 +226,20 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           onAction={onAction}
         />
       </div>
+
+      {selectedTarget && (
+        <InspectorPanel
+          state={state}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget ?? (() => undefined)}
+          carryingAnimalId={carryingAnimalId}
+          onStartCarryAnimal={startCarryAnimal}
+          isVisiting={isVisiting}
+          onAction={onAction}
+          onOpenShop={() => openShop("market")}
+          onOpenMarketFeed={() => openShop("animals")}
+        />
+      )}
 
       <ShopModal
         open={shopOpen}

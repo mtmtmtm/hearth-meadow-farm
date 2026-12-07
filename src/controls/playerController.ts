@@ -1,4 +1,4 @@
-import { findPath, isTileWalkableForPlayer } from "@/controls/pathfinding";
+import { findPath, findPondShorePath, isTileWalkableForPlayer, pondShoreTiles } from "@/controls/pathfinding";
 import {
   CROP_CATALOG,
   CROP_IDS,
@@ -40,6 +40,8 @@ const WORK_REST_SPAN = 0.45;
 const STROLL_REST_MIN = 2.4;
 const STROLL_REST_MAX = 4.5;
 const PATH_ATTEMPTS = 12;
+const CHORE_COOLDOWN_MS = 15_000;
+const POND_BANK_REACH = 0.45;
 
 const STROLL_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
   [1, 0],
@@ -75,11 +77,65 @@ export interface FarmerCrewOptions {
   isVisiting: boolean;
   nowMs: number;
   dtSeconds: number;
-  onExecuteTask: (farmer: FarmerAgent, task: QueuedTask) => void;
+  /** Return `false` when the chore failed so this farmer waits before retrying it. */
+  onExecuteTask: (farmer: FarmerAgent, task: QueuedTask) => boolean | void;
 }
 
 let taskSeq = 0;
 const lastStrollKey = new Map<string, string>();
+/** Per-farmer chore target → timestamp when the 15s retry lock expires. */
+const choreCooldownUntil = new Map<string, number>();
+
+const FIELD_TASK_KINDS: ReadonlySet<string> = new Set(["till", "plant", "water", "harvest"]);
+
+function cooldownKey(farmerId: string, kind: string, tx: number, tz: number, animalId?: string): string {
+  if (animalId) return `${farmerId}|${kind}|animal:${animalId}`;
+  return `${farmerId}|${kind}|${tx},${tz}`;
+}
+
+function coolingDown(
+  farmerId: string,
+  kind: string,
+  tx: number,
+  tz: number,
+  nowMs: number,
+  animalId?: string
+): boolean {
+  const until = choreCooldownUntil.get(cooldownKey(farmerId, kind, tx, tz, animalId));
+  return until != null && until > nowMs;
+}
+
+function rememberCooldown(farmerId: string, task: QueuedTask, nowMs: number): void {
+  choreCooldownUntil.set(
+    cooldownKey(farmerId, task.kind, task.tx, task.tz, task.animalId),
+    nowMs + CHORE_COOLDOWN_MS
+  );
+  if (choreCooldownUntil.size <= 240) return;
+  for (const [key, until] of choreCooldownUntil) {
+    if (until <= nowMs) choreCooldownUntil.delete(key);
+  }
+}
+
+function isFieldTaskKind(kind: string): boolean {
+  return FIELD_TASK_KINDS.has(kind);
+}
+
+/** Farmer is standing on, or within 0.45 tiles of, a walkable bank of this pond. */
+function besidePond(state: FarmState, x: number, z: number, waterX: number, waterZ: number): boolean {
+  const shores = pondShoreTiles(state, waterX, waterZ);
+  for (const shore of shores) {
+    const dx = x < shore.x ? shore.x - x : x > shore.x + 1 ? x - (shore.x + 1) : 0;
+    const dz = z < shore.z ? shore.z - z : z > shore.z + 1 ? z - (shore.z + 1) : 0;
+    if (Math.hypot(dx, dz) <= POND_BANK_REACH) return true;
+  }
+  return false;
+}
+
+function targetsWater(state: FarmState, task: QueuedTask): boolean {
+  if (task.kind === "stock_fish" || task.kind === "harvest_fish" || task.kind === "feed_fish") return true;
+  if (task.kind === "harvest") return getTile(state, task.tx, task.tz)?.ground === "water";
+  return false;
+}
 
 function speedOf(farmer: FarmerAgent): number {
   return farmer.ridingTractor ? TRACTOR_SPEED : WALK_SPEED;
@@ -228,11 +284,29 @@ function approachPath(
   z: number,
   allowAdjacent: boolean
 ): Array<{ x: number; z: number }> | null {
+  const gx = Math.floor(x);
+  const gz = Math.floor(z);
+  const tile = getTile(state, gx, gz);
+  if (allowAdjacent && tile?.ground === "water") {
+    if (besidePond(state, farmer.x, farmer.z, gx, gz)) return [];
+    const shorePath = findPondShorePath(state, farmer.x, farmer.z, gx, gz);
+    return shorePath.length > 0 ? shorePath : null;
+  }
   const reach = allowAdjacent ? WORK_REACH : MOVE_REACH;
   if (Math.hypot(farmer.x - x, farmer.z - z) <= reach) return [];
   const path = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent);
   if (path.length === 0) return null;
   return path;
+}
+
+function routeToTask(
+  state: FarmState,
+  farmer: FarmerAgent,
+  task: QueuedTask,
+  target: { x: number; z: number }
+): Array<{ x: number; z: number }> {
+  if (targetsWater(state, task)) return findPondShorePath(state, farmer.x, farmer.z, task.tx, task.tz);
+  return findPath(state, farmer.x, farmer.z, target.x, target.z, task.kind !== "move");
 }
 
 function weatherSkipsWater(state: FarmState): boolean {
@@ -331,12 +405,19 @@ function strollRest(): number {
 
 type PursueOutcome = "done" | "walking" | "dropped";
 
+function failChore(state: FarmState, farmer: FarmerAgent, task: QueuedTask, claimed: Set<string>, nowMs: number): PursueOutcome {
+  rememberCooldown(farmer.id, task, nowMs);
+  dropTask(state, farmer, claimed);
+  return "dropped";
+}
+
 function pursue(
   state: FarmState,
   farmer: FarmerAgent,
   dt: number,
   claimed: Set<string>,
-  onExecuteTask: (farmer: FarmerAgent, task: QueuedTask) => void
+  onExecuteTask: (farmer: FarmerAgent, task: QueuedTask) => boolean | void,
+  nowMs: number
 ): PursueOutcome {
   const task = farmer.activeTask;
   if (!task) return "dropped";
@@ -351,31 +432,36 @@ function pursue(
     return "dropped";
   }
 
+  const water = targetsWater(state, task);
   const dist = Math.hypot(farmer.x - target.x, farmer.z - target.z);
   const reach = task.kind === "move" ? MOVE_REACH : WORK_REACH;
-  if (dist <= reach) {
+  const inReach = water ? besidePond(state, farmer.x, farmer.z, task.tx, task.tz) : dist <= reach;
+  if (inReach) {
     faceFromDelta(farmer, target.x - farmer.x, target.z - farmer.z);
-    farmer.working = true;
-    farmer.workAnimTimer = 0.34;
+    if (task.kind !== "move") {
+      farmer.working = true;
+      farmer.workAnimTimer = 0.62;
+    } else {
+      farmer.working = false;
+      farmer.workAnimTimer = 0;
+    }
     farmer.moving = false;
     farmer.activeTask = null;
     farmer.path = [];
     farmer.restTimer = task.kind === "move" ? strollRest() : workRest();
-    onExecuteTask(farmer, task);
+    const executed = onExecuteTask(farmer, task);
+    if (task.kind === "herd" || executed === false) rememberCooldown(farmer.id, task, nowMs);
     return "done";
   }
 
-  if (task.animalId && farmer.path.length > 0) {
+  if (task.animalId && !water && farmer.path.length > 0) {
     const end = farmer.path[farmer.path.length - 1];
     if (end && Math.hypot(end.x - target.x, end.z - target.z) > 1.35) farmer.path = [];
   }
 
   if (farmer.path.length === 0) {
-    farmer.path = findPath(state, farmer.x, farmer.z, target.x, target.z, task.kind !== "move");
-    if (farmer.path.length === 0) {
-      dropTask(state, farmer, claimed);
-      return "dropped";
-    }
+    farmer.path = routeToTask(state, farmer, task, target);
+    if (farmer.path.length === 0) return failChore(state, farmer, task, claimed, nowMs);
   }
 
   if (dt <= 0) {
@@ -385,12 +471,9 @@ function pursue(
 
   let walked = followPath(state, farmer, dt);
   if (!walked) {
-    farmer.path = findPath(state, farmer.x, farmer.z, target.x, target.z, task.kind !== "move");
+    farmer.path = routeToTask(state, farmer, task, target);
     walked = farmer.path.length > 0 && followPath(state, farmer, dt);
-    if (!walked) {
-      dropTask(state, farmer, claimed);
-      return "dropped";
-    }
+    if (!walked) return failChore(state, farmer, task, claimed, nowMs);
   }
   farmer.moving = true;
   return "walking";
@@ -492,7 +575,12 @@ function pickPlan(
   preferredFishSpecies: FishSpecies
 ): CrewChoice | null {
   const ranked = state.plans
-    .filter((plan) => planAvailable(plan, claimed) && planIsFunded(state, plan))
+    .filter(
+      (plan) =>
+        planAvailable(plan, claimed) &&
+        planIsFunded(state, plan) &&
+        !coolingDown(farmer.id, plan.kind, plan.x, plan.z, nowMs)
+    )
     .map((plan) => ({
       plan,
       dist: Math.hypot(farmer.x - (plan.x + 0.5), farmer.z - (plan.z + 0.5)),
@@ -715,12 +803,14 @@ function pickStroll(
 function nearestStructure(
   state: FarmState,
   farmer: FarmerAgent,
-  type: string
+  type: string,
+  accept?: (tile: FarmTile) => boolean
 ): { tile: FarmTile; path: Array<{ x: number; z: number }> } | null {
   const ranked: Array<{ tile: FarmTile; dist: number }> = [];
   for (const tile of state.tiles) {
     if (!state.unlockedParcels.includes(tile.parcelId)) continue;
     if (tile.structure?.type !== type) continue;
+    if (accept && !accept(tile)) continue;
     ranked.push({
       tile,
       dist: Math.hypot(farmer.x - (tile.x + 0.5), farmer.z - (tile.z + 0.5)),
@@ -756,22 +846,82 @@ function wheatRunInProgress(state: FarmState): boolean {
   );
 }
 
-function herdNeedsFeed(state: FarmState): boolean {
+function herdNeedsFeed(state: FarmState, farmer: FarmerAgent, nowMs: number): boolean {
+  const open = new Set<string>();
   const troughLow = state.tiles.some(
     (tile) =>
       state.unlockedParcels.includes(tile.parcelId) &&
       tile.structure?.type === "trough" &&
       (tile.structure.feedLevel ?? 0) < 0.45
   );
-  if (troughLow) return true;
-  if (state.animals.some((animal) => animal.hunger < 65)) return true;
-  return state.tiles.some(
+  if (
+    troughLow &&
+    nearestTile(
+      state,
+      farmer,
+      open,
+      (tile) =>
+        tile.structure?.type === "trough" &&
+        (tile.structure.feedLevel ?? 0) < 0.45 &&
+        !coolingDown(farmer.id, "fill_trough", tile.x, tile.z, nowMs)
+    )
+  ) {
+    return true;
+  }
+  if (
+    state.animals.some((animal) => animal.hunger < 65) &&
+    nearestAnimal(
+      state,
+      farmer,
+      open,
+      (animal) =>
+        animal.hunger < 65 &&
+        !coolingDown(farmer.id, "feed_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+    )
+  ) {
+    return true;
+  }
+  const unfedPond = state.tiles.some(
     (tile) =>
       state.unlockedParcels.includes(tile.parcelId) &&
       !!tile.fish &&
       tile.fish.growth < 1 &&
       tile.fish.fedBoost < 0.25
   );
+  return (
+    unfedPond &&
+    nearestTile(
+      state,
+      farmer,
+      open,
+      (tile) =>
+        !!tile.fish &&
+        tile.fish.growth < 1 &&
+        tile.fish.fedBoost < 0.25 &&
+        !coolingDown(farmer.id, "feed_fish", tile.x, tile.z, nowMs)
+    ) !== null
+  );
+}
+
+function fieldPlansWaiting(state: FarmState): number {
+  let count = 0;
+  for (const plan of state.plans) {
+    if (isFieldTaskKind(plan.kind)) count += 1;
+  }
+  return count;
+}
+
+function tractorWorkWaiting(state: FarmState): boolean {
+  return fieldChoreCount(state) >= 2 || fieldPlansWaiting(state) >= 2;
+}
+
+function parkTractor(state: FarmState, farmer: FarmerAgent): void {
+  if (!farmer.ridingTractor) return;
+  if (fieldChoreCount(state) > 0 || fieldPlansWaiting(state) > 0) return;
+  const kind = farmer.activeTask?.kind;
+  if (kind && isFieldTaskKind(kind)) return;
+  farmer.ridingTractor = false;
+  if (state.farmers[0]?.id === farmer.id) state.player.ridingTractor = false;
 }
 
 function fieldChoreCount(state: FarmState): number {
@@ -802,6 +952,32 @@ function tractorIsFree(state: FarmState): boolean {
   return true;
 }
 
+function tractorBoardingChoice(
+  state: FarmState,
+  farmer: FarmerAgent,
+  claimed: Set<string>,
+  nowMs: number
+): CrewChoice | null {
+  if (farmer.ridingTractor || !tractorIsFree(state) || !tractorWorkWaiting(state)) return null;
+  const tractor = nearestTile(
+    state,
+    farmer,
+    claimed,
+    (tile) => tile.structure?.type === "tractor" && !coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)
+  );
+  if (!tractor) return null;
+  return {
+    path: tractor.path,
+    status: "Boarding Vintage Tractor",
+    task: makeTask(nowMs, {
+      kind: "operate_machine",
+      tx: tractor.tile.x,
+      tz: tractor.tile.z,
+      machineryId: "tractor",
+    }),
+  };
+}
+
 function standHere(farmer: FarmerAgent, nowMs: number, status: string, kind: QueuedTask["kind"]): CrewChoice {
   const tx = Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(Number.isFinite(farmer.x) ? farmer.x : 0)));
   const tz = Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(Number.isFinite(farmer.z) ? farmer.z : 0)));
@@ -825,6 +1001,7 @@ function pickDelivery(state: FarmState, farmer: FarmerAgent, claimed: Set<string
     const status = `Hauling ${name} to Warehouse`;
     const hub = nearestDropoff(state, farmer);
     if (!hub) return standHere(farmer, nowMs, status, "deposit_warehouse");
+    if (coolingDown(farmer.id, "deposit_warehouse", hub.tile.x, hub.tile.z, nowMs)) return null;
     return {
       path: hub.path,
       status,
@@ -837,7 +1014,10 @@ function pickDelivery(state: FarmState, farmer: FarmerAgent, claimed: Set<string
       state,
       farmer,
       claimed,
-      (tile) => tile.structure?.type === "trough" && (tile.structure.feedLevel ?? 0) < 0.75
+      (tile) =>
+        tile.structure?.type === "trough" &&
+        (tile.structure.feedLevel ?? 0) < 0.75 &&
+        !coolingDown(farmer.id, "fill_trough", tile.x, tile.z, nowMs)
     );
     if (trough) {
       return {
@@ -846,7 +1026,14 @@ function pickDelivery(state: FarmState, farmer: FarmerAgent, claimed: Set<string
         task: makeTask(nowMs, { kind: "fill_trough", tx: trough.tile.x, tz: trough.tile.z }),
       };
     }
-    const hungry = nearestAnimal(state, farmer, claimed, (animal) => animal.hunger < 78);
+    const hungry = nearestAnimal(
+      state,
+      farmer,
+      claimed,
+      (animal) =>
+        animal.hunger < 78 &&
+        !coolingDown(farmer.id, "feed_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+    );
     if (hungry) {
       return {
         path: hungry.path,
@@ -863,7 +1050,11 @@ function pickDelivery(state: FarmState, farmer: FarmerAgent, claimed: Set<string
       state,
       farmer,
       claimed,
-      (tile) => !!tile.fish && tile.fish.growth < 1 && tile.fish.fedBoost < 0.55
+      (tile) =>
+        !!tile.fish &&
+        tile.fish.growth < 1 &&
+        tile.fish.fedBoost < 0.55 &&
+        !coolingDown(farmer.id, "feed_fish", tile.x, tile.z, nowMs)
     );
     if (pond) {
       return {
@@ -925,15 +1116,15 @@ function pickMachine(
   nowMs: number
 ): CrewChoice | null {
   if (!wheatRunInProgress(state) && (state.inventory.harvest.wheat ?? 0) >= 2) {
-    const idleMill = state.tiles.some(
-      (tile) =>
-        state.unlockedParcels.includes(tile.parcelId) &&
-        tile.structure?.type === "windmill" &&
-        (tile.structure.activeUntil ?? 0) <= nowMs
+    const mill = nearestStructure(
+      state,
+      farmer,
+      "windmill",
+      (tile) => (tile.structure?.activeUntil ?? 0) <= nowMs
     );
-    if (idleMill) {
+    if (mill) {
       const hub = nearestDropoff(state, farmer);
-      if (hub) {
+      if (hub && !coolingDown(farmer.id, "pickup_wheat_for_mill", hub.tile.x, hub.tile.z, nowMs)) {
         return {
           path: hub.path,
           status: "Fetching Wheat for Windmill",
@@ -946,7 +1137,10 @@ function pickMachine(
   const sprinkler = nearestTile(state, farmer, claimed, (tile) => {
     const structure = tile.structure;
     return (
-      structure?.type === "sprinkler" && (structure.charge ?? 0.5) < 0.35 && (structure.activeUntil ?? 0) <= nowMs
+      structure?.type === "sprinkler" &&
+      (structure.charge ?? 0.5) < 0.35 &&
+      (structure.activeUntil ?? 0) <= nowMs &&
+      !coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)
     );
   });
   if (sprinkler) {
@@ -962,26 +1156,11 @@ function pickMachine(
     };
   }
 
-  if (tractorIsFree(state) && fieldChoreCount(state) >= 3) {
-    const tractor = nearestTile(state, farmer, claimed, (tile) => tile.structure?.type === "tractor");
-    if (tractor) {
-      return {
-        path: tractor.path,
-        status: "Boarding Vintage Tractor",
-        task: makeTask(nowMs, {
-          kind: "operate_machine",
-          tx: tractor.tile.x,
-          tz: tractor.tile.z,
-          machineryId: "tractor",
-        }),
-      };
-    }
-  }
-
   const guardian = nearestTile(state, farmer, claimed, (tile) => {
     const structure = tile.structure;
     if (!structure || !GUARDIAN_TYPES.has(structure.type)) return false;
     if ((structure.activeUntil ?? 0) > nowMs) return false;
+    if (coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)) return false;
     return nowMs - (structure.lastOperatedAt ?? 0) > TEND_GAP_MS;
   });
   if (guardian?.tile.structure && GUARDIAN_TYPES.has(guardian.tile.structure.type)) {
@@ -1003,7 +1182,11 @@ function pickMachine(
   if (dusk) {
     const lantern = nearestTile(state, farmer, claimed, (tile) => {
       const structure = tile.structure;
-      return structure?.type === "lantern" && (structure.activeUntil ?? 0) <= nowMs;
+      return (
+        structure?.type === "lantern" &&
+        (structure.activeUntil ?? 0) <= nowMs &&
+        !coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)
+      );
     });
     if (lantern) {
       return {
@@ -1032,6 +1215,11 @@ function pickChore(
 
   const delivery = pickDelivery(state, farmer, claimed, nowMs);
   if (delivery) return delivery;
+
+  if (!isVisiting) {
+    const boarding = tractorBoardingChoice(state, farmer, claimed, nowMs);
+    if (boarding) return boarding;
+  }
 
   const blueprint = pickPlan(state, farmer, claimed, nowMs, preferredFishSpecies);
   if (blueprint) return blueprint;
@@ -1065,7 +1253,12 @@ function pickChore(
   }
 
   if (state.coins >= SPRAY_COST + committedCost(state, "spray")) {
-    const pest = nearestTile(state, farmer, claimed, (tile) => tile.pest !== null);
+    const pest = nearestTile(
+      state,
+      farmer,
+      claimed,
+      (tile) => tile.pest !== null && !coolingDown(farmer.id, "spray", tile.x, tile.z, nowMs)
+    );
     if (pest) {
       const cropName = pest.tile.crop ? CROP_CATALOG[pest.tile.crop.id].name : "the patch";
       return {
@@ -1081,7 +1274,10 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => tile.structure?.type === "fence" && tile.structure.damaged === true
+      (tile) =>
+        tile.structure?.type === "fence" &&
+        tile.structure.damaged === true &&
+        !coolingDown(farmer.id, "fence", tile.x, tile.z, nowMs)
     );
     if (fence) {
       return {
@@ -1096,7 +1292,10 @@ function pickChore(
     state,
     farmer,
     claimed,
-    (animal) => animal.escaped && animal.state !== "following_farmer"
+    (animal) =>
+      animal.escaped &&
+      animal.state !== "following_farmer" &&
+      !coolingDown(farmer.id, "herd", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
   );
   if (escaped) {
     return {
@@ -1111,9 +1310,9 @@ function pickChore(
     };
   }
 
-  if ((state.inventory.feed ?? 0) > 0 && herdNeedsFeed(state) && !feedRunInProgress(state)) {
+  if ((state.inventory.feed ?? 0) > 0 && herdNeedsFeed(state, farmer, nowMs) && !feedRunInProgress(state)) {
     const hub = nearestDropoff(state, farmer);
-    if (hub) {
+    if (hub && !coolingDown(farmer.id, "pickup_feed", hub.tile.x, hub.tile.z, nowMs)) {
       return {
         path: hub.path,
         status: "Fetching feed from Warehouse",
@@ -1122,7 +1321,12 @@ function pickChore(
     }
   }
 
-  const ripe = nearestTile(state, farmer, claimed, (tile) => (tile.crop?.growth ?? 0) >= 1);
+  const ripe = nearestTile(
+    state,
+    farmer,
+    claimed,
+    (tile) => (tile.crop?.growth ?? 0) >= 1 && !coolingDown(farmer.id, "harvest", tile.x, tile.z, nowMs)
+  );
   if (ripe?.tile.crop) {
     return {
       path: ripe.path,
@@ -1131,7 +1335,12 @@ function pickChore(
     };
   }
 
-  const matureFish = nearestTile(state, farmer, claimed, (tile) => !!tile.fish && tile.fish.growth >= 1);
+  const matureFish = nearestTile(
+    state,
+    farmer,
+    claimed,
+    (tile) => !!tile.fish && tile.fish.growth >= 1 && !coolingDown(farmer.id, "harvest_fish", tile.x, tile.z, nowMs)
+  );
   if (matureFish?.tile.fish) {
     const fishName = FISH_CATALOG[matureFish.tile.fish.species].name;
     return {
@@ -1146,7 +1355,15 @@ function pickChore(
     };
   }
 
-  const product = nearestAnimal(state, farmer, claimed, (animal) => !isBaby(animal) && animal.productReady);
+  const product = nearestAnimal(
+    state,
+    farmer,
+    claimed,
+    (animal) =>
+      !isBaby(animal) &&
+      animal.productReady &&
+      !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+  );
   if (product) {
     return {
       path: product.path,
@@ -1167,6 +1384,7 @@ function pickChore(
     const thirsty = nearestTile(state, farmer, claimed, (tile) => {
       const crop = tile.crop;
       if (!crop || crop.growth >= 1) return false;
+      if (coolingDown(farmer.id, "water", tile.x, tile.z, nowMs)) return false;
       return tile.moisture < THIRSTY_MOISTURE;
     });
     if (thirsty?.tile.crop) {
@@ -1184,7 +1402,12 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => tile.ground === "soil" && !tile.crop && !tile.structure && !tile.pest
+      (tile) =>
+        tile.ground === "soil" &&
+        !tile.crop &&
+        !tile.structure &&
+        !tile.pest &&
+        !coolingDown(farmer.id, "plant", tile.x, tile.z, nowMs)
     );
     if (soil) {
       return {
@@ -1195,7 +1418,14 @@ function pickChore(
     }
   }
 
-  const affectionate = nearestAnimal(state, farmer, claimed, (animal) => nowMs - animal.lastPetAt > PET_COOLDOWN_MS);
+  const affectionate = nearestAnimal(
+    state,
+    farmer,
+    claimed,
+    (animal) =>
+      nowMs - animal.lastPetAt > PET_COOLDOWN_MS &&
+      !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+  );
   if (affectionate) {
     return {
       path: affectionate.path,
@@ -1262,8 +1492,10 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     farmer.workAnimTimer = Math.max(0, farmer.workAnimTimer - dt);
     farmer.working = farmer.workAnimTimer > 0;
 
+    parkTractor(state, farmer);
+
     if (farmer.activeTask) {
-      const outcome = pursue(state, farmer, dt, claimed, options.onExecuteTask);
+      const outcome = pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
       if (outcome !== "dropped") continue;
     }
 
@@ -1298,7 +1530,7 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     }
 
     claimChoice(state, farmer, choice, claimed);
-    pursue(state, farmer, dt, claimed, options.onExecuteTask);
+    pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
   }
 
   syncLeadFarmer(state);

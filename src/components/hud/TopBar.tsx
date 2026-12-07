@@ -11,7 +11,6 @@ import {
   PenLine,
   Store,
   Sun,
-  Tractor,
   Users,
   Volume2,
   VolumeX,
@@ -79,11 +78,6 @@ function WeatherGlyph({ weather }: { weather: WeatherType }) {
   if (weather === "storm") return <CloudLightning className={className} strokeWidth={2.25} />;
   if (weather === "breezy") return <Wind className={className} strokeWidth={2.25} />;
   return <Sun className={className} strokeWidth={2.25} />;
-}
-
-function ownsTractor(state: FarmState): boolean {
-  if (state.inventory.machinery.tractor > 0) return true;
-  return state.tiles.some((tile) => tile.structure?.type === "tractor");
 }
 
 const chip =
@@ -310,17 +304,6 @@ export function TopBar({
           <button type="button" className={chip} onClick={onCenterCamera} aria-label="Center Camera" title="Center Camera">
             <Locate className="h-3.5 w-3.5" strokeWidth={2.25} />
           </button>
-          {!isVisiting && ownsTractor(state) && (
-            <button
-              type="button"
-              className={`${chip} ${state.player.ridingTractor ? "bg-[var(--forest)] text-[var(--cream)]" : ""}`}
-              aria-pressed={state.player.ridingTractor}
-              onClick={() => onAction({ type: "toggle_tractor" })}
-            >
-              <Tractor className="h-3.5 w-3.5" strokeWidth={2.25} />
-              {state.player.ridingTractor ? "Riding Tractor" : "Ride Tractor"}
-            </button>
-          )}
         </div>
       </div>
 

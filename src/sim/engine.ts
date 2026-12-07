@@ -21,6 +21,7 @@ import type {
 import { getParcelForCoord, getTile, tileIndex, WORLD_SIZE } from "../lib/types";
 import {
   ANIMAL_CATALOG,
+  ANIMAL_SPECIES_LIST,
   CROP_CATALOG,
   CROP_IDS,
   FEED_BUNDLE_COST,
@@ -44,9 +45,19 @@ import { isAnimalBarrier, recomputeEnclosures } from "./enclosure";
 import { advanceClockAndWeather, clamp, createRng, hash01, hash32, pickWeather, pushFarmEvent, weatherDurationFor } from "./weather";
 import { GUARDIAN_BOOST_RADIUS, SPRINKLER_BOOSTED_RADIUS, tickCropsAndFlora, WATERED_THRESHOLD } from "./crops";
 import { tickPondFish } from "./fish";
-import { canAnimalOccupy, ringHerdBell, tickAnimals, uniqueAnimalName } from "./animals";
+import {
+  bordersPen,
+  canAnimalOccupy,
+  coopAccepts,
+  coopSpecies,
+  DEFAULT_COOP_SPECIES,
+  ringHerdBell,
+  tickAnimals,
+  uniqueAnimalName,
+} from "./animals";
 
 export { recomputeEnclosures } from "./enclosure";
+export { findMatchingCoop } from "./animals";
 export { DAY_LENGTH_SECONDS } from "./weather";
 
 export const FARM_STATE_VERSION = 1;
@@ -199,6 +210,10 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     a.maturity = a.isBaby ? clamp(a.maturity ?? 0, 0, 1) : 1;
   }
   for (const f of state.farmers) if (f.carrying === undefined) f.carrying = null;
+  for (const t of Array.isArray(state.tiles) ? state.tiles : []) {
+    const st = t?.structure;
+    if (st?.type === "coop" && !Array.isArray(st.assignedSpecies)) st.assignedSpecies = [...DEFAULT_COOP_SPECIES];
+  }
 
   const inv = state.inventory;
   if (inv) {
@@ -209,6 +224,7 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     for (const id of HARVEST_ITEM_IDS) if (typeof inv.harvest[id] !== "number") inv.harvest[id] = 0;
     if (!inv.machinery || typeof inv.machinery !== "object") inv.machinery = emptyRecord(MACHINERY_IDS, 0);
     for (const id of MACHINERY_IDS) if (typeof inv.machinery[id] !== "number") inv.machinery[id] = 0;
+    if (typeof inv.machinery.coop !== "number") inv.machinery.coop = 0;
   }
   const market = state.market;
   if (market) {
@@ -320,7 +336,7 @@ export function createInitialFarmState(nowMs: number = Date.now()): FarmState {
   };
 
   place(17, 10, "barn");
-  place(23, 16, "coop");
+  place(23, 16, "coop", { assignedSpecies: [...DEFAULT_COOP_SPECIES] });
   place(16, 15, "lantern");
   // The second lantern sits just outside the pen's west fence (19,19 is a fence post).
   place(18, 19, "lantern");
@@ -659,22 +675,54 @@ function structureChanged(state: FarmState, before: EnclosureSummary, base: stri
   return fb ? `${base} ${fb}` : base;
 }
 
+function randomSpotOn(t: FarmTile, rng: () => number): { x: number; z: number } {
+  return { x: t.x + 0.3 + rng() * 0.4, z: t.z + 0.3 + rng() * 0.4 };
+}
+
+/** Can a new animal of `species` stand on this tile? (Ducks never spawn in the water.) */
+function isSpawnableTile(state: FarmState, t: FarmTile | null): t is FarmTile {
+  return !!t && isUnlocked(state, t) && !isAnimalBarrier(t);
+}
+
+/**
+ * Where does a newly bought animal arrive?
+ *  1. A closed pen that holds or borders an Animal House assigned to its species.
+ *  2. Open ground right beside an Animal House assigned to its species.
+ *  3. The largest closed pen.
+ *  4. Beside any coop / the barn.
+ */
 function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => number): { x: number; z: number } {
-  // Prefer the largest closed pen.
-  const sizes = new Map<number, FarmTile[]>();
+  const pens = new Map<number, FarmTile[]>();
   for (const t of state.tiles) {
     if (t.enclosureId === null || isAnimalBarrier(t)) continue;
-    const list = sizes.get(t.enclosureId) ?? [];
+    const list = pens.get(t.enclosureId) ?? [];
     list.push(t);
-    sizes.set(t.enclosureId, list);
+    pens.set(t.enclosureId, list);
   }
+  const assigned = state.tiles.filter((t) => t.structure?.type === "coop" && coopAccepts(t.structure, species));
+
+  // 1. A pen with a matching Animal House inside or along its wall (largest such pen wins).
   let best: FarmTile[] | null = null;
-  for (const list of sizes.values()) if (!best || list.length > best.length) best = list;
-  if (best && best.length > 0) {
-    const t = best[Math.floor(rng() * best.length)];
-    return { x: t.x + 0.3 + rng() * 0.4, z: t.z + 0.3 + rng() * 0.4 };
+  for (const [id, list] of pens) {
+    if (!assigned.some((c) => c.enclosureId === id || bordersPen(state, c.x, c.z, id))) continue;
+    if (!best || list.length > best.length) best = list;
   }
-  // Otherwise beside the coop / barn.
+  if (best && best.length > 0) return randomSpotOn(best[Math.floor(rng() * best.length)], rng);
+
+  // 2. Open ground right next to a matching Animal House.
+  for (const c of assigned) {
+    for (const [dx, dz] of [[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
+      const t = getTile(state, c.x + dx, c.z + dz);
+      if (isSpawnableTile(state, t)) return { x: t.x + 0.5, z: t.z + 0.5 };
+    }
+  }
+
+  // 3. Any closed pen (the largest).
+  best = null;
+  for (const list of pens.values()) if (!best || list.length > best.length) best = list;
+  if (best && best.length > 0) return randomSpotOn(best[Math.floor(rng() * best.length)], rng);
+
+  // 4. Beside the coop / barn.
   const shelter = state.tiles.find((t) => t.structure?.type === "coop") ?? state.tiles.find((t) => t.structure?.type === "barn");
   const cx = shelter ? shelter.x : 17;
   const cz = shelter ? shelter.z : 17;
@@ -682,9 +730,7 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
     for (let dz = -r; dz <= r; dz++) {
       for (let dx = -r; dx <= r; dx++) {
         const t = getTile(state, cx + dx, cz + dz);
-        if (!t || !isUnlocked(state, t) || isAnimalBarrier(t)) continue;
-        if (species !== "duck" && t.ground === "water") continue;
-        return { x: t.x + 0.5, z: t.z + 0.5 };
+        if (isSpawnableTile(state, t)) return { x: t.x + 0.5, z: t.z + 0.5 };
       }
     }
   }
@@ -693,16 +739,29 @@ function findSpawnPoint(state: FarmState, species: AnimalSpecies, rng: () => num
 
 /* Plans, demolition & crew helpers --------------------------------- */
 
-const PERMANENT_STRUCTURES: ReadonlySet<StructureType> = new Set<StructureType>(["barn", "coop"]);
+/** The barn always stays; the last Animal House on the farm stays too. */
+const PERMANENT_STRUCTURES: ReadonlySet<StructureType> = new Set<StructureType>(["barn"]);
 let planCounter = 0;
 
 function isMachinery(type: StructureType): type is MachineryId {
   return (MACHINERY_IDS as string[]).includes(type);
 }
 
-/** Does the tile hold anything a demolish could clear (never the barn/coop)? */
-function hasDemolishable(tile: FarmTile): boolean {
-  if (tile.structure) return !PERMANENT_STRUCTURES.has(tile.structure.type);
+function coopCount(state: FarmState): number {
+  let n = 0;
+  for (const t of state.tiles) if (t.structure?.type === "coop") n++;
+  return n;
+}
+
+/** Is this structure protected from demolition (the barn, or the farm's last Animal House)? */
+function isProtectedStructure(state: FarmState, s: StructureInstance): boolean {
+  if (PERMANENT_STRUCTURES.has(s.type)) return true;
+  return s.type === "coop" && coopCount(state) <= 1;
+}
+
+/** Does the tile hold anything a demolish could clear (never the barn / last coop)? */
+function hasDemolishable(state: FarmState, tile: FarmTile): boolean {
+  if (tile.structure) return !isProtectedStructure(state, tile.structure);
   return tile.ground === "soil" || !!tile.crop || !!tile.pest;
 }
 
@@ -1128,6 +1187,18 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
           const tail = cleared > 0 ? ` Cleared ${cleared} pest${cleared === 1 ? "" : "s"}!` : "";
           return { ok: true, message: `Tended the ${def.name} — wider protection for a while.${tail}`, sound: "spray" };
         }
+        case "coop": {
+          s.lastOperatedAt = nowMs;
+          const welcomed = coopSpecies(s);
+          let cheered = 0;
+          for (const a of state.animals) {
+            if (!welcomed.includes(a.species) || Math.hypot(a.x - (tile.x + 0.5), a.z - (tile.z + 0.5)) > def.radius + 2) continue;
+            a.happiness = clamp(a.happiness + 3, 0, 100);
+            cheered++;
+          }
+          const who = welcomed.length === 0 ? "no one yet" : welcomed.map((sp) => ANIMAL_CATALOG[sp].name).join(", ");
+          return { ok: true, message: `Fresh straw in the Animal House (home to ${who}) — ${cheered} residents perk up.`, sound: "fence" };
+        }
         case "lantern": {
           s.charge = 1;
           s.activeUntil = nowMs + LANTERN_ACTIVE_MS;
@@ -1203,7 +1274,8 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
         }
         return fail("Nothing to remove here.");
       }
-      if (s.type === "barn" || s.type === "coop") return fail(`The ${s.type} is a permanent farm landmark.`);
+      if (s.type === "barn") return fail("The barn is a permanent farm landmark.");
+      if (s.type === "coop" && coopCount(state) <= 1) return fail("Your last Animal House is a permanent farm landmark.");
       const before = snapshotEnclosure(state);
       tile.structure = null;
       let base: string;
@@ -1222,6 +1294,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (isResult(tile)) return tile;
       const s = tile.structure;
       if (s && PERMANENT_STRUCTURES.has(s.type)) return fail("The farmhouse and coop stay put.");
+      if (s && isProtectedStructure(state, s)) return fail("Keep at least one Animal House on the farm.");
       if (s) {
         const before = snapshotEnclosure(state);
         tile.structure = null;
@@ -1267,7 +1340,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
             cancelled++;
             continue;
           }
-          if (!hasDemolishable(tile)) continue;
+          if (!hasDemolishable(state, tile)) continue;
         }
         if (raw.kind === "plant" && raw.cropId && !CROP_CATALOG[raw.cropId]) continue;
         if (raw.kind === "place_machinery" && (!raw.machineryId || !MACHINERY_CATALOG[raw.machineryId])) continue;
@@ -1334,6 +1407,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
         if (state.farmers[0]) state.farmers[0].ridingTractor = false;
       }
       tile.structure = { type: action.machineryId, placedAt: nowMs, variantSeed: rng() };
+      if (action.machineryId === "coop") tile.structure.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (tile.ground === "meadow_flower") tile.wildflower = Math.min(tile.wildflower, 0.4);
       recomputeEnclosures(state);
       return { ok: true, message: `${def.name} placed.`, sound: "fence" };
@@ -1628,6 +1702,54 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
       if (state.guestbook.length > 50) state.guestbook.length = 50;
       pushFarmEvent(state, `${visitor} signed your guestbook.`, "success", nowMs, "visitor");
       return { ok: true, message: "Thanks for signing the guestbook!", sound: "coin" };
+    }
+
+    case "move_animal": {
+      const animal = state.animals.find((a) => a.id === action.animalId);
+      if (!animal) return fail("That animal isn't here.");
+      const blocked = "Drop the animal on open unlocked ground or inside a fenced pen.";
+      if (!Number.isFinite(action.x) || !Number.isFinite(action.z)) return fail(blocked);
+      const tx = Math.floor(action.x);
+      const tz = Math.floor(action.z);
+      const tile = getTile(state, tx, tz);
+      if (!tile || !isUnlocked(state, tile)) return fail(blocked);
+      // Validate as if the animal already belonged to the destination's pen (or the open meadow).
+      if (!canAnimalOccupy(state, { ...animal, enclosureId: tile.enclosureId }, tx, tz)) return fail(blocked);
+      animal.x = tx + 0.5;
+      animal.z = tz + 0.5;
+      animal.vx = 0;
+      animal.vz = 0;
+      animal.targetX = animal.x;
+      animal.targetZ = animal.z;
+      animal.state = "grazing";
+      animal.stateTimer = 2.5;
+      // Re-resolve its pen from scratch at the drop spot.
+      if (tile.ground !== "water") animal.enclosureId = tile.enclosureId;
+      recomputeEnclosures(state);
+      animal.escaped = false;
+      state.enclosure.escapedAnimalIds = state.animals.filter((a) => a.escaped).map((a) => a.id);
+      if (animal.enclosed) {
+        animal.happiness = clamp(animal.happiness + 4, 0, 100);
+        return { ok: true, sound: SPECIES_SOUND[animal.species], message: `Placed ${animal.name} safely inside the pen!` };
+      }
+      return { ok: true, sound: SPECIES_SOUND[animal.species], message: `Moved ${animal.name} to the meadow (unenclosed).` };
+    }
+
+    case "set_coop_species": {
+      const tile = getTile(state, Math.floor(action.x), Math.floor(action.z));
+      const s = tile?.structure;
+      if (!tile || s?.type !== "coop") return fail("Select an Animal House to assign its residents.");
+      const requested = Array.isArray(action.species) ? action.species : [];
+      const clean = ANIMAL_SPECIES_LIST.filter((sp) => requested.includes(sp));
+      s.assignedSpecies = clean;
+      const names = clean.map((sp) => ANIMAL_CATALOG[sp].name);
+      const message =
+        clean.length === 0
+          ? "Animal House is now unassigned — no species call it home."
+          : clean.length === ANIMAL_SPECIES_LIST.length
+            ? "Animal House welcomes every species."
+            : `Animal House is now home to: ${names.join(", ")}.`;
+      return { ok: true, sound: "fence", message };
     }
 
     default: {

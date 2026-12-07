@@ -35,6 +35,7 @@ export type HarvestItemId = CropId | AnimalProductId | FishSpecies | ArtisanProd
 
 export type MachineryId =
   | "warehouse"
+  | "coop"
   | "sprinkler"
   | "trough"
   | "scarecrow"
@@ -47,7 +48,6 @@ export type MachineryId =
 export type StructureType =
   | "fence"
   | "gate"
-  | "coop"
   | "barn"
   | "wild_tree"
   | "rock"
@@ -133,6 +133,8 @@ export interface StructureInstance {
   charge?: number;
   /** Last timestamp (ms) a farmer operated or tended this machine */
   lastOperatedAt?: number;
+  /** Assigned animal types for Animal House (coop) — supports multiple species */
+  assignedSpecies?: AnimalSpecies[];
 }
 
 export interface PestInstance {
@@ -251,6 +253,18 @@ export interface QueuedTask {
   planId?: string;
 }
 
+export type FarmerWorkKind =
+  | "till"
+  | "water"
+  | "plant"
+  | "harvest"
+  | "fish"
+  | "build"
+  | "spray"
+  | "feed"
+  | "bell"
+  | "operate";
+
 export interface FarmerAgent {
   id: string;
   name: string;
@@ -261,6 +275,7 @@ export interface FarmerAgent {
   moving: boolean;
   working: boolean;
   workAnimTimer: number;
+  workKind?: FarmerWorkKind;
   ridingTractor: boolean;
   activeTask: QueuedTask | null;
   path: Array<{ x: number; z: number }>;
@@ -406,6 +421,8 @@ export type PlayerAction =
   | { type: "pickup_feed"; farmerId: string }
   | { type: "pickup_wheat_for_mill"; farmerId: string }
   | { type: "feed_animal"; animalId: string; farmerId?: string }
+  | { type: "move_animal"; animalId: string; x: number; z: number }
+  | { type: "set_coop_species"; x: number; z: number; species: AnimalSpecies[] }
   | { type: "spray_pest"; x: number; z: number }
   | { type: "interact_animal"; animalId: string; farmerId?: string }
   | { type: "herd_bell"; x: number; z: number }
@@ -453,6 +470,11 @@ export interface ActionResult {
     | "error";
   coinsDelta?: number;
 }
+
+export type SelectedTarget =
+  | { kind: "animal"; id: string }
+  | { kind: "farmer"; id: string }
+  | { kind: "building"; x: number; z: number };
 
 export function tileIndex(x: number, z: number): number {
   return z * WORLD_SIZE + x;

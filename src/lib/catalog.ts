@@ -361,6 +361,15 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     accentColor: "#9E6A42",
     description: "Stores harvested crops, fish & animal feed. Place extra hubs closer to new fields!",
   },
+  coop: {
+    id: "coop",
+    name: "Animal House",
+    category: "machinery",
+    cost: 140,
+    radius: 4,
+    accentColor: "#B84B3D",
+    description: "Cozy shelter for fenced pastures—select it to assign which animal species live here!",
+  },
   sprinkler: {
     id: "sprinkler",
     name: "Brass Sprinkler",

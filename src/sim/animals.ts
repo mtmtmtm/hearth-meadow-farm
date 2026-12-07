@@ -8,7 +8,14 @@ import type {
   StructureType,
 } from "../lib/types";
 import { getTile, tileIndex, WORLD_SIZE } from "../lib/types";
-import { ANIMAL_CATALOG, ANIMAL_NAMES, BABY_GROW_SECONDS, BABY_LABELS, MACHINERY_CATALOG } from "../lib/catalog";
+import {
+  ANIMAL_CATALOG,
+  ANIMAL_NAMES,
+  ANIMAL_SPECIES_LIST,
+  BABY_GROW_SECONDS,
+  BABY_LABELS,
+  MACHINERY_CATALOG,
+} from "../lib/catalog";
 import { DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
 import { clamp, createRng, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
@@ -59,12 +66,19 @@ interface TroughRef {
   s: StructureInstance;
 }
 
+interface CoopRef {
+  x: number;
+  z: number;
+  species: readonly AnimalSpecies[];
+}
+
 interface TickContext {
   state: FarmState;
   nowMs: number;
   structures: Map<StructureType, Point[]>;
   troughs: TroughRef[];
   shelters: Point[];
+  coops: CoopRef[];
   gapSet: Set<number>;
   night: boolean;
   storm: boolean;
@@ -90,6 +104,57 @@ export function canAnimalOccupy(state: FarmState, a: AnimalInstance, x: number, 
     return false;
   }
   return a.enclosureId === null ? tile.enclosureId === null : tile.enclosureId === a.enclosureId;
+}
+
+/* ------------------------------------------------------------------ */
+/* Animal Houses (coops) & species assignment                          */
+/* ------------------------------------------------------------------ */
+
+/** Every species: the default assignment for a new or legacy Animal House. */
+export const DEFAULT_COOP_SPECIES: readonly AnimalSpecies[] = ANIMAL_SPECIES_LIST;
+
+/** Species an Animal House welcomes (legacy houses without an assignment welcome everyone). */
+export function coopSpecies(s: StructureInstance | null | undefined): readonly AnimalSpecies[] {
+  if (!s || s.type !== "coop") return [];
+  return Array.isArray(s.assignedSpecies) ? s.assignedSpecies : DEFAULT_COOP_SPECIES;
+}
+
+/** Does this Animal House welcome `species`? */
+export function coopAccepts(s: StructureInstance | null | undefined, species: AnimalSpecies): boolean {
+  return coopSpecies(s).includes(species);
+}
+
+/** Does a building at (x,z) border tiles of pen `enclosureId` (its wall is part of that pen)? */
+export function bordersPen(state: FarmState, x: number, z: number, enclosureId: number): boolean {
+  for (const [dx, dz] of DIRS4) {
+    if (getTile(state, x + dx, z + dz)?.enclosureId === enclosureId) return true;
+  }
+  return false;
+}
+
+/**
+ * Nearest Animal House assigned to `species`; falls back to the nearest coop of
+ * any assignment, then the barn. Null when the farm has no shelter at all.
+ */
+export function findMatchingCoop(state: FarmState, species: AnimalSpecies, fromX: number, fromZ: number): FarmTile | null {
+  let matching: FarmTile | null = null;
+  let matchingD = Infinity;
+  let anyCoop: FarmTile | null = null;
+  let anyCoopD = Infinity;
+  let barn: FarmTile | null = null;
+  let barnD = Infinity;
+  for (const t of state.tiles) {
+    const s = t?.structure;
+    if (!s || (s.type !== "coop" && s.type !== "barn")) continue;
+    const d = Math.hypot(t.x + 0.5 - fromX, t.z + 0.5 - fromZ);
+    if (s.type === "barn") {
+      if (d < barnD) [barn, barnD] = [t, d];
+      continue;
+    }
+    if (d < anyCoopD) [anyCoop, anyCoopD] = [t, d];
+    if (coopAccepts(s, species) && d < matchingD) [matching, matchingD] = [t, d];
+  }
+  return matching ?? anyCoop ?? barn;
 }
 
 /* ------------------------------------------------------------------ */
@@ -203,6 +268,51 @@ function nearestShelter(ctx: TickContext, a: AnimalInstance): Point | null {
   return best;
 }
 
+/**
+ * The Animal House this animal calls home: an assigned coop bordering its own
+ * pen first, then the nearest assigned coop, then any nearest shelter.
+ */
+function homeShelter(ctx: TickContext, a: AnimalInstance): Point | null {
+  let best: Point | null = null;
+  let bestScore = Infinity;
+  for (const c of ctx.coops) {
+    if (!c.species.includes(a.species)) continue;
+    let score = Math.hypot(c.x + 0.5 - a.x, c.z + 0.5 - a.z);
+    if (a.enclosureId !== null && !bordersPen(ctx.state, c.x, c.z, a.enclosureId)) score += 1000;
+    if (score < bestScore) {
+      bestScore = score;
+      best = [c.x, c.z];
+    }
+  }
+  return best ?? nearestShelter(ctx, a);
+}
+
+/** Pick a walkable tile hugging `shelter` (within `maxDist`), or null if none is reachable from here. */
+function tileBesideShelter(ctx: TickContext, a: AnimalInstance, shelter: Point, maxDist: number): { x: number; z: number } | null {
+  const d = Math.hypot(shelter[0] + 0.5 - a.x, shelter[1] + 0.5 - a.z);
+  if (d > maxDist) return null;
+  let best: { x: number; z: number; d: number } | null = null;
+  for (const [dx, dz] of [...DIRS4, [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
+    const nx = shelter[0] + dx;
+    const nz = shelter[1] + dz;
+    if (!canAnimalOccupy(ctx.state, a, nx, nz)) continue;
+    const dd = Math.hypot(nx + 0.5 - a.x, nz + 0.5 - a.z);
+    if (!best || dd < best.d) best = { x: nx + 0.5, z: nz + 0.5, d: dd };
+  }
+  return best;
+}
+
+/** Stroll back toward this animal's assigned Animal House (after following the farmer). */
+function chooseHomeCoop(ctx: TickContext, a: AnimalInstance): boolean {
+  const home = homeShelter(ctx, a);
+  if (!home) return false;
+  const spot = tileBesideShelter(ctx, a, home, 14);
+  if (!spot) return false;
+  setTarget(a, spot.x + (ctx.rng() - 0.5) * 0.6, spot.z + (ctx.rng() - 0.5) * 0.6);
+  enterState(a, "wandering", 6 + ctx.rng() * 4);
+  return true;
+}
+
 function distanceFromHome(ctx: TickContext, a: AnimalInstance): number {
   const s = nearestShelter(ctx, a);
   return s ? Math.hypot(s[0] + 0.5 - a.x, s[1] + 0.5 - a.z) : 0;
@@ -227,18 +337,24 @@ function enterState(a: AnimalInstance, s: AnimalBehaviorState, timer: number): v
 }
 
 function chooseShelterHuddle(ctx: TickContext, a: AnimalInstance): boolean {
-  const shelter = nearestShelter(ctx, a);
-  if (!shelter) return false;
-  const d = Math.hypot(shelter[0] + 0.5 - a.x, shelter[1] + 0.5 - a.z);
-  if (d > 12) return false;
-  // Aim for a walkable tile hugging the shelter wall.
-  let best: { x: number; z: number; d: number } | null = null;
-  for (const [dx, dz] of [...DIRS4, [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
-    const nx = shelter[0] + dx;
-    const nz = shelter[1] + dz;
-    if (!canAnimalOccupy(ctx.state, a, nx, nz)) continue;
-    const dd = Math.hypot(nx + 0.5 - a.x, nz + 0.5 - a.z);
-    if (!best || dd < best.d) best = { x: nx + 0.5, z: nz + 0.5, d: dd };
+  // Prefer the animal's assigned Animal House (inside its own pen when enclosed),
+  // falling back to the nearest barn / coop it can actually reach.
+  const home = homeShelter(ctx, a);
+  const nearest = nearestShelter(ctx, a);
+  let shelter: Point | null = null;
+  let best: { x: number; z: number } | null = null;
+  for (const cand of [home, nearest]) {
+    if (!cand) continue;
+    const spot = tileBesideShelter(ctx, a, cand, 12);
+    if (spot) {
+      shelter = cand;
+      best = spot;
+      break;
+    }
+  }
+  if (!shelter) {
+    if (!nearest || Math.hypot(nearest[0] + 0.5 - a.x, nearest[1] + 0.5 - a.z) > 12) return false;
+    shelter = nearest;
   }
   if (best) {
     setTarget(a, best.x + (ctx.rng() - 0.5) * 0.5, best.z + (ctx.rng() - 0.5) * 0.5);
@@ -382,7 +498,7 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
     }
     case "chicken": {
       if (ctx.night && r < 0.75) {
-        const s = nearestShelter(ctx, a);
+        const s = homeShelter(ctx, a);
         if (s && Math.hypot(s[0] + 0.5 - a.x, s[1] + 0.5 - a.z) < 8) chooseShelterHuddle(ctx, a);
         else setTarget(a, a.x, a.z);
         enterState(a, "napping", 8 + ctx.rng() * 10);
@@ -479,6 +595,8 @@ function decide(ctx: TickContext, a: AnimalInstance, dt: number): void {
       setTarget(a, p.x + Math.cos(ang) * 1.1, p.z + Math.sin(ang) * 1.1);
       return;
     }
+    // The bell's spell wears off: amble back toward their own Animal House.
+    if (chooseHomeCoop(ctx, a)) return;
     enterState(a, a.enclosed ? "grazing" : "wandering", 0);
   }
 
@@ -694,6 +812,10 @@ export function tickAnimals(
 
   const structures = collectStructures(state);
   const shelters = [...(structures.get("coop") ?? []), ...(structures.get("barn") ?? [])];
+  const coops: CoopRef[] = [];
+  for (const [x, z] of structures.get("coop") ?? []) {
+    coops.push({ x, z, species: coopSpecies(getTile(state, x, z)?.structure) });
+  }
   const troughs: TroughRef[] = [];
   for (const [x, z] of structures.get("trough") ?? []) {
     const s = getTile(state, x, z)?.structure;
@@ -709,6 +831,7 @@ export function tickAnimals(
       structures,
       troughs,
       shelters,
+      coops,
       gapSet,
       night: isNightTime(state.clock.timeOfDay),
       storm: state.clock.weather === "storm",

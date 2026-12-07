@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { CROP_CATALOG, FISH_CATALOG } from "@/lib/catalog";
-import type { AnimalProductId, AnimalSpecies, CropId, FishSpecies, PestType, StructureType } from "@/lib/types";
+import type { AnimalProductId, AnimalSpecies, CropId, FarmerWorkKind, FishSpecies, PestType, StructureType } from "@/lib/types";
 
 export const STYLE_B = {
   meadow: "#a0a54f", meadowDark: "#657a43", meadowLight: "#c3bc5c", grassEdge: "#50603a",
@@ -87,7 +87,8 @@ function artist(g: CanvasRenderingContext2D) {
 
 type Artist = ReturnType<typeof artist>;
 export type GrowthStage = 0 | 1 | 2 | 3;
-export type FarmerPose = "idle" | "walk1" | "walk2" | "hoe" | "water" | "tend" | "riding";
+type FarmerWorkPose = `work_${FarmerWorkKind}`;
+export type FarmerPose = "idle" | "walk1" | "walk2" | "walkA" | "walkB" | "hoe" | "water" | "tend" | "work" | "riding" | FarmerWorkPose;
 export type AnimalPose = "idle" | "walk1" | "walk2" | "nap";
 export type CarryKind = "harvest_crop" | "harvest_fish" | "harvest_animal" | "harvest_flour" | "feed" | "wheat_to_mill";
 export const WAREHOUSE_LANTERN = [47, -51] as const;
@@ -146,14 +147,70 @@ function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_t
   g.restore();
 }
 
-function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying = false) {
+const FARMER_SKIN = "#e9a064", FARMER_SKIN_SHADE = "#bd775d";
+const FARMER_SHIRT = "#68898a", FARMER_DENIM = "#406b7d";
+
+const FARMER_WORK_STANCE: Record<FarmerWorkKind, readonly [lean: number, crouch: number, leanMotion: number, crouchMotion: number]> = {
+  till: [.09, 0, .22, 4],
+  water: [.06, 0, .16, 1.5],
+  plant: [.22, 5, .18, 6],
+  harvest: [.24, 5, .21, 8],
+  fish: [.07, 1, .23, 4],
+  build: [-.09, 0, .27, 3],
+  spray: [.10, 1, .09, 2],
+  feed: [.10, 2, .18, 4],
+  bell: [-.07, 0, .08, 0],
+  operate: [.08, 1, .13, 2],
+};
+const FARMER_WORK_BOUNDS: Record<FarmerWorkKind, readonly [width: number, height: number, bottom: number]> = {
+  till: [154, 108, 15],
+  water: [150, 110, 17],
+  plant: [136, 108, 15],
+  harvest: [136, 108, 15],
+  fish: [168, 108, 15],
+  build: [162, 124, 15],
+  spray: [158, 108, 15],
+  feed: [136, 108, 15],
+  bell: [136, 108, 15],
+  operate: [136, 108, 15],
+};
+
+function farmerWorkKind(pose: FarmerPose) {
+  return pose.startsWith("work_") ? pose.slice(5) as FarmerWorkKind : null;
+}
+
+export function farmerWorkStroke(kind: FarmerWorkKind, phase: number) {
+  const pulse = (center: number, width: number) => {
+    const distance = Math.min(1, Math.abs(phase - center) / width);
+    return .5 + .5 * Math.cos(Math.PI * distance);
+  };
+  switch (kind) {
+    case "till": return Math.max(pulse(.28, .19), .86 * pulse(.71, .24));
+    case "build": return Math.max(pulse(.29, .17), .90 * pulse(.71, .22));
+    case "water": return Math.sin(Math.PI * phase) ** .7;
+    case "plant": return pulse(.56, .60);
+    case "harvest": return pulse(.43, .51);
+    case "fish": return pulse(.56, phase < .56 ? .38 : .44);
+    case "spray": return .3 + .7 * Math.sin(TAU * phase) ** 2;
+    case "feed": return pulse(.59, .57);
+    case "bell": return Math.sin(TAU * 2 * phase);
+    case "operate": return Math.sin(TAU * phase) * Math.sin(Math.PI * phase);
+  }
+}
+
+function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying = false, workPhase = 0) {
   const { g, p, shape, line, oval, eye } = a;
   const accent = new THREE.Color(accentColor);
   const scarfShade = "#" + accent.clone().multiplyScalar(.72).getHexString();
   const scarfLight = "#" + accent.lerp(new THREE.Color(p.cream), .22).getHexString();
-  const skin = '#e9a064', shade = '#bd775d';
-  const shirt = '#68898a', denim = '#406b7d';
+  const skin = FARMER_SKIN, shade = FARMER_SKIN_SHADE;
+  const shirt = FARMER_SHIRT, denim = FARMER_DENIM;
+  const work = farmerWorkKind(pose);
+  const stroke = work ? farmerWorkStroke(work, workPhase) : 0;
   const stride = pose === 'walk1' ? -6 : pose === 'walk2' ? 6 : 0;
+  const [lean, crouch, leanMotion, crouchMotion] = work ? FARMER_WORK_STANCE[work] : [0, 0, 0, 0];
+  const bend = lean + leanMotion * stroke;
+  const dip = crouch + crouchMotion * stroke;
   g.save();
   g.translate(stride, -Math.max(0, stride) * .4);
   shape('M-9-16 Q-6-8 -8-5 Q-9 0 -19 0 Q-24-1 -21-5 L-16-9 L-16-17Z', '#624c42', '#483b36', -16, 0);
@@ -163,18 +220,29 @@ function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying 
   shape('M5-15 Q9-9 8-5 Q12-5 15-1 Q15 2 5 1 L0-1 L-1-16Z', '#715142', '#483b36', -17, 0);
   g.restore();
   g.save();
-  if (pose === 'hoe' || pose === 'tend' || pose === 'water') {
+  if (work) {
+    // The bib and head follow the hips while the short, bent legs stay above planted boots.
+    shape(`M-16 ${-32 + dip} Q-2 ${-39 + dip} 8 ${-30 + dip} L11-18 L7-10 Q2-7 -3-11 L-6-19 L-9-11 Q-14-8 -17-11 L-20-20Z`,
+      denim, "#3f5c6a", -36, -10);
+    line("M-7-20 L-9-15 M6-18 L5-13", "#b1c0ae", .85, .7);
+    g.translate(dip * .33, -29 + dip);
+    g.rotate(bend);
+    g.translate(0, 29);
+  } else if (pose === 'hoe' || pose === 'tend' || pose === 'water') {
     g.translate(5, 1);
     g.rotate(.14);
   }
-  shape('M-17-35 Q-2-42 8-31 L10-20 L7-10 Q2-7 -3-11 L-6-21 L-9-11 Q-14-8 -17-11 L-20-21Z', denim, '#3f5c6a', -40, -10);
+  if (!work) shape('M-17-35 Q-2-42 8-31 L10-20 L7-10 Q2-7 -3-11 L-6-21 L-9-11 Q-14-8 -17-11 L-20-21Z', denim, '#3f5c6a', -40, -10);
   shape('M-16-46 Q-8-49 0-47 Q8-44 12-38 L7-30 Q1-29 -4-31 Q-10-27 -19-31 Q-22-34 -20-41Z', shirt, denim, -46, -30);
   shape('M-16-45 Q-10-39 -11-35 L2-34 Q3-41 7-44 L10-41 Q6-37 7-30 Q0-26 -10-29 L-16-34 L-19-44Z', denim, '#3a5e6e', -47, -27, .8);
-  line('M-11-33 L3-32 Q3-27 -3-27 Q-10-27 -11-33 M-7-20 L-9-15 M6-18 L5-13', '#b1c0ae', .85, .7);
+  line('M-11-33 L3-32 Q3-27 -3-27 Q-10-27 -11-33', '#b1c0ae', .85, .7);
+  if (!work) line('M-7-20 L-9-15 M6-18 L5-13', '#b1c0ae', .85, .7);
   oval(-10, -37, 1.32, 1.24, p.wheat);
   oval(5, -36, 1.32, 1.24, p.wheat);
-  shape('M12-41 Q15-38 14-33 L18-28 Q21-25 17-23 Q13-22 12-26 L8-32 L8-38Z', skin, shade, -41, -22, .95);
-  shape('M-19-42 Q-14-40 -16-34 L-15-29 Q-12-27 -12-24 Q-14-20 -18-25 L-21-32 Q-23-37 -19-42Z', skin, shade, -43, -22);
+  if (!work) {
+    shape('M12-41 Q15-38 14-33 L18-28 Q21-25 17-23 Q13-22 12-26 L8-32 L8-38Z', skin, shade, -41, -22, .95);
+    shape('M-19-42 Q-14-40 -16-34 L-15-29 Q-12-27 -12-24 Q-14-20 -18-25 L-21-32 Q-23-37 -19-42Z', skin, shade, -43, -22);
+  }
   if (!carrying && (pose === "hoe" || pose === "idle")) {
     g.save();
     if (pose === "hoe") { g.translate(7, 1); g.rotate(-.45); }
@@ -213,7 +281,217 @@ function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying 
   shape('M-15-73 Q-6-72 11-76 L12-72 Q1-68 -15-70Z', accentColor, scarfShade, -76, -68, .35);
   line('M-25-66 Q-9-64 12-67 Q18-68 22-70 M-10-81 l-2 7 M-6-82 l-1 8 M-1-82 l1 7 M4-81 l2 6', p.cream, .81, .62);
   shape('M6-75 Q8-81 14-81 Q12-76 6-75Z', p.leaf, p.shade, -82, -74, .5);
+  if (work) paintFarmerWork(a, work, workPhase, stroke);
   g.restore();
+}
+
+function paintFarmerWork(a: Artist, kind: FarmerWorkKind, phase: number, stroke: number) {
+  const { g, p, shape, line, oval, leaf } = a;
+  const brassLight = "#f4cf77", brassShade = "#a8753f";
+  const aqua = "#afe8d9";
+
+  function arm(shoulder: number, elbowX: number, elbowY: number, handX: number, handY: number, open = false) {
+    const forearm = `M${shoulder} -39 Q${elbowX} ${elbowY} ${handX} ${handY}`;
+    line(forearm, p.ink, 7.1);
+    line(forearm, FARMER_SKIN, 5.1);
+    const sleeve = `M${shoulder} -39 L${shoulder + (elbowX - shoulder) * .35} ${-39 + (elbowY + 39) * .35}`;
+    line(sleeve, p.ink, 9.3);
+    line(sleeve, FARMER_SHIRT, 7.1);
+    oval(handX, handY, open ? 5 : 3.7, open ? 2.4 : 3.1, FARMER_SKIN, open ? -.28 : 0, .65);
+    line(`M${handX - .7} ${handY + 1.2} q2 .2 2.5 -1.45`, FARMER_SKIN_SHADE, .8);
+  }
+
+  function inHand(x: number, y: number, angle: number, draw: () => void) {
+    g.save();
+    g.translate(x, y);
+    g.rotate(angle);
+    draw();
+    g.restore();
+  }
+
+  function shaft(path: string, width: number, light: string = p.woodLight) {
+    line(path, p.ink, width + 1.9);
+    line(path, light, width);
+  }
+
+  function seeds(x: number, y: number, lift: number, fall: number) {
+    for (let i = 0; i < 6; i++) {
+      const travel = (phase + i * .14) % 1;
+      const dx = 3 + travel * (14 + i * 1.15);
+      oval(x + dx, y - Math.sin(travel * Math.PI) * lift + travel ** 2 * fall,
+        1.55, .92, i % 3 ? brassLight : p.wheat, .3 + travel, .38);
+    }
+  }
+
+  switch (kind) {
+    case "till": {
+      const x = 19 + 11 * stroke, y = -42 + 5 * stroke, angle = -1.24 + 1.96 * stroke;
+      inHand(x, y, angle, () => {
+        shaft("M-23 0 Q3 -1 36 0", 3.2);
+        line("M-20 -1 Q2 -2 32 -1", p.cream, .65, .68);
+        shape("M32-1 L37-1 L38 5 Q36 10 30 13 L26 9 Q32 5 32-1Z", "#a4ada1", "#55615b", -3, 13, .9);
+        line("M28 9 Q34 6 35 2", "#e1d9ae", .9);
+      });
+      arm(-15, -2, -37, x - 11 * Math.cos(angle), y - 11 * Math.sin(angle));
+      arm(9, 13, -32, x, y);
+      if (stroke > .42) {
+        const tipX = x + Math.cos(angle) * 32, tipY = y + Math.sin(angle) * 32 + 4;
+        for (let i = 0; i < 4; i++) {
+          const dx = (i - 1.5) * (4 + 4 * stroke);
+          const dy = 3 + (i % 3) * 2 + (1 - stroke) * 10;
+          oval(tipX + dx, tipY - dy, 1.8 - i * .22, 1.2, i % 2 ? p.earth : p.clay, i * .6, .4);
+        }
+        line(`M${tipX + 5} ${tipY + 1} q4 -3 8 -2`, p.woodDark, .9, .65);
+      }
+      break;
+    }
+    case "water": {
+      const x = 24 + 4 * stroke, y = -36 + 3 * stroke, angle = -.13 + .63 * stroke;
+      inHand(x, y, angle, () => {
+        shaft("M-8 2 C-13 -12 7 -13 8 1 M-9 4 C-22 -1 -23 14 -7 15", 2, brassLight);
+        shape("M-12 3 Q-2-1 13 3 L13 18 Q2 23 -11 17Z M11 10 Q19 4 26-2 L29 2 L13 16Z",
+          "#88aea0", p.deep, 0, 22, 1.1);
+        oval(26.5, -.3, 3.4, 2.3, brassLight, -.5, .72);
+        line("M-9 7 Q1 3 10 6 M-9 16 Q0 20 10 17 M-7 9 L-7 14", "#e0e8c6", 1.03);
+      });
+      arm(-15, -5, -23, x - 10, y + 11);
+      arm(9, 12, -32, x, y - 5);
+      const spoutX = x + 28 * Math.cos(angle), spoutY = y + 28 * Math.sin(angle);
+      if (stroke > .1) {
+        for (let i = 0; i < 7; i++) {
+          const fall = (phase * 2 + i / 7) % 1;
+          const dx = 2 + fall * (10 + i % 3 * 2) * stroke;
+          const dy = -3 * Math.sin(fall * Math.PI) + 18 * fall ** 2;
+          oval(spoutX + dx, spoutY + dy, .94, 1.85, i % 2 ? aqua : "#d8f4dd", -.55 + fall * .5, .26);
+        }
+        line(`M${spoutX + 1} ${spoutY} q4 -4 ${3 + stroke * 6} 0`, aqua, 1.15, .85);
+      }
+      break;
+    }
+    case "plant": {
+      shape("M-22-31 Q-15-34 -10-29 L-11-17 Q-18-13 -24-18Z", p.woodLight, p.wood, -32, -15, .8);
+      line("M-22-28 Q-17-25 -11-28 M-22-23 Q-18-21 -12-23 M-22-19 L-14-19 M-19-27 L-20-19 M-15-27 L-16-18", p.woodDark, .73);
+      oval(-17, -28, 1.2, .76, p.wheat, -.2);
+      arm(-16, -23, -32, -18, -29);
+      const x = 15 + stroke * 20, y = -35 + stroke * 4;
+      arm(8, 14, -23, x, y, stroke > .38);
+      if (stroke > .38) seeds(x, y, 5, 9);
+      break;
+    }
+    case "harvest": {
+      const x = 20 + stroke * 8, y = -32 - stroke;
+      const bunchX = 20 - stroke * 10, bunchY = -25 + stroke * 4;
+      shape(`M${bunchX - 3} ${bunchY} q-4 -4 -1 -7 q4 -3 8 0 q3 3 -1 8Z`, p.brightRed, p.red, bunchY - 7, bunchY + 1, .63);
+      leaf(bunchX, bunchY - 5, 10, -.51, p.leaf);
+      leaf(bunchX + 2, bunchY - 6, 8, .48, p.shoot);
+      arm(-15, -6, -22, bunchX, bunchY);
+      inHand(x, y, -.65 + stroke * .31, () => {
+        shaft("M-5 0 L13 0", 3.7);
+        shape("M10-2 C26-6 33 5 27 14 Q26 4 12 2Z", "#c2c7ac", "#687571", -4, 13, .92);
+        line("M15-1 Q27-1 28 9", "#fff1ce", 1);
+      });
+      arm(9, 19, -32, x, y);
+      break;
+    }
+    case "fish": {
+      const x = 20 + stroke * 9, y = -37, angle = -.52 + stroke * .78;
+      inHand(x, y, angle, () => {
+        shaft("M-21 0 Q5-1 30 0", 3.1, "#dab477");
+        line("M-9-2 v4 M5-2 v4 M18-2 v4", p.woodDark, 1.1);
+        shape("M29-4 Q36-12 48-6 Q51 0 47 6 L42 14 Q36 17 32 9Z", "#8c9e865e", null, 0, 0, .65);
+        line("M32-4 L43 13 M37-7 L46 8 M44-7 L48 3 M34 10 L49-1 M32 4 L46-5 M37 14 L48 6", "#d1c4a2", .85);
+        oval(39, -2, 11, 6.3, "#698c7f46", -.1, 1.22);
+        line("M30-4 Q37-11 46-7", brassLight, 1.15);
+      });
+      arm(-15, -4, -26, x - 13 * Math.cos(angle), y - 13 * Math.sin(angle));
+      arm(9, 15, -31, x, y);
+      if (stroke > .45) {
+        const splashX = x + 39 * Math.cos(angle), splashY = y + 39 * Math.sin(angle) + 10;
+        line(`M${splashX - 10} ${splashY} q5 3 16 1 M${splashX - 5} ${splashY - 1} q1 -5 -3 -8 M${splashX + 3} ${splashY} q4 -8 8 -8`, aqua, 1.4);
+        oval(splashX - 11, splashY - 10 - 2 * stroke, 1.25, 2.1, aqua, -.64, .33);
+        oval(splashX + 9, splashY - 11 - 3 * stroke, 1.15, 1.8, aqua, .6, .33);
+      }
+      break;
+    }
+    case "build": {
+      const x = 26 + stroke * 7, y = -68 + stroke * 30, angle = -1.97 + stroke * 2.6;
+      inHand(x, y, angle, () => {
+        shaft("M-9 0 L19 0", 3.7);
+        shape("M15-10 Q21-12 26-9 L27 10 Q21 13 14 9Z", p.woodLight, p.woodDark, -12, 12, 1.08);
+        shape("M14-10 L17-10 L17 10 L14 9Z M23-10 L27-8 L28 9 L24 11Z", brassLight, brassShade, -11, 11, .55);
+        line("M20-7 L19 6 M22-5 L22 3", p.woodDark, .91);
+      });
+      arm(-15, -17, -26, -6 + stroke * 9, -24 - stroke * 2);
+      arm(9, 25, -39 - (1 - stroke) * 7, x, y);
+      if (stroke > .6) {
+        const tipX = x + 20 * Math.cos(angle), tipY = y + 20 * Math.sin(angle);
+        line(`M${tipX + 6} ${tipY + 3} l8 -4 m-10 8 l6 1 m-10 2 l3 4`, brassLight, 1.5);
+      }
+      break;
+    }
+    case "spray": {
+      const x = 19, y = -29 - stroke * 3;
+      inHand(x, y, -.13 - stroke * .14, () => {
+        shape("M-8-5 Q0-8 8-4 L9 13 Q7 20 -2 17 Q-9 16 -10 11Z", brassLight, brassShade, -7, 18, 1.05);
+        shape("M-8 1 Q0-2 8 1 L8 7 Q1 10 -9 7Z", p.shoot, p.shade, 0, 8, .52);
+        shaft("M-7-5 Q-2-10 24-8", 3.4, brassLight);
+        shape("M21-10 L27-11 L29-7 L22-5Z", brassLight, brassShade, -11, -4, .67);
+        shaft(`M-6-7 L${-9 - stroke * 9} -8`, 2.6, p.woodLight);
+        line(`M${-9 - stroke * 9} -11 v6`, p.woodDark, 2.8);
+      });
+      arm(-15, -8, -32, x - 9 - stroke * 9, y - 8);
+      arm(9, 12, -28, x, y + 2);
+      for (let i = 0; i < 3; i++) {
+        const drift = (phase * 2 + i / 3) % 1;
+        oval(x + 29 + 17 * drift, y - 13 - 3 * drift + i * 3.4, 3 + 5 * drift, 2.4 + 2.3 * drift,
+          i % 2 ? "#dbe8a870" : "#b8cf847d", -.29);
+      }
+      line(`M${x + 29} ${y - 13} q7 -3 12 -1`, "#e1efbc", .9, .7);
+      break;
+    }
+    case "feed": {
+      const x = 20 + stroke * 14, y = -30 + stroke * 9;
+      arm(-15, -21, -30, -17, -23);
+      arm(9, 15, -24, x, y, true);
+      if (stroke > .35) {
+        seeds(x, y, 7, 12);
+        inHand(x + 12 + phase * 4, y - 12 - phase * 9, .16, () => {
+          shape("M0 4 C-11-2 -4-8 0-4 C4-9 10-3 0 4Z", p.blossom, "#d27c6c", -6, 4, .51);
+          oval(-2.5, -3, 1.1, .65, p.cream, -.42);
+        });
+      }
+      break;
+    }
+    case "bell": {
+      const x = 32 + 2 * stroke, y = -75 - 4 * Math.sin(Math.PI * phase);
+      arm(-15, -20, -29, -16, -23);
+      arm(9, 25, -44, x, y);
+      inHand(x + 2, y + 2, stroke * .39 - .1, () => {
+        line("M0 -1 v4 M0 15 v5", p.ink, 2.5);
+        oval(0, 19, 2.1, 2.3, brassShade, 0, .58);
+        shape("M-4 1 Q0-2 4 1 Q7 4 7 10 Q8 13 11 15 Q11 19 0 18 Q-11 18 -11 15 Q-8 13 -7 9 Q-7 4 -4 1Z",
+          brassLight, brassShade, 0, 18, .99);
+        line("M-6 10 Q-5 3 -2 3 M-9 15 Q0 18 9 15", p.cream, 1.14);
+      });
+      const arcX = x + 13 + Math.abs(stroke) * 3;
+      line(`M${arcX} ${y + 3} q5 4 2 9 M${arcX + 5} ${y + 1} q7 6 3 14`, p.ink, 1.05, .87);
+      line(`M${arcX + 2} ${y + 2} q5 4 2 9`, brassLight, 1.18);
+      break;
+    }
+    case "operate": {
+      const x = 25 + 3 * stroke, y = -35 + 5 * stroke, angle = -.4 + stroke * .91;
+      inHand(x, y, angle, () => {
+        shape("M-10-3 L10-2 Q12-7 19-8 L24-6 L18-3 L18 2 L24 5 Q19 10 13 6 L10 3 L-10 4 Q-14 1 -10-3Z",
+          brassLight, brassShade, -8, 9, 1.02);
+        line("M-8-1 L10 0 Q12-4 16-5", p.cream, .88);
+        oval(-9.5, 0, 1.5, 1.25, p.woodDark, 0);
+        line("M20-12 l2-5 m4 7 l4-3 m-4 19 l5 2", brassLight, 1.4, .89);
+      });
+      arm(-15, -5, -25, x - 8, y + 5);
+      arm(9, 16, -30, x, y);
+      break;
+    }
+  }
 }
 
 function paintCow(a: Artist, pose: AnimalPose, variant: number, baby: boolean) {
@@ -1291,11 +1569,10 @@ type Draw = (artist: Artist) => void;
 export class StyleBAtlas {
   private readonly cache = new Map<string, StyleBSprite>();
 
-  private sprite(key: string, width: number, height: number, bottom: number, draw: Draw, textureGrain = true) {
+  private sprite(key: string, width: number, height: number, bottom: number, draw: Draw, textureGrain = true, density = 3) {
     const cached = this.cache.get(key);
     if (cached) return cached;
     const canvas = document.createElement("canvas");
-    const density = 3;
     canvas.width = width * density;
     canvas.height = height * density;
     const g = canvas.getContext("2d");
@@ -1325,7 +1602,19 @@ export class StyleBAtlas {
     return result;
   }
 
-  farmer(pose: FarmerPose, accentColor = DEFAULT_FARMER_ACCENT, carrying = false) {
+  farmer(pose: FarmerPose, accentColor = DEFAULT_FARMER_ACCENT, carrying = false, workPhase = .5) {
+    if (pose === "walkA") pose = "walk1";
+    if (pose === "walkB") pose = "walk2";
+    if (pose === "work") pose = "hoe";
+    const work = farmerWorkKind(pose);
+    if (work) {
+      // Sample a bounded set of ink frames and share them across repeat chores.
+      const intervals = 8;
+      const frame = Math.round(THREE.MathUtils.clamp(workPhase, 0, 1) * intervals);
+      const [width, height, bottom] = FARMER_WORK_BOUNDS[work];
+      return this.sprite(`farmer/${pose}/${accentColor}/${frame}`, width, height, bottom,
+        a => paintFarmer(a, pose, accentColor, false, frame / intervals), true, 2);
+    }
     return this.sprite("farmer/" + pose + "/" + accentColor + "/" + carrying, 106, 100, 7, a => {
       if (pose === "riding") paintTractor(a, accentColor);
       else paintFarmer(a, pose, accentColor, carrying);
