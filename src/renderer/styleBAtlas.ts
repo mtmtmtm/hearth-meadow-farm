@@ -3839,6 +3839,35 @@ export class StyleBAtlas {
     return this.sprite(`village/${tier}`, 174, 117, 8, a => paintVillage(a, tier));
   }
 
+  rainbow() {
+    return this.sprite("weather/rainbow", 160, 86, 43, ({ g }) => {
+      // Feather the pigment across the bow and fade its feet into the meadow.
+      g.save();
+      g.translate(0, 34);
+      g.scale(1, .72);
+      const pigment = g.createRadialGradient(0, 0, 59, 0, 0, 76);
+      pigment.addColorStop(0, "#bcadd500");
+      pigment.addColorStop(.19, "#bcadd577");
+      pigment.addColorStop(.34, "#a9c8cf8a");
+      pigment.addColorStop(.48, "#c3d3a998");
+      pigment.addColorStop(.63, "#f4d99fa6");
+      pigment.addColorStop(.80, "#edb2999c");
+      pigment.addColorStop(1, "#edb29900");
+      g.fillStyle = pigment;
+      g.fillRect(-80, -77, 160, 77);
+      g.restore();
+
+      const fade = g.createLinearGradient(0, -22, 0, 32);
+      fade.addColorStop(0, "#fff");
+      fade.addColorStop(.45, "#ffffff99");
+      fade.addColorStop(1, "#ffffff00");
+      g.globalCompositeOperation = "destination-in";
+      g.fillStyle = fade;
+      g.fillRect(-80, -43, 160, 86);
+      g.globalCompositeOperation = "source-over";
+    }, false);
+  }
+
   hitch(implement: TractorImplementId) {
     return this.sprite(`hitch/${implement}`, 62, 30, 5, a => paintHitch(a, implement));
   }
@@ -3854,6 +3883,25 @@ export class StyleBAtlas {
       g.setLineDash([]);
       oval(0, 0, 3, 3, p.pond);
     }, false);
+  }
+
+  pondBlueprint(tool: "dig_pond" | "fill_pond") {
+    return this.sprite(`pond/blueprint/${tool}`, 64, 64, 32, ({ p, shape, line }) => {
+      const rim = "M-28-15 Q-29-26-17-27 Q-1-30 11-27 Q28-29 28-12 L29 15 Q29 27 15 28 Q0 30-15 27 Q-29 27-28 14Z";
+      const surface = "M-24-12 Q-24-22-15-23 Q-2-25 10-23 Q24-25 24-11 L25 12 Q25 23 14 24 Q-1 26-14 23 Q-25 23-24 13Z";
+      if (tool === "dig_pond") {
+        shape(rim, p.earth, p.stone, -28, 28, 0);
+        shape(surface, p.deep, p.pond, -24, 24, 0);
+        line("M-20-15 Q-15-22-5-21 M2-21 Q14-22 19-17", p.deep, 2.6, .8);
+        line("M-17-1 Q-10-4-2-2 M2 10 Q10 7 17 9 M-9 16 Q-4 14 1 15", p.foam, 1.6, .82);
+      } else {
+        shape(rim, p.stone, p.earth, -28, 28, 0);
+        shape(surface, p.meadowLight, p.meadowDark, -24, 24, 0);
+        line("M-17-6 l-3-5 M-17-6 l2-7 M7-9 l-1-6 M7-9 l4-4 M-6 13 l-3-6 M-6 13 l3-8 M14 10 l4-6",
+          p.grassEdge, 1.55, .8);
+        line("M-21 15 l5-1 M0-16 l5-1 M9 16 l6-2", p.cream, 1.5, .72);
+      }
+    });
   }
 
   farmhouseLights(tier: 1 | 2 | 3 = 1) {

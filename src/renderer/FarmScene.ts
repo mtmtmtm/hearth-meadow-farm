@@ -7,6 +7,7 @@ import {
   type WeatherType,
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
+import { isRainbowEventActive } from "@/sim/events";
 import {
   FARMER_CARRY_ANCHOR, FARMER_WALK_CYCLE, FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES,
   WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
@@ -14,6 +15,7 @@ import {
 } from "./styleBAtlas";
 
 type TilePoint = { x: number; z: number };
+type PondTool = "dig_pond" | "fill_pond";
 type ActorPick = { animalId?: string; farmerId?: string; companionId?: string; merchantClicked?: boolean };
 type Pick = { tile: TilePoint } & ActorPick;
 type ArtMesh = THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
@@ -42,7 +44,9 @@ const CAMERA_TILT = DIAGONAL.y / DIAGONAL.length();
 // Frame the farmhouse roof, starter pen and pond together.
 const HOME_CENTER = new THREE.Vector3(17.5, 0, 15.5);
 const DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
-const PAINT_TOOLS = new Set<ToolMode>(["till", "plant", "water", "harvest", "fish", "fence", "ditch", "hedgerow", "spray", "demolish"]);
+const PAINT_TOOLS = new Set<ToolMode>([
+  "till", "plant", "water", "harvest", "fish", "fence", "ditch", "dig_pond", "fill_pond", "hedgerow", "spray", "demolish",
+]);
 const CARRY_ART: Record<(typeof HARVEST_ITEMS)[keyof typeof HARVEST_ITEMS]["kind"], CarryKind> = {
   crop: "harvest_crop", fish: "harvest_fish", animal: "harvest_animal", artisan: "harvest_flour",
 };
@@ -98,13 +102,23 @@ function ditchSource(tile: FarmTile | null) {
   return tile?.ground === "water" || tile?.structure?.type === "water_tower";
 }
 
+function isPondTool(kind: ToolMode | FarmPlan["kind"]): kind is PondTool {
+  return kind === "dig_pond" || kind === "fill_pond";
+}
+
+function canShapePond(state: FarmState, tile: FarmTile, tool: PondTool) {
+  if (!state.unlockedParcels.includes(tile.parcelId) || tile.structure || tile.hasDitch) return false;
+  const suitable = tool === "fill_pond" ? tile.ground === "water" && !tile.fish
+    : tile.ground !== "water" && !tile.crop && !tile.onFire;
+  return suitable && !state.animals.some(animal => Math.floor(animal.x) === tile.x && Math.floor(animal.z) === tile.z);
+}
+
 function floodedBank(state: FarmState, tile: FarmTile) {
   return DIRECTIONS.findIndex(([dx, dz]) => getTile(state, tile.x + dx, tile.z + dz)?.ground === "water");
 }
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
 const CELEBRATIONS = ["blossom_picnic", "firefly_concert", "harvest_bonfire", "solstice_lanterns"] as const;
-/** Rainbow events stay sim-only — no screen-fixed overlay (was NDC full-screen). */
 const VISUAL_EVENTS = ["butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
 type Celebration = typeof CELEBRATIONS[number];
 const MAX_DEW_PATCHES = 72;
@@ -120,13 +134,14 @@ interface WeatherArt {
   snow?: boolean;
   flood?: boolean;
   warmHaze?: boolean;
+  rainbow?: boolean;
 }
 
 function weatherArt(weather: WeatherType): WeatherArt {
   switch (weather) {
     case "sunny":
-    case "breezy":
-    case "rainbow": return {};
+    case "breezy": return {};
+    case "rainbow": return { rainbow: true };
     case "rain": return { rain: .29 };
     case "storm": return { rain: .29, storm: true };
     case "fog": return { fog: 1 };
@@ -1318,7 +1333,9 @@ export class FarmScene {
   private readonly cursor = new THREE.Vector2();
   private readonly pointer = new THREE.Vector2();
   private readonly sky: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly rainbow: ArtMesh;
   private readonly tint = new THREE.Color(0xffffff);
+  private readonly rainbowTint = new THREE.Color("#fffafb");
   private readonly winterTint = new THREE.Color("#e3e8d4");
   private readonly tintedWeather = new THREE.Color("#8695a0");
   private readonly skyWeather = new THREE.Color("#58697a");
@@ -1357,6 +1374,7 @@ export class FarmScene {
   private readonly paintTiles: TilePoint[] = [];
   private readonly paintMarks: ArtMesh[] = [];
   private readonly paintGhosts: ArtMesh[] = [];
+  private readonly pondGhosts: GroundMesh[] = [];
   private readonly taskMarks: ArtMesh[] = [];
   private readonly gapMarks: ArtMesh[] = [];
   private readonly placementFrames: GroundMesh[] = [];
@@ -1405,6 +1423,7 @@ export class FarmScene {
   private blizzardAmount = 0;
   private floodAmount = 0;
   private warmHazeAmount = 0;
+  private rainbowAmount = 0;
   private nightAmount = 0;
   private elapsed = 0;
   private worldKey = "";
@@ -1427,6 +1446,11 @@ export class FarmScene {
 
     this.scene.fog = this.fog;
     this.sky = this.createSky();
+    this.rainbow = this.effect(this.atlas.rainbow(), this.scene);
+    // An upright bow over the far meadow stays in place as the camera pans and zooms.
+    this.rainbow.position.set(WORLD_SIZE * .30, 1.9, WORLD_SIZE * .30);
+    this.rainbow.rotation.y = Math.PI / 4;
+    this.rainbow.scale.set(16, 7, 1);
     this.terrain = new Terrain(this.scene);
     this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
     this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
@@ -2365,7 +2389,7 @@ export class FarmScene {
       this.clearEcologyActors();
       for (const type of VISUAL_EVENTS) this.eventAmount[type] = 0;
       this.rainAmount = this.stormAmount = this.fogAmount = this.blizzardAmount = 0;
-      this.floodAmount = this.warmHazeAmount = 0;
+      this.floodAmount = this.warmHazeAmount = this.rainbowAmount = 0;
       this.previousTiles.clear();
       this.penKey = "";
     }
@@ -2548,19 +2572,12 @@ export class FarmScene {
     const now = Date.now();
     const motion = this.reducedMotion ? .35 : 1;
     const crew = state.farmers?.length ? state.farmers : [state.player];
-    const tractorOut = crew.some((farmer) => farmer.ridingTractor);
+    const tractorOut = state.player.ridingTractor || crew.some(farmer => farmer.ridingTractor);
     for (const [index, { animated, figures, pond, gate, weather }] of this.tileArt) {
       const tile = state.tiles[index];
       if (weather) this.animateTileWeather(weather, t, wind, windVector);
       const structure = tile?.structure;
       const active = (structure?.activeUntil ?? 0) > now;
-      // Parked pad hides while a farmer is driving — the rider sprite carries the tractor art.
-      if (structure?.type === "tractor") {
-        for (const figure of figures) {
-          figure.mesh.visible = !tractorOut;
-          if (figure.shadow) figure.shadow.visible = !tractorOut;
-        }
-      }
       const gateIsCurrent = gate && structure?.type === "gate" && structure.placedAt === gate.placedAt;
       if (gateIsCurrent) {
         const passing = (structure.passingOpenUntil ?? 0) > now || crew.some(farmer => {
@@ -2783,6 +2800,13 @@ export class FarmScene {
         }
       }
       for (const figure of figures) {
+        if (structure?.type === "tractor") {
+          figure.mesh.visible = !tractorOut;
+          if (tractorOut) {
+            if (figure.shadow) figure.shadow.visible = false;
+            continue;
+          }
+        }
         if (!gateIsCurrent || figure !== gate.leaf) this.updateShadow(figure);
       }
     }
@@ -3270,8 +3294,13 @@ export class FarmScene {
     this.blizzardAmount = damp(this.blizzardAmount, Number(Boolean(weather.snow)), 2.1, blendTime);
     this.floodAmount = damp(this.floodAmount, Number(Boolean(weather.flood || clock.flooding)), 1.45, blendTime);
     this.warmHazeAmount = damp(this.warmHazeAmount, Number(Boolean(weather.warmHaze || clock.brushfire)), 1.65, blendTime);
+    const rainbow = weather.rainbow || isRainbowEventActive(state, Date.now());
+    this.rainbowAmount = damp(this.rainbowAmount, Number(rainbow), 1.65, blendTime);
     const strength = clamp(this.rainAmount * .53 + this.stormAmount * .17, 0, 1);
     this.nightAmount = damp(this.nightAmount, lerp(first.night, next.night, fraction), 3.8, blendTime);
+    const rainbowLight = this.rainbowAmount * (1 - .85 * this.nightAmount);
+    this.rainbow.material.opacity = rainbowLight * .86;
+    this.rainbow.visible = rainbowLight > .008;
     const simulatedFlash = ((t + state.seed * .17) % 19 + 19) % 19;
     const pulse = !this.reducedMotion && weather.storm
       ? Math.max(clock.lightningFlash || 0, .24 * Math.exp(-17 * simulatedFlash)) * .46 : 0;
@@ -3290,7 +3319,8 @@ export class FarmScene {
     this.tint.copy(first.tint).lerp(next.tint, fraction);
     if (clock.season === "winter") this.tint.lerp(this.winterTint, .28 * (1 - this.nightAmount));
     this.tint.lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse)
-      .lerp(this.snowTint, this.blizzardAmount * .27).lerp(this.emberHaze, this.warmHazeAmount * .10);
+      .lerp(this.snowTint, this.blizzardAmount * .27).lerp(this.emberHaze, this.warmHazeAmount * .10)
+      .lerp(this.rainbowTint, rainbowLight * .22);
     for (const material of this.solidMaterials.values()) material.color.copy(this.tint);
     for (const { pad } of this.tileArt.values()) pad?.material.color.copy(this.tint);
     const arcIndex = SUN_ARC.findIndex(frame => frame.at > time);
@@ -3817,6 +3847,12 @@ export class FarmScene {
       && !(state.plans ?? []).some(plan => plan.x === tile.x && plan.z === tile.z && plan.kind === "stock_fish");
   }
 
+  private placePondGhost(index: number, tool: PondTool, x: number, z: number, opacity: number) {
+    const art = this.atlas.pondBlueprint(tool);
+    const ghost = this.pondGhosts[index] ?? (this.pondGhosts[index] = this.makeGroundMark(art, .064, 2));
+    this.placeGroundMark(ghost, art, x + .5, z + .5, 1, opacity);
+  }
+
   private placementFootprint(state: FarmState, type: MachineryId, x: number, z: number,
     frames: GroundMesh[], index: number, lift: number) {
     const { w, h } = getStructureFootprint(type);
@@ -3856,6 +3892,7 @@ export class FarmScene {
   private updatePlans(state: FarmState, plans: FarmPlan[], t: number) {
     let frameIndex = 0;
     let ghostIndex = 0;
+    let pondGhostIndex = 0;
     const ditches = new Set<number>(), hedges = new Set<number>();
     for (const { kind, x, z } of plans) {
       if (kind === "ditch") ditches.add(tileIndex(x, z));
@@ -3885,6 +3922,10 @@ export class FarmScene {
         this.placeGroundMark(frame, frameArt, x + .5, z + .5, 1, opacity);
       }
 
+      if (isPondTool(kind)) {
+        this.placePondGhost(pondGhostIndex++, kind, x, z, .48);
+        continue;
+      }
       const art = this.planGhostArt(state, plan, ditches, hedges);
       if (!art) continue;
       let ghost = this.planGhosts[ghostIndex++];
@@ -3926,6 +3967,7 @@ export class FarmScene {
     }
     for (let i = frameIndex; i < this.planFrames.length; i++) this.planFrames[i].visible = false;
     for (let i = ghostIndex; i < this.planGhosts.length; i++) this.planGhosts[i].visible = false;
+    return pondGhostIndex;
   }
 
   private updateSelection(state: FarmState, t: number) {
@@ -4009,7 +4051,8 @@ export class FarmScene {
     const hover = this.hoverTile;
     const tool = this.options.getTool();
     const plans = state.plans ?? [];
-    this.updatePlans(state, plans, t);
+    let pondGhostIndex = this.updatePlans(state, plans, t);
+    const pondTool = isPondTool(tool) ? tool : null;
     const plot = hover && getTile(state, hover.x, hover.z);
     this.updateSelection(state, t);
     this.updateCarryPreview(state, carriedId, plot, t);
@@ -4037,6 +4080,8 @@ export class FarmScene {
       const unlocked = state.unlockedParcels.includes(plot.parcelId);
       if (fishArt && !this.options.isVisiting() && this.canStockFish(state, plot)) {
         this.fishBlueprint(this.ghost, fishArt, x, z, t, .061);
+      } else if (pondTool && this.canPaint(pondTool) && canShapePond(state, plot, pondTool)) {
+        this.placePondGhost(pondGhostIndex++, pondTool, plot.x, plot.z, .72);
       } else if ((tool === "ditch" || tool === "hedgerow") && !this.options.isVisiting() && unlocked
         && plot.ground !== "water" && !plot.structure && (tool === "ditch" ? !plot.hasDitch : !plot.crop)) {
         const art = tool === "ditch" ? this.ditchBlueprint(state, plot.x, plot.z, EMPTY_TILE_SET)
@@ -4073,6 +4118,8 @@ export class FarmScene {
       if (fishArt) {
         const ghost = this.overlayMesh(this.paintGhosts, index, fishArt);
         this.fishBlueprint(ghost, fishArt, tile.x + .5, tile.z + .5, t, .064);
+      } else if (pondTool) {
+        this.placePondGhost(pondGhostIndex++, pondTool, tile.x, tile.z, .72);
       } else if (pendingLine) {
         const x = tile.x + .5, z = tile.z + .5;
         if (tool === "ditch") {
@@ -4090,6 +4137,7 @@ export class FarmScene {
     }
     for (let i = index; i < this.paintMarks.length; i++) this.paintMarks[i].visible = false;
     for (let i = fishArt || pendingLine ? index : 0; i < this.paintGhosts.length; i++) this.paintGhosts[i].visible = false;
+    for (let i = pondGhostIndex; i < this.pondGhosts.length; i++) this.pondGhosts[i].visible = false;
 
     index = 0;
     for (const task of state.player.taskQueue) {
@@ -4326,12 +4374,18 @@ export class FarmScene {
       }
       return;
     }
+    const pondTool = isPondTool(tool) ? tool : null;
     for (let z = minZ; z <= maxZ; z++) {
       for (let x = minX; x <= maxX; x++) {
         if (tool === "fence" && x > minX && x < maxX && z > minZ && z < maxZ) continue;
         const plot = getTile(state, x, z);
-        if (!plot || !state.unlockedParcels.includes(plot.parcelId)) continue;
-        if (tool === "fish" ? !this.canStockFish(state, plot) : plot.ground === "water") continue;
+        if (!plot) continue;
+        if (pondTool) {
+          if (!canShapePond(state, plot, pondTool)) continue;
+        } else {
+          if (!state.unlockedParcels.includes(plot.parcelId)) continue;
+          if (tool === "fish" ? !this.canStockFish(state, plot) : plot.ground === "water") continue;
+        }
         this.paintTiles.push({ x, z });
       }
     }
@@ -4558,7 +4612,7 @@ export class FarmScene {
       puff.removeFromParent();
       puff.material.dispose();
     }
-    for (const mesh of [...this.placementFrames, ...this.planFrames, ...this.planGhosts]) mesh.material.dispose();
+    for (const mesh of [...this.placementFrames, ...this.planFrames, ...this.planGhosts, ...this.pondGhosts]) mesh.material.dispose();
     for (const { mesh } of this.flies) mesh.material.dispose();
     for (const mesh of [this.selectionMark, this.dropMark, this.carriedAnimal, this.carryShadow]) mesh.material.dispose();
     this.terrain.dispose();

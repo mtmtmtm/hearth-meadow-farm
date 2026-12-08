@@ -362,7 +362,8 @@ test("till, plant, water, harvest, sell", () => {
   assert.equal(act(s, { type: "plant", x: 13, z: 16, cropId: "pumpkin" }).ok, false, "no pumpkin seeds");
   getTile(s, x, z)!.moisture = 0.2;
   assert.ok(act(s, { type: "water", x, z }).ok);
-  assert.ok(getTile(s, x, z)!.moisture >= 0.95);
+  // A watering can is a stopgap: it soaks an unirrigated bed to 0.78 (ditch-fed beds reach 0.95).
+  assert.equal(getTile(s, x, z)!.moisture, engine.HAND_WATER_MOISTURE);
   assert.equal(act(s, { type: "harvest", x, z }).ok, false, "not ripe yet");
   getTile(s, x, z)!.crop!.growth = 1;
   const h = act(s, { type: "harvest", x, z });
@@ -5335,11 +5336,16 @@ test("dig_pond scoops a sunken water tile; fill_pond restores meadow (and needs 
   );
   assert.ok(spot, "need a clear grass tile");
   const { x, z } = spot!;
+  const ground = spot!.elevation;
   const dig = act(s, { type: "dig_pond", x, z });
   assert.ok(dig.ok, dig.message);
+  const nextToPond = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => getTile(s, x + dx, z + dz)?.ground === "water");
   const pond = getTile(s, x, z)!;
   assert.equal(pond.ground, "water");
-  assert.ok(pond.elevation <= 0.05);
+  assert.ok(pond.elevation <= ground && (ground === 0 || pond.elevation < ground), `a dug pond sits below its ground (${pond.elevation} vs ${ground})`);
+  if (!nextToPond && ground > engine.POND_MIN_ELEVATION + engine.POND_DIG_DEPTH) {
+    assert.ok(Math.abs(pond.elevation - (ground - engine.POND_DIG_DEPTH)) < 1e-9);
+  }
   assert.equal(act(s, { type: "dig_pond", x, z }).ok, false, "already water");
   // A fish in the tile blocks landfill until removed.
   pond.fish = { species: "carp", stockedAt: T0, growth: 1, fedBoost: 0, variantSeed: 0.4 };
@@ -5350,6 +5356,154 @@ test("dig_pond scoops a sunken water tile; fill_pond restores meadow (and needs 
   const land = getTile(s, x, z)!;
   assert.equal(land.ground, "grass");
   assert.ok(land.elevation > 0.05);
+});
+
+console.log("\nSim sanity pass — tractor drivers, swath heading, hillside ponds, hand watering");
+
+/** Tractor placed at (14,22) and boarded by a freshly hired second farmer. */
+function crewDriverFarm(): { s: FarmState; clara: FarmState["farmers"][number] } {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  act(s, { type: "buy_machinery", machineryId: "tractor" });
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 22, machineryId: "tractor" }).ok);
+  act(s, { type: "hire_farmer" });
+  const clara = s.farmers[1];
+  assert.ok(act(s, { type: "operate_machine", x: 14, z: 22, farmerId: clara.id }).ok);
+  assert.equal(clara.ridingTractor, true);
+  assert.equal(s.player.ridingTractor, false);
+  return { s, clara };
+}
+
+test("till: a non-lead driver gets the tractor swath and implements via farmerId", () => {
+  const { s, clara } = crewDriverFarm();
+  assert.ok(act(s, { type: "buy_implement", implementId: "plow" }).ok);
+  for (const x of [9, 10, 11]) bare(s, x, 25).fertility = 0.75;
+  clara.x = 30;
+  clara.z = 30; // far away → legacy east–west strip
+  const t = act(s, { type: "till", x: 10, z: 25, farmerId: clara.id });
+  assert.ok(t.ok && /Tractor tilled 3 rows/.test(t.message!) && /Plow/.test(t.message!), t.message);
+  for (const x of [9, 10, 11]) {
+    assert.equal(getTile(s, x, 25)!.ground, "soil");
+    assert.ok(Math.abs(getTile(s, x, 25)!.fertility! - 0.83) < 1e-9, `plowed ${x}`);
+  }
+  assert.equal(clara.hitchedImplement, "plow", "implement hitched to the actual driver");
+  // The walking head farmer (no farmerId → lead) still tills a single tile with no plow.
+  for (const x of [9, 10, 11]) bare(s, x, 23).fertility = 0.75;
+  const w = act(s, { type: "till", x: 10, z: 23 });
+  assert.ok(w.ok);
+  assert.equal(getTile(s, 9, 23)!.ground, "grass");
+  assert.equal(getTile(s, 11, 23)!.ground, "grass");
+  assert.equal(getTile(s, 10, 23)!.fertility, 0.75);
+});
+
+test("tractor swath lies across the direction of travel", () => {
+  assert.deepEqual(engine.tractorSwath(false, 10, 10, { x: 9.5, z: 10.5 }), []);
+  // Rolling in from the west (along x) → north–south implement bar.
+  assert.deepEqual(engine.tractorSwath(true, 10, 10, { x: 9.4, z: 10.5 }), [[10, 9], [10, 11]]);
+  // Rolling in from the north (along z) → east–west bar.
+  assert.deepEqual(engine.tractorSwath(true, 10, 10, { x: 10.5, z: 9.3 }), [[9, 10], [11, 10]]);
+  // No usable heading (parked on the tile, or far off) → legacy east–west strip.
+  assert.deepEqual(engine.tractorSwath(true, 10, 10, { x: 10.5, z: 10.5 }), [[9, 10], [11, 10]]);
+  assert.deepEqual(engine.tractorSwath(true, 10, 10), [[9, 10], [11, 10]]);
+
+  const { s, clara } = crewDriverFarm();
+  for (let x = 9; x <= 11; x++) for (let z = 24; z <= 26; z++) bare(s, x, z);
+  clara.x = 9.3; // just west of (10,25), driving east
+  clara.z = 25.5;
+  assert.ok(act(s, { type: "till", x: 10, z: 25, farmerId: clara.id }).ok);
+  assert.equal(getTile(s, 10, 24)!.ground, "soil");
+  assert.equal(getTile(s, 10, 26)!.ground, "soil");
+  assert.equal(getTile(s, 9, 25)!.ground, "grass", "nothing tilled behind the tractor");
+  assert.equal(getTile(s, 11, 25)!.ground, "grass", "nothing tilled ahead of the tractor");
+  // Crew harvest follows the same heading.
+  for (const z of [24, 25, 26]) {
+    getTile(s, 10, z)!.crop = { id: "turnip", plantedAt: T0, growth: 1, regrowHarvests: 0, variantSeed: 0.5, nibbled: false };
+  }
+  assert.ok(act(s, { type: "harvest", x: 10, z: 25, farmerId: clara.id }).ok);
+  for (const z of [24, 25, 26]) assert.equal(getTile(s, 10, z)!.crop, null, `harvested 10,${z}`);
+});
+
+test("tractor plant sows the swath, one seed per bed, while seed lasts", () => {
+  const { s, clara } = crewDriverFarm();
+  for (const x of [9, 10, 11]) bare(s, x, 25, "soil").moisture = 0.2;
+  bare(s, 13, 25, "soil");
+  clara.x = 30;
+  clara.z = 30;
+  s.inventory.seeds.turnip = 10;
+  const p = act(s, { type: "plant", x: 10, z: 25, cropId: "turnip", farmerId: clara.id });
+  assert.ok(p.ok && /3 rows of /.test(p.message!), p.message);
+  for (const x of [9, 10, 11]) assert.equal(getTile(s, x, 25)!.crop?.id, "turnip", `sown ${x}`);
+  assert.equal(s.inventory.seeds.turnip, 7);
+  // Seed Drill moistens every furrow in the swath.
+  assert.ok(act(s, { type: "buy_implement", implementId: "seed_drill" }).ok);
+  for (const x of [9, 10, 11]) bare(s, x, 21, "soil").moisture = 0.2;
+  getTile(s, 11, 21)!.crop = { id: "carrot", plantedAt: T0, growth: 0.2, regrowHarvests: 0, variantSeed: 0.5, nibbled: false };
+  s.inventory.seeds.turnip = 2;
+  const d = act(s, { type: "plant", x: 10, z: 21, cropId: "turnip", farmerId: clara.id });
+  assert.ok(d.ok && /Seed Drill sowed 2 rows/.test(d.message!), d.message);
+  assert.equal(getTile(s, 9, 21)!.moisture, cropsMod.SEED_DRILL_MOISTURE);
+  assert.equal(getTile(s, 11, 21)!.crop?.id, "carrot", "occupied beds are skipped");
+  assert.equal(s.inventory.seeds.turnip, 0);
+  assert.equal(clara.hitchedImplement, "seed_drill");
+  // Running out mid-swath stops cleanly.
+  for (const x of [9, 10, 11]) bare(s, x, 23, "soil");
+  s.inventory.seeds.turnip = 1;
+  assert.ok(act(s, { type: "plant", x: 10, z: 23, cropId: "turnip", farmerId: clara.id }).ok);
+  assert.equal(getTile(s, 9, 23)!.crop, null);
+  assert.equal(getTile(s, 11, 23)!.crop, null);
+  assert.equal(s.inventory.seeds.turnip, 0);
+  // On foot, planting stays single-tile.
+  for (const x of [9, 10, 11]) bare(s, x, 19, "soil");
+  s.inventory.seeds.turnip = 5;
+  assert.ok(act(s, { type: "plant", x: 10, z: 19, cropId: "turnip" }).ok);
+  assert.equal(getTile(s, 9, 19)!.crop, null);
+  assert.equal(s.inventory.seeds.turnip, 4);
+});
+
+test("dig_pond: a hillside dugout sits just below its slope; extending a pond joins its level", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  s.animals = [];
+  for (let x = 9; x <= 13; x++) for (let z = 24; z <= 26; z++) {
+    const t = bare(s, x, z, "grass", 0.5);
+    t.hasDitch = false;
+  }
+  const hill = act(s, { type: "dig_pond", x: 10, z: 25 });
+  assert.ok(hill.ok && /hillside/i.test(hill.message!), hill.message);
+  const pond = getTile(s, 10, 25)!;
+  assert.ok(Math.abs(pond.elevation - (0.5 - engine.POND_DIG_DEPTH)) < 1e-9, `hill pond level ${pond.elevation}`);
+  // Extending it keeps one connected surface.
+  const ext = act(s, { type: "dig_pond", x: 9, z: 25 });
+  assert.ok(ext.ok && /Extended the pond/.test(ext.message!), ext.message);
+  assert.equal(getTile(s, 9, 25)!.elevation, pond.elevation);
+  // Valley-floor digs never sink below the water table.
+  bare(s, 12, 20, "grass", 0.1);
+  assert.ok(act(s, { type: "dig_pond", x: 12, z: 20 }).ok);
+  assert.equal(getTile(s, 12, 20)!.elevation, engine.POND_MIN_ELEVATION);
+  // Shoreline intake still works: a ditch on the bank fills and runs downhill, not uphill.
+  assert.ok(act(s, { type: "dig_ditch", x: 11, z: 25 }).ok);
+  assert.equal(getTile(s, 11, 25)!.ditchWet, true, "bank ditch draws from the hillside pond");
+  getTile(s, 12, 25)!.elevation = 0.7;
+  assert.ok(act(s, { type: "dig_ditch", x: 12, z: 25 }).ok);
+  assert.equal(getTile(s, 12, 25)!.ditchWet, false, "water won't climb a steep rise");
+  // Hand-watering a bed beside the wet ditch soaks it fully; an unirrigated bed only to 0.78.
+  const fed = bare(s, 11, 24, "soil");
+  fed.moisture = 0.2;
+  assert.ok(act(s, { type: "water", x: 11, z: 24 }).ok);
+  assert.equal(fed.moisture, engine.DITCH_FED_WATER_MOISTURE);
+  const dry = bare(s, 13, 26, "soil");
+  dry.moisture = 0.2;
+  assert.ok(act(s, { type: "water", x: 13, z: 26 }).ok);
+  assert.equal(dry.moisture, engine.HAND_WATER_MOISTURE);
+  // Watering never dries out a bed that rain already soaked.
+  dry.moisture = 0.9;
+  assert.ok(act(s, { type: "water", x: 13, z: 26 }).ok);
+  assert.equal(dry.moisture, 0.9);
+  // auto_interact doesn't keep re-watering a can-soaked crop.
+  dry.moisture = engine.HAND_WATER_MOISTURE;
+  dry.crop = { id: "turnip", plantedAt: T0, growth: 0.3, regrowHarvests: 0, variantSeed: 0.5, nibbled: false };
+  const ai = act(s, { type: "auto_interact", x: 13, z: 26 });
+  assert.ok(ai.ok && /growing happily/.test(ai.message!), ai.message);
 });
 
 if (failures.length > 0) {

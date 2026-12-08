@@ -81,6 +81,11 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
   }
 }
 
+function cloggedDitchAt(state: FarmState, x: number, z: number): boolean {
+  const tile = getTile(state, x, z);
+  return tile?.hasDitch === true && tile.ditchClogged === true;
+}
+
 function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): FarmerWorkKind {
   switch (kind) {
     case "till":
@@ -302,16 +307,17 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             preferredCropId: task.cropId ?? selectedCropRef.current,
           }).ok;
         case "till":
-          return handleAction({ type: "till", x: task.tx, z: task.tz }).ok;
+          return handleAction({ type: "till", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
         case "plant":
           return handleAction({
             type: "plant",
             x: task.tx,
             z: task.tz,
             cropId: task.cropId ?? selectedCropRef.current,
+            farmerId: farmer.id,
           }).ok;
         case "water":
-          return handleAction({ type: "water", x: task.tx, z: task.tz }).ok;
+          return handleAction({ type: "water", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
         case "harvest": {
           const tile = getTile(state, task.tx, task.tz);
           if (tile?.fish && tile.fish.growth >= 1) {
@@ -534,6 +540,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
           return;
         }
+        if (tile && cloggedDitchAt(state, x, z)) {
+          handleAction({ type: "clear_ditch", x, z });
+          return;
+        }
         if (tile?.ground === "soil" || tile?.onFire || tile?.flooded) {
           setSelectedTarget({ kind: "field", x, z });
           return;
@@ -552,6 +562,11 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         if (tile && tile.ground !== "soil") {
           handleAction({ type: "add_plans", plans: [{ kind: "till", x, z }] });
         }
+        return;
+      }
+
+      if (mode === "ditch" && cloggedDitchAt(state, x, z)) {
+        handleAction({ type: "clear_ditch", x, z });
         return;
       }
 
@@ -620,7 +635,13 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
 
       const plans: Array<Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId">> = [];
+      const state = activeStateRef.current;
+      const clearingDitch = toolModeRef.current === "ditch";
       for (const pt of tiles) {
+        if (clearingDitch && cloggedDitchAt(state, pt.x, pt.z)) {
+          handleAction({ type: "clear_ditch", x: pt.x, z: pt.z });
+          continue;
+        }
         const plan = buildPlanSpec(pt.x, pt.z);
         if (plan) plans.push(plan);
       }

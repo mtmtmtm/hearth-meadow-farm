@@ -17,7 +17,6 @@ import {
   getSeasonalPriceTrend,
   HARVEST_ITEMS,
   HARVEST_ITEM_IDS,
-  QUALITY_MULTIPLIER,
   MAX_FARMERS,
   PARCEL_CATALOG,
   TRACTOR_IMPLEMENT_IDS,
@@ -31,12 +30,13 @@ import {
   type FarmState,
   type FishSpecies,
   type HarvestItemId,
-  type QualityTier,
   type ParcelId,
   type PlayerAction,
   type Season,
 } from "@/lib/types";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
+import { eventSellMultiplier } from "@/sim/events";
+import { unitPrice } from "@/sim/progression";
 import {
   Check,
   Coins,
@@ -92,21 +92,18 @@ function formatGrow(seconds: number): string {
   return `${hours} hr`;
 }
 
-const FESTIVAL_SELL_BONUS = 1.35;
-
-function marketFestivalOn(state: FarmState, now = Date.now()): boolean {
-  const event = state.activeEvent;
-  return !!event && event.type === "market_festival" && now < event.endsAt;
-}
-
-function unitPrice(state: FarmState, id: HarvestItemId, festival: boolean): number {
-  const base = HARVEST_ITEMS[id].basePrice;
-  const multiplier = (state.market.multipliers[id] ?? 1) * (festival ? FESTIVAL_SELL_BONUS : 1);
-  return Math.max(0, Math.round(base * multiplier));
-}
-
-function qualityUnitPrice(base: number, tier: QualityTier): number {
-  return Math.max(0, Math.round(base * QUALITY_MULTIPLIER[tier]));
+/** Same coin quote the warehouse uses: demand, Blue Ribbon, festival, and quality. */
+function stockQuote(state: FarmState, id: HarvestItemId, festival: number): number {
+  const count = state.inventory.harvest[id] ?? 0;
+  const stored = state.inventory.quality?.[id];
+  const heirloom = Math.max(0, Math.min(count, stored?.heirloom ?? 0));
+  const fine = Math.max(0, Math.min(count - heirloom, stored?.fine ?? 0));
+  const common = Math.max(0, count - fine - heirloom);
+  return (
+    unitPrice(state, id, "heirloom", festival) * heirloom +
+    unitPrice(state, id, "fine", festival) * fine +
+    unitPrice(state, id, "common", festival) * common
+  );
 }
 
 function shopPreviewCacheKey(preview: ShopPreviewKey): string {
@@ -290,8 +287,9 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
   const nextFarmer = FARMER_ROSTER[state.farmers.length];
   const hireCost = getNextFarmerHireCost(state.farmers.length);
   const crewFull = hireCost === null || !nextFarmer || state.farmers.length >= MAX_FARMERS;
-  const festival = marketFestivalOn(state);
-  const sellAllTotal = harvestRows.reduce((sum, id) => sum + unitPrice(state, id, festival) * (state.inventory.harvest[id] ?? 0), 0);
+  const festivalMult = eventSellMultiplier(state, Date.now());
+  const festival = festivalMult > 1;
+  const sellAllTotal = harvestRows.reduce((sum, id) => sum + stockQuote(state, id, festivalMult), 0);
 
   const badgeFor = (id: ShopTab): string | null => {
     if (id === "market") return stockCount > 0 ? stockCount.toLocaleString() : null;
@@ -412,10 +410,10 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                 </button>
               </section>
 
-              <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} onAction={onAction} />
-              <SellGroup title="Milk, wool, eggs & truffles" rows={goodsRows} state={state} festival={festival} onAction={onAction} />
-              <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} onAction={onAction} />
-              <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} onAction={onAction} />
+              <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
+              <SellGroup title="Milk, wool, eggs & truffles" rows={goodsRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
+              <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
+              <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               {harvestRows.length === 0 && (
                 <Notice>The larder is empty. Ripen a crop or collect from the herd.</Notice>
               )}
@@ -884,12 +882,14 @@ function SellGroup({
   rows,
   state,
   festival,
+  festivalMult,
   onAction,
 }: {
   title: string;
   rows: HarvestItemId[];
   state: FarmState;
   festival: boolean;
+  festivalMult: number;
   onAction: (action: PlayerAction) => void;
 }) {
   if (rows.length === 0) return null;
@@ -900,7 +900,9 @@ function SellGroup({
         {rows.map((id) => {
           const item = HARVEST_ITEMS[id];
           const count = state.inventory.harvest[id] ?? 0;
-          const price = unitPrice(state, id, festival);
+          const price = unitPrice(state, id, "common", festivalMult);
+          const finePrice = unitPrice(state, id, "fine", festivalMult);
+          const heirloomPrice = unitPrice(state, id, "heirloom", festivalMult);
           const featured = state.market.featuredItem === id;
           const trend = getSeasonalPriceTrend(state, id);
           const ribbonBonus = state.countyFair?.ribbonBonuses?.[id] ?? 0;
@@ -944,12 +946,12 @@ function SellGroup({
                   )}
                   {fine > 0 && (
                     <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--ink)]">
-                      ★ Fine ×{fine} · {qualityUnitPrice(price, "fine")}c
+                      ★ Fine ×{fine} · {finePrice}c
                     </span>
                   )}
                   {heirloom > 0 && (
                     <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--stone)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--ink)]">
-                      ★★★ Heirloom ×{heirloom} · {qualityUnitPrice(price, "heirloom")}c
+                      ★★★ Heirloom ×{heirloom} · {heirloomPrice}c
                     </span>
                   )}
                 </>

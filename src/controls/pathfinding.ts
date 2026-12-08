@@ -7,7 +7,9 @@ import { getTile, inBounds, WORLD_SIZE, type FarmState } from "@/lib/types";
  * Hedgerows and shoreline pumps are solid 1×1 obstacles.
  * A Cedar Water Tower and Glass Conservatory block every tile of their 2×2 footprints.
  * Cedar Apiaries and Compost Tumblers are solid 1×1 obstacles.
- * A riding Vintage Tractor refuses gates, fenced pens, and any tile with a planted crop.
+ * A riding Vintage Tractor refuses gates, fenced pens, and unripe crops.
+ * Ripe beds (growth >= 1) stay driveable so a reaper can reach the middle of a field.
+ * Harvest routing may also cross younger crops (`allowPlanted`).
  */
 const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "fence",
@@ -115,7 +117,8 @@ export function isTileWalkableForPlayer(
   state: FarmState,
   x: number,
   z: number,
-  ridingTractor = false
+  ridingTractor = false,
+  allowPlanted = false
 ): boolean {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
   const tx = Math.floor(x);
@@ -130,20 +133,28 @@ export function isTileWalkableForPlayer(
   if (ridingTractor) {
     if (structure?.type === "gate") return false;
     if (tile.enclosureId !== null) return false;
-    // Tractors stay on grass, paths, and bare ground and work crop tiles from beside them.
-    if (tile.crop !== null) return false;
+    // Ripe beds are a harvest swath. Younger crops block till and plant unless this is a harvest route.
+    if (tile.crop !== null && !allowPlanted && (tile.crop.growth ?? 0) < 1) return false;
   }
   return true;
 }
 
-function canStep(state: FarmState, x: number, z: number, nx: number, nz: number, ridingTractor: boolean): boolean {
-  if (!isTileWalkableForPlayer(state, nx, nz, ridingTractor)) return false;
+function canStep(
+  state: FarmState,
+  x: number,
+  z: number,
+  nx: number,
+  nz: number,
+  ridingTractor: boolean,
+  allowPlanted = false
+): boolean {
+  if (!isTileWalkableForPlayer(state, nx, nz, ridingTractor, allowPlanted)) return false;
   const dx = nx - x;
   const dz = nz - z;
   if (dx !== 0 && dz !== 0) {
     // Both shoulders must be open so the farmer doesn't clip a fence corner.
-    if (!isTileWalkableForPlayer(state, x + dx, z, ridingTractor)) return false;
-    if (!isTileWalkableForPlayer(state, x, z + dz, ridingTractor)) return false;
+    if (!isTileWalkableForPlayer(state, x + dx, z, ridingTractor, allowPlanted)) return false;
+    if (!isTileWalkableForPlayer(state, x, z + dz, ridingTractor, allowPlanted)) return false;
   }
   return true;
 }
@@ -221,7 +232,8 @@ function segmentClear(
   z0: number,
   x1: number,
   z1: number,
-  ridingTractor: boolean
+  ridingTractor: boolean,
+  allowPlanted = false
 ): boolean {
   let x = x0;
   let z = z0;
@@ -245,12 +257,12 @@ function segmentClear(
       err += dx;
       z += sz;
     }
-    if (!isTileWalkableForPlayer(state, x, z, ridingTractor)) return false;
+    if (!isTileWalkableForPlayer(state, x, z, ridingTractor, allowPlanted)) return false;
     // Don't shortcut across embers; the search already paid to walk around them.
     if (!(x === x1 && z === z1) && getTile(state, x, z)?.onFire) return false;
     if (stepX && stepZ) {
-      if (!isTileWalkableForPlayer(state, x - sx, z, ridingTractor)) return false;
-      if (!isTileWalkableForPlayer(state, x, z - sz, ridingTractor)) return false;
+      if (!isTileWalkableForPlayer(state, x - sx, z, ridingTractor, allowPlanted)) return false;
+      if (!isTileWalkableForPlayer(state, x, z - sz, ridingTractor, allowPlanted)) return false;
     }
   }
   return false;
@@ -259,7 +271,8 @@ function segmentClear(
 function smoothTiles(
   state: FarmState,
   tiles: Array<{ x: number; z: number }>,
-  ridingTractor: boolean
+  ridingTractor: boolean,
+  allowPlanted = false
 ): Array<{ x: number; z: number }> {
   if (tiles.length <= 2) return tiles;
   const smooth: Array<{ x: number; z: number }> = [];
@@ -274,7 +287,7 @@ function smoothTiles(
     for (let j = tiles.length - 1; j > anchor + 1; j -= 1) {
       const to = tiles[j];
       if (!to) continue;
-      if (segmentClear(state, from.x, from.z, to.x, to.z, ridingTractor)) {
+      if (segmentClear(state, from.x, from.z, to.x, to.z, ridingTractor, allowPlanted)) {
         furthest = j;
         break;
       }
@@ -309,14 +322,15 @@ function collectGoals(
   gx: number,
   gz: number,
   allowAdjacentGoal: boolean,
-  ridingTractor: boolean
+  ridingTractor: boolean,
+  allowPlanted = false
 ): GoalSet {
   const mask = new Uint8Array(WORLD_SIZE * WORLD_SIZE);
   const cells: Array<{ x: number; z: number }> = [];
   const consider = (tx: number, tz: number, dist: number): void => {
     if (!inBounds(tx, tz)) return;
     if (dist > (allowAdjacentGoal ? ADJACENT_REACH : 0)) return;
-    if (!isTileWalkableForPlayer(state, tx, tz, ridingTractor)) return;
+    if (!isTileWalkableForPlayer(state, tx, tz, ridingTractor, allowPlanted)) return;
     const key = tileKey(tx, tz);
     if (mask[key]) return;
     mask[key] = 1;
@@ -356,7 +370,8 @@ function searchGoals(
   startX: number,
   startZ: number,
   goals: GoalSet,
-  ridingTractor: boolean
+  ridingTractor: boolean,
+  allowPlanted = false
 ): Array<{ x: number; z: number }> {
   const sx = Math.floor(startX);
   const sz = Math.floor(startZ);
@@ -405,7 +420,7 @@ function searchGoals(
       const nx = x + dx;
       const nz = z + dz;
       if (!inBounds(nx, nz)) continue;
-      if (!canStep(state, x, z, nx, nz, ridingTractor)) continue;
+      if (!canStep(state, x, z, nx, nz, ridingTractor, allowPlanted)) continue;
       const ni = tileKey(nx, nz);
       if (closed[ni]) continue;
       const firePenalty = getTile(state, nx, nz)?.onFire ? FIRE_AVOID_COST : 0;
@@ -433,7 +448,7 @@ function searchGoals(
   reversed.reverse();
   if (reversed.length === 0 || reversed[0]?.x !== sx || reversed[0]?.z !== sz) return [];
 
-  const smooth = smoothTiles(state, reversed, ridingTractor);
+  const smooth = smoothTiles(state, reversed, ridingTractor, allowPlanted);
   const points = toCenters(smooth, true);
 
   while (points.length > 1) {
@@ -462,7 +477,8 @@ export function findPath(
   goalX: number,
   goalZ: number,
   allowAdjacentGoal = false,
-  ridingTractor = false
+  ridingTractor = false,
+  allowPlanted = false
 ): Array<{ x: number; z: number }> {
   if (!Number.isFinite(startX) || !Number.isFinite(startZ) || !Number.isFinite(goalX) || !Number.isFinite(goalZ)) {
     return [];
@@ -474,7 +490,14 @@ export function findPath(
   const gz = Math.floor(goalZ);
   if (!inBounds(sx, sz)) return [];
 
-  return searchGoals(state, startX, startZ, collectGoals(state, gx, gz, allowAdjacentGoal, ridingTractor), ridingTractor);
+  return searchGoals(
+    state,
+    startX,
+    startZ,
+    collectGoals(state, gx, gz, allowAdjacentGoal, ridingTractor, allowPlanted),
+    ridingTractor,
+    allowPlanted
+  );
 }
 
 /**

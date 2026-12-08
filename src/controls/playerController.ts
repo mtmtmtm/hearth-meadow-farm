@@ -258,11 +258,14 @@ function stampFootTraffic(state: FarmState, farmer: FarmerAgent, dt: number): vo
   tile.footTraffic = Math.min(1, (tile.footTraffic ?? 0) + dt * LANE_WEAR_PER_SECOND);
 }
 
-function standingWhereTractorCannot(state: FarmState, farmer: FarmerAgent): boolean {
+function standingWhereTractorCannot(state: FarmState, farmer: FarmerAgent, task?: QueuedTask): boolean {
   const tile = getTile(state, Math.floor(farmer.x), Math.floor(farmer.z));
   if (!tile) return false;
-  if (tile.crop !== null) return true;
-  return tile.enclosureId !== null || tile.structure?.type === "gate";
+  if (tile.enclosureId !== null || tile.structure?.type === "gate") return true;
+  if (tile.crop === null) return false;
+  // Harvest stays mounted on the bed, including a path across younger crops.
+  if (task?.kind === "harvest") return false;
+  return (tile.crop.growth ?? 0) < 1;
 }
 
 /** Open-field till / plant / water / harvest. Pens, gates, animals, ponds, and booths are on foot. */
@@ -274,16 +277,16 @@ function isOpenFieldTask(state: FarmState, task: QueuedTask): boolean {
   return true;
 }
 
-function pathFitsTractor(state: FarmState, path: Array<{ x: number; z: number }>): boolean {
+function pathFitsTractor(state: FarmState, path: Array<{ x: number; z: number }>, allowPlanted = false): boolean {
   for (const point of path) {
-    if (!isTileWalkableForPlayer(state, point.x, point.z, true)) return false;
+    if (!isTileWalkableForPlayer(state, point.x, point.z, true, allowPlanted)) return false;
   }
   return true;
 }
 
 /**
- * Park the Vintage Tractor before a gate, a pen, a planted crop, or any route it cannot drive.
- * When the only way through a planted field is on foot, the farmer steps in carefully.
+ * Park the Vintage Tractor before a gate, a pen, an unripe crop, or any route it cannot drive.
+ * Ripe beds stay mounted, and a harvest may cross younger crops. Anything else is on foot.
  */
 function parkBeforeFence(
   state: FarmState,
@@ -293,7 +296,12 @@ function parkBeforeFence(
   nowMs = Date.now()
 ): void {
   if (!farmer.ridingTractor) return;
-  if (standingWhereTractorCannot(state, farmer) || !tractorStaysForTask(state, task) || !pathFitsTractor(state, path)) {
+  const harvestRide = task.kind === "harvest";
+  if (
+    standingWhereTractorCannot(state, farmer, task) ||
+    !tractorStaysForTask(state, task) ||
+    !pathFitsTractor(state, path, harvestRide)
+  ) {
     dismountTractor(state, farmer, nowMs);
   }
 }
@@ -549,10 +557,15 @@ function faceFromDelta(farmer: FarmerAgent, dx: number, dz: number): void {
   else if (screenHorizontal < -0.02) farmer.facing = -1;
 }
 
+function harvestRide(farmer: FarmerAgent): boolean {
+  return farmer.ridingTractor && farmer.activeTask?.kind === "harvest";
+}
+
 function slideTo(state: FarmState, farmer: FarmerAgent, nx: number, nz: number): void {
   const riding = farmer.ridingTractor;
-  if (isTileWalkableForPlayer(state, nx, farmer.z, riding)) farmer.x = nx;
-  if (isTileWalkableForPlayer(state, farmer.x, nz, riding)) farmer.z = nz;
+  const allowPlanted = harvestRide(farmer);
+  if (isTileWalkableForPlayer(state, nx, farmer.z, riding, allowPlanted)) farmer.x = nx;
+  if (isTileWalkableForPlayer(state, farmer.x, nz, riding, allowPlanted)) farmer.z = nz;
 }
 
 function followPath(state: FarmState, farmer: FarmerAgent, dt: number, nowMs: number): boolean {
@@ -569,7 +582,7 @@ function followPath(state: FarmState, farmer: FarmerAgent, dt: number, nowMs: nu
     const dz = waypoint.z - farmer.z;
     const dist = Math.hypot(dx, dz);
     if (dist <= WAYPOINT_SNAP) {
-      if (isTileWalkableForPlayer(state, waypoint.x, waypoint.z, farmer.ridingTractor)) {
+      if (isTileWalkableForPlayer(state, waypoint.x, waypoint.z, farmer.ridingTractor, harvestRide(farmer))) {
         farmer.x = waypoint.x;
         farmer.z = waypoint.z;
         moved = true;
@@ -701,7 +714,8 @@ function approachPath(
   farmer: FarmerAgent,
   x: number,
   z: number,
-  allowAdjacent: boolean
+  allowAdjacent: boolean,
+  allowPlanted = false
 ): Array<{ x: number; z: number }> | null {
   const gx = Math.floor(x);
   const gz = Math.floor(z);
@@ -719,7 +733,7 @@ function approachPath(
   }
   const reach = allowAdjacent ? WORK_REACH : MOVE_REACH;
   if (Math.hypot(farmer.x - x, farmer.z - z) <= reach) return [];
-  const path = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent, riding);
+  const path = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent, riding, allowPlanted && riding);
   if (path.length > 0) return path;
   if (!riding) return null;
   const onFoot = findPath(state, farmer.x, farmer.z, x, z, allowAdjacent, false);
@@ -1002,7 +1016,8 @@ function routeToTask(
     return approachFootprint(state, farmer, footprint.ax, footprint.az, footprint.w, footprint.h) ?? [];
   }
   const allowAdjacent = task.kind !== "move";
-  const path = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, riding);
+  const allowPlanted = riding && task.kind === "harvest";
+  const path = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, riding, allowPlanted);
   if (path.length > 0) return path;
   if (!riding) return path;
   const onFoot = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, false);
@@ -1012,7 +1027,9 @@ function routeToTask(
 }
 
 function weatherSkipsWater(state: FarmState): boolean {
-  return state.clock.weather === "rain" || state.clock.weather === "storm";
+  const weather = state.clock.weather;
+  if (weather === "rain" || weather === "storm" || weather === "flood") return true;
+  return state.clock.flooding === true;
 }
 
 function isBaby(animal: AnimalInstance): boolean {
@@ -1375,6 +1392,10 @@ function planStatus(plan: FarmPlan): string {
       return "Building a gate";
     case "ditch":
       return "Digging an irrigation ditch";
+    case "dig_pond":
+      return "Digging a pond";
+    case "fill_pond":
+      return "Filling in a pond";
     case "hedgerow":
       return "Planting a hedgerow";
     case "herd":
@@ -1502,7 +1523,14 @@ function pickPlan(
   for (const spot of ranked) {
     const path = spot.fp
       ? approachFootprint(state, farmer, spot.ax, spot.az, spot.fp.w, spot.fp.h)
-      : approachPath(state, farmer, spot.plan.x + 0.5, spot.plan.z + 0.5, true);
+      : approachPath(
+          state,
+          farmer,
+          spot.plan.x + 0.5,
+          spot.plan.z + 0.5,
+          true,
+          spot.plan.kind === "harvest" && farmer.ridingTractor
+        );
     if (!path) continue;
     return {
       plan: spot.plan,
@@ -1568,7 +1596,8 @@ function nearestTile(
   state: FarmState,
   farmer: FarmerAgent,
   claimed: Set<string>,
-  accept: (tile: FarmTile) => boolean
+  accept: (tile: FarmTile) => boolean,
+  allowPlanted = false
 ): { tile: FarmTile; path: Array<{ x: number; z: number }> } | null {
   const ranked: Array<{ tile: FarmTile; dist: number }> = [];
   for (const tile of state.tiles) {
@@ -1586,7 +1615,7 @@ function nearestTile(
   for (let i = 0; i < limit; i += 1) {
     const spot = ranked[i];
     if (!spot) continue;
-    const path = approachPath(state, farmer, spot.tile.x + 0.5, spot.tile.z + 0.5, true);
+    const path = approachPath(state, farmer, spot.tile.x + 0.5, spot.tile.z + 0.5, true, allowPlanted);
     if (path) return { tile: spot.tile, path };
   }
   return null;
@@ -1956,7 +1985,7 @@ function tractorCanReachFieldJob(
   if (kind === "water" && !cropWorthWatering(state, tile)) return false;
   if (kind === "plant" && (tile.ground !== "soil" || !!tile.crop || !!tile.structure)) return false;
   if (kind === "till" && (tile.ground === "soil" || tile.ground === "water" || !!tile.crop || !!tile.structure)) return false;
-  const path = findPath(state, fromX, fromZ, tile.x + 0.5, tile.z + 0.5, true, true);
+  const path = findPath(state, fromX, fromZ, tile.x + 0.5, tile.z + 0.5, true, true, kind === "harvest");
   return path.length > 0 || Math.hypot(fromX - (tile.x + 0.5), fromZ - (tile.z + 0.5)) <= WORK_REACH;
 }
 
@@ -2796,7 +2825,8 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => (tile.crop?.growth ?? 0) >= 1 && !coolingDown(farmer.id, "harvest", tile.x, tile.z, nowMs)
+      (tile) => (tile.crop?.growth ?? 0) >= 1 && !coolingDown(farmer.id, "harvest", tile.x, tile.z, nowMs),
+      farmer.ridingTractor
     );
     if (!ripe?.tile.crop) return null;
     return {
@@ -2963,7 +2993,11 @@ function pickChore(
       tryPlant,
       trySpray,
     ]);
-    if (mounted && tractorStaysForTask(state, mounted.task) && pathFitsTractor(state, mounted.path)) {
+    if (
+      mounted &&
+      tractorStaysForTask(state, mounted.task) &&
+      pathFitsTractor(state, mounted.path, mounted.task.kind === "harvest")
+    ) {
       return mounted;
     }
     // No more tractor-worthy jobs — park and continue on foot this tick.

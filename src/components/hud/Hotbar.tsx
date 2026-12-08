@@ -271,9 +271,25 @@ function describePlan(state: FarmState, plan: FarmPlan): string {
 
 function ditchPhrase(tile: FarmTile): string | null {
   if (!tile.hasDitch) return null;
-  if (tile.ditchClogged) return "Irrigation Ditch · Clogged — needs clearing";
+  if (tile.ditchClogged) return "Irrigation Ditch · Clogged — Ditch tool clears the silt";
   if (tile.ditchWet) return "Irrigation Ditch · Flowing";
-  return "Irrigation Ditch · Dry — connect to pond or pump";
+  return "Irrigation Ditch · Dry — connect to a pond, Shoreline Pump, or Cedar Water Tower";
+}
+
+function toolBanner(mode: ToolMode, touch: boolean): string {
+  const gesture = touch ? "Tap" : "Click or drag";
+  switch (mode) {
+    case "dig_pond":
+      return `${gesture} open meadow to dig a pond (${DIG_POND_COST}c a tile)`;
+    case "fill_pond":
+      return `${gesture} pond tiles to landfill them (${FILL_POND_COST}c). Clear the fish first.`;
+    case "ditch":
+      return `${gesture} a ditch. A clogged ditch clears instead of digging. Dry ditches need a pond, Shoreline Pump, or Cedar Water Tower.`;
+    case "demolish":
+      return `${gesture} to remove. Demolish fills a ditch in and refunds half the cost.`;
+    default:
+      return touch ? "Tap or drag the meadow" : "Click or drag · right-click cancels";
+  }
 }
 
 function rotationPhrase(tile: FarmTile): string | null {
@@ -1136,7 +1152,7 @@ export function Hotbar({
               {ActiveIcon && <ActiveIcon className="h-4 w-4 shrink-0" strokeWidth={2.25} />}
               <span className="shrink-0 font-semibold">{activeTool?.label ?? "Tool"}</span>
               <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--ink-soft)]">
-                {layout.isTouch || layout.isMobile ? "Tap or drag the meadow" : "Click or drag · right-click cancels"}
+                {toolBanner(toolMode, layout.isTouch || layout.isMobile)}
               </span>
             </>
           )}

@@ -93,6 +93,7 @@ import {
   applyHarvestToSoil,
   DEFAULT_FERTILITY,
   fertilityOf,
+  isDitchFedTile,
   PLOW_FERTILITY_BOOST,
   reaperQualityBoost,
   recomputeIrrigation,
@@ -1053,14 +1054,90 @@ function earn(state: FarmState, amount: number, nowMs: number): void {
   earnCoins(state, amount, nowMs);
 }
 
-/** Adjacent tiles affected by the tractor's wider swath (3-tile line). */
-function tractorSwath(riding: boolean, x: number, z: number): Array<[number, number]> {
+/** A driver this close to the target tile (but not on top of it) tells us which way the tractor is rolling. */
+const SWATH_HEADING_MIN = 0.25;
+const SWATH_HEADING_MAX = 2.2;
+
+/** Where the tractor is coming from when it works a tile. */
+export interface TractorHeading {
+  x: number;
+  z: number;
+}
+
+/**
+ * Adjacent tiles affected by the tractor's wider swath (3-tile line centred on
+ * the target). The implement bar sits across the direction of travel: a driver
+ * rolling in along the x axis (east/west) works a north–south strip, one
+ * rolling in along z works an east–west strip. Travel is read from where the
+ * driver sits relative to the target tile; with no usable heading (driver far
+ * away or parked right on the tile) the legacy east–west strip is used.
+ */
+export function tractorSwath(riding: boolean, x: number, z: number, from?: TractorHeading | null): Array<[number, number]> {
   if (!riding) return [];
-  // The tractor works a 3-tile line centred on the target tile.
+  if (from) {
+    const dx = x + 0.5 - from.x;
+    const dz = z + 0.5 - from.z;
+    const d = Math.hypot(dx, dz);
+    if (d >= SWATH_HEADING_MIN && d <= SWATH_HEADING_MAX && Math.abs(dx) > Math.abs(dz)) {
+      return [
+        [x, z - 1],
+        [x, z + 1],
+      ];
+    }
+  }
   return [
     [x - 1, z],
     [x + 1, z],
   ];
+}
+
+/**
+ * Who is actually at the wheel for a field action: the named crew member when
+ * the action carries a `farmerId`, otherwise the head farmer / player (which
+ * `state.player.ridingTractor` mirrors).
+ */
+function resolveDriver(
+  state: FarmState,
+  farmerId: string | undefined
+): { farmer: FarmerAgent | undefined; riding: boolean; heading: TractorHeading } {
+  const farmer = findFarmer(state, farmerId);
+  if (farmer) return { farmer, riding: farmer.ridingTractor, heading: { x: farmer.x, z: farmer.z } };
+  return { farmer: undefined, riding: state.player.ridingTractor, heading: { x: state.player.x, z: state.player.z } };
+}
+
+/** Hand-watering soaks a bed to this level; it can't match a ditch's steady soak. */
+export const HAND_WATER_MOISTURE = 0.78;
+/** A bed beside a flowing ditch soaks right up when hand-watered. */
+export const DITCH_FED_WATER_MOISTURE = 0.95;
+
+/** Moisture a watering can brings this bed to. */
+export function handWaterTarget(state: FarmState, tile: FarmTile): number {
+  return isDitchFedTile(state, tile) ? DITCH_FED_WATER_MOISTURE : HAND_WATER_MOISTURE;
+}
+
+/** A freshly dug pond sits this far below the local ground… */
+export const POND_DIG_DEPTH = 0.08;
+/** …but never below the valley-floor water table (unless the ground itself is lower). */
+export const POND_MIN_ELEVATION = 0.04;
+
+/**
+ * Water surface for a newly dug pond tile: a little below the local ground
+ * (a hillside dugout stays on the hillside), or level with any adjacent pond it
+ * joins — one connected body of water shares one surface.
+ */
+export function dugPondElevation(state: FarmState, tile: FarmTile): { level: number; joined: boolean } {
+  const ground = Number.isFinite(tile.elevation) ? tile.elevation : computeTerrainElevation(tile.x, tile.z, state.seed);
+  // The valley water table is the floor — unless the ground is already lower, then just scoop a little.
+  const floor = Math.max(0, Math.min(POND_MIN_ELEVATION, ground - 0.02));
+  let level = Math.max(floor, ground - POND_DIG_DEPTH);
+  let joined = false;
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+    const n = getTile(state, tile.x + dx, tile.z + dz);
+    if (n?.ground !== "water") continue;
+    joined = true;
+    level = Math.min(level, Math.max(0, n.elevation));
+  }
+  return { level, joined };
 }
 
 function penFeedback(before: EnclosureSummary, after: EnclosureSummary): string | null {
@@ -1589,11 +1666,11 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (isResult(tile)) return tile;
       const err = tillOne(tile);
       if (err) return fail(err);
-      const riding = state.player.ridingTractor;
-      const plow = useImplement(state, undefined, riding, "plow");
-      const duster = useImplement(state, undefined, riding, "duster");
+      const { farmer, riding, heading } = resolveDriver(state, action.farmerId);
+      const plow = useImplement(state, farmer, riding, "plow");
+      const duster = useImplement(state, farmer, riding, "duster");
       const tilled = [tile];
-      for (const [x, z] of tractorSwath(riding, tile.x, tile.z)) {
+      for (const [x, z] of tractorSwath(riding, tile.x, tile.z, heading)) {
         const t = getTile(state, x, z);
         if (t && isUnlocked(state, t) && t.ground !== "soil" && !tillOne(t)) tilled.push(t);
       }
@@ -1619,20 +1696,40 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (tile.crop) return fail("Something is already growing here.");
       if (tile.structure) return fail("There's something in the way.");
       if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) return fail(`No ${def.name} seeds — buy some at the market.`);
-      state.inventory.seeds[action.cropId] -= 1;
-      tile.crop = { id: action.cropId, plantedAt: nowMs, growth: 0, regrowHarvests: 0, variantSeed: rng(), nibbled: false };
-      tile.wildflower = 0;
-      const drill = useImplement(state, undefined, state.player.ridingTractor, "seed_drill");
-      if (drill) tile.moisture = Math.max(tile.moisture, SEED_DRILL_MOISTURE);
-      if (useImplement(state, undefined, state.player.ridingTractor, "duster")) dustTile(state, tile);
-      return { ok: true, message: drill ? `Seed Drill sowed ${def.name} into moist furrows.` : `Planted ${def.name}.`, sound: "plant" };
+      const { farmer, riding, heading } = resolveDriver(state, action.farmerId);
+      const drill = useImplement(state, farmer, riding, "seed_drill");
+      const duster = useImplement(state, farmer, riding, "duster");
+      const sow = (t: FarmTile) => {
+        state.inventory.seeds[action.cropId] -= 1;
+        t.crop = { id: action.cropId, plantedAt: nowMs, growth: 0, regrowHarvests: 0, variantSeed: rng(), nibbled: false };
+        t.wildflower = 0;
+        if (drill) t.moisture = Math.max(t.moisture, SEED_DRILL_MOISTURE);
+        if (duster) dustTile(state, t);
+      };
+      sow(tile);
+      // The tractor sows the whole swath of open, tilled beds while seed lasts.
+      let rows = 1;
+      for (const [x, z] of tractorSwath(riding, tile.x, tile.z, heading)) {
+        if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) break;
+        const t = getTile(state, x, z);
+        if (!t || !isUnlocked(state, t) || t.ground !== "soil" || t.crop || t.structure) continue;
+        sow(t);
+        rows++;
+      }
+      const what = rows > 1 ? `${rows} rows of ${def.name}` : def.name;
+      return {
+        ok: true,
+        message: drill ? `Seed Drill sowed ${what} into moist furrows.` : rows > 1 ? `Tractor planted ${what}.` : `Planted ${def.name}.`,
+        sound: "plant",
+      };
     }
 
     case "water": {
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       if (tile.ground !== "soil") return fail("Water tilled soil and crops.");
-      tile.moisture = Math.max(tile.moisture, 0.95);
+      // A can is a stopgap: it soaks a bed to 0.78, while a ditch-fed bed drinks right up to 0.95.
+      tile.moisture = Math.max(tile.moisture, handWaterTarget(state, tile));
       return {
         ok: true,
         message: tile.crop ? `Watered the ${cropName(tile.crop.id)}.` : "Soil watered.",
@@ -1644,8 +1741,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       if (!tile.crop && tile.fish) return applyPlayerActionInner(state, { type: "harvest_fish", x: tile.x, z: tile.z, farmerId: action.farmerId }, nowMs);
-      const farmer = findFarmer(state, action.farmerId);
-      const riding = farmer ? farmer.ridingTractor : state.player.ridingTractor;
+      const { farmer, riding, heading } = resolveDriver(state, action.farmerId);
       const res = harvestOne(state, tile, rng);
       if (typeof res === "string") return fail(res);
       const reaper = useImplement(state, farmer, riding, "reaper");
@@ -1657,7 +1753,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       let total = res.qty;
       let primary = res.qty;
       let heirloomHarvested = res.quality === "heirloom";
-      for (const [x, z] of tractorSwath(riding, tile.x, tile.z)) {
+      for (const [x, z] of tractorSwath(riding, tile.x, tile.z, heading)) {
         const t = getTile(state, x, z);
         if (!t || !isUnlocked(state, t) || !t.crop || t.crop.growth < 1) continue;
         const r = harvestOne(state, t, rng);
@@ -2385,7 +2481,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const ready = state.animals.find((a) => a.productReady && Math.floor(a.x) === x && Math.floor(a.z) === z);
       if (ready) return applyPlayerActionInner(state, { type: "interact_animal", animalId: ready.id }, nowMs);
       if (tile.crop) {
-        if (tile.moisture <= WATERED_THRESHOLD || tile.moisture < 0.8) return applyPlayerActionInner(state, { type: "water", x, z }, nowMs);
+        if (tile.moisture <= WATERED_THRESHOLD || tile.moisture < handWaterTarget(state, tile)) return applyPlayerActionInner(state, { type: "water", x, z }, nowMs);
         return { ok: true, message: `${cropName(tile.crop.id)} is growing happily (${Math.floor(tile.crop.growth * 100)}%).` };
       }
       if (tile.ground === "soil" && !tile.structure) {
@@ -2815,8 +2911,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const err = digPondBlocker(state, tile);
       if (err) return fail(err);
       if (!spend(state, DIG_POND_COST)) return fail(`Digging a pond costs ${DIG_POND_COST} coins.`);
+      const ground = tile.elevation;
+      const { level, joined } = dugPondElevation(state, tile);
       tile.ground = "water";
-      tile.elevation = 0.04;
+      tile.elevation = level;
       tile.moisture = 1;
       tile.crop = null;
       tile.plannedCrop = null;
@@ -2830,9 +2928,14 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       recomputeIrrigation(state, nowMs);
       recomputeEnclosures(state);
       removePlansAt(state, tile.x, tile.z);
+      const hillside = !joined && ground - level >= POND_DIG_DEPTH - 1e-9 && level > POND_MIN_ELEVATION + 0.05;
       return {
         ok: true,
-        message: "Dug a sunken pond tile — ducks will love it, and ditches can draw from here!",
+        message: joined
+          ? "Extended the pond — the new tile settles to the same water level. Ducks will love it, and ditches can draw from here!"
+          : hillside
+            ? "Dug a hillside dugout pond just below the slope — ditches beside it can carry water downhill!"
+            : "Dug a sunken pond tile — ducks will love it, and ditches can draw from here!",
         sound: "water",
         coinsDelta: -DIG_POND_COST,
       };

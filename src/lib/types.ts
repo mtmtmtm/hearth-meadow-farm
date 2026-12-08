@@ -882,9 +882,9 @@ export interface NeighborFarmSummary {
 }
 
 export type PlayerAction =
-  | { type: "till"; x: number; z: number }
-  | { type: "plant"; x: number; z: number; cropId: CropId }
-  | { type: "water"; x: number; z: number }
+  | { type: "till"; x: number; z: number; farmerId?: string }
+  | { type: "plant"; x: number; z: number; cropId: CropId; farmerId?: string }
+  | { type: "water"; x: number; z: number; farmerId?: string }
   | { type: "harvest"; x: number; z: number; farmerId?: string }
   | { type: "stock_fish"; x: number; z: number; species: FishSpecies }
   | { type: "harvest_fish"; x: number; z: number; farmerId?: string }

@@ -45,7 +45,7 @@ import {
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { computeCropEnvironment } from "@/sim/crops";
+import { computeCropEnvironment, isDitchFedTile } from "@/sim/crops";
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
@@ -695,7 +695,7 @@ function FieldCard({
       (recipe) =>
         !!rotation && recipe.steps.length === rotation.length && recipe.steps.every((cropId, index) => rotation[index] === cropId)
     )?.id ?? "none";
-  const irrigated = tile.hasDitch === true && tile.ditchWet === true;
+  const irrigated = isDitchFedTile(state, tile);
   const sheltered = tileIsWindbreakSheltered(state, x, z);
   const cultivar = tile.crop?.cultivar ? CULTIVAR_CATALOG[tile.crop.cultivar] : undefined;
   const conservatory = auraNear(state, x, z, "greenhouse");
