@@ -175,6 +175,8 @@ export type ToolMode =
   | "fence"
   | "gate"
   | "ditch"
+  | "dig_pond"
+  | "fill_pond"
   | "hedgerow"
   | "building"
   | "herd"
@@ -191,6 +193,8 @@ export type PlanKind =
   | "fence"
   | "gate"
   | "ditch"
+  | "dig_pond"
+  | "fill_pond"
   | "hedgerow"
   | "herd"
   | "spray"
@@ -454,6 +458,8 @@ export interface QueuedTask {
     | "fence"
     | "gate"
     | "ditch"
+    | "dig_pond"
+    | "fill_pond"
     | "hedgerow"
     | "clear_ditch"
     | "trim_hedgerow"
@@ -887,6 +893,8 @@ export type PlayerAction =
   | { type: "place_gate"; x: number; z: number }
   | { type: "dig_ditch"; x: number; z: number }
   | { type: "clear_ditch"; x: number; z: number }
+  | { type: "dig_pond"; x: number; z: number }
+  | { type: "fill_pond"; x: number; z: number }
   | { type: "place_hedgerow"; x: number; z: number }
   | { type: "trim_hedgerow"; x: number; z: number }
   | { type: "douse_fire"; x: number; z: number }

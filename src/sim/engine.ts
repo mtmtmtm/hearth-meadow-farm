@@ -33,10 +33,12 @@ import {
   CROP_CATALOG,
   CROP_IDS,
   CULTIVAR_CATALOG,
+  DIG_POND_COST,
   DITCH_COST,
   FEED_BUNDLE_COST,
   FEED_BUNDLE_SIZE,
   FENCE_COST,
+  FILL_POND_COST,
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   FARMER_ROSTER,
@@ -1159,6 +1161,31 @@ function ditchBlocker(state: FarmState, tile: FarmTile): string | null {
   return null;
 }
 
+/** Dry ground that can be scooped into a new pond tile. */
+const DIG_POND_GROUND: ReadonlySet<GroundType> = new Set<GroundType>(["grass", "meadow_flower", "path", "soil"]);
+
+function digPondBlocker(state: FarmState, tile: FarmTile): string | null {
+  if (tile.ground === "water") return "That's already pond water.";
+  if (!DIG_POND_GROUND.has(tile.ground)) return "Dig ponds on grass, meadow, path, or cleared soil.";
+  if (tile.hasDitch) return "Fill or demolish the ditch before digging a pond here.";
+  if (tile.structure) return "Clear the structure before digging a pond.";
+  if (tile.crop) return "Harvest or clear the crop first.";
+  if (tile.onFire) return "Douse the brushfire before digging.";
+  const occupant = animalAt(state, tile.x, tile.z);
+  if (occupant) return `${occupant.name} is standing there!`;
+  return null;
+}
+
+function fillPondBlocker(state: FarmState, tile: FarmTile): string | null {
+  if (tile.ground !== "water") return "Landfill only works on pond water.";
+  if (tile.fish) return "Net the fish before filling this pond tile.";
+  if (tile.structure) return "Remove the structure before filling the pond.";
+  if (tile.hasDitch) return "Clear the ditch first.";
+  const occupant = animalAt(state, tile.x, tile.z);
+  if (occupant) return `${occupant.name} is swimming there!`;
+  return null;
+}
+
 function hedgerowBlocker(state: FarmState, tile: FarmTile): string | null {
   if (tile.ground === "water") return "Hedgerows can't grow in the pond.";
   if (tile.structure) return "Something is already built here.";
@@ -2140,7 +2167,11 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           // Fry only go into open pond water.
           if (tile.ground !== "water" || tile.fish) continue;
           if (raw.fishSpecies && !FISH_CATALOG[raw.fishSpecies]) continue;
-        } else if (tile.ground === "water") continue;
+        } else if (raw.kind === "fill_pond") {
+          if (fillPondBlocker(state, tile)) continue;
+        } else if (tile.ground === "water") {
+          continue;
+        }
         if (raw.kind === "operate_machine" && !(tile.structure && isMachinery(tile.structure.type))) continue;
         const hasPlan = state.plans.some((p) => p.x === x && p.z === z);
         if (raw.kind === "demolish") {
@@ -2153,6 +2184,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         }
         if (raw.kind === "plant" && raw.cropId && !CROP_CATALOG[raw.cropId]) continue;
         if (raw.kind === "ditch" && ditchBlocker(state, tile)) continue;
+        if (raw.kind === "dig_pond" && digPondBlocker(state, tile)) continue;
         if (raw.kind === "hedgerow" && hedgerowBlocker(state, tile)) continue;
         if (raw.kind === "place_machinery") {
           if (!raw.machineryId || !MACHINERY_CATALOG[raw.machineryId]) continue;
@@ -2757,6 +2789,58 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         ? "Dug an irrigation ditch — pond water is flowing in!"
         : "Dug an irrigation ditch. Connect it downhill to the pond (or a Shoreline Pump) to fill it.";
       return { ok: true, message: msg, sound: "till", coinsDelta: -DITCH_COST };
+    }
+
+    case "dig_pond": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const err = digPondBlocker(state, tile);
+      if (err) return fail(err);
+      if (!spend(state, DIG_POND_COST)) return fail(`Digging a pond costs ${DIG_POND_COST} coins.`);
+      tile.ground = "water";
+      tile.elevation = 0.04;
+      tile.moisture = 1;
+      tile.crop = null;
+      tile.plannedCrop = null;
+      tile.pest = null;
+      tile.flooded = false;
+      tile.onFire = false;
+      tile.wildflower = 0;
+      delete tile.hasDitch;
+      delete tile.ditchWet;
+      delete tile.ditchClogged;
+      recomputeIrrigation(state, nowMs);
+      recomputeEnclosures(state);
+      removePlansAt(state, tile.x, tile.z);
+      return {
+        ok: true,
+        message: "Dug a sunken pond tile — ducks will love it, and ditches can draw from here!",
+        sound: "water",
+        coinsDelta: -DIG_POND_COST,
+      };
+    }
+
+    case "fill_pond": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const err = fillPondBlocker(state, tile);
+      if (err) return fail(err);
+      if (!spend(state, FILL_POND_COST)) return fail(`Landfilling a pond costs ${FILL_POND_COST} coins.`);
+      tile.ground = "grass";
+      tile.elevation = computeTerrainElevation(tile.x, tile.z, state.seed);
+      tile.moisture = 0.55;
+      tile.fish = null;
+      tile.flooded = false;
+      tile.fertility = Math.min(1, (tile.fertility ?? 0.72) + 0.08);
+      recomputeIrrigation(state, nowMs);
+      recomputeEnclosures(state);
+      removePlansAt(state, tile.x, tile.z);
+      return {
+        ok: true,
+        message: "Filled the pond tile back to meadow — a little silt enriched the soil.",
+        sound: "till",
+        coinsDelta: -FILL_POND_COST,
+      };
     }
 
     case "clear_ditch": {

@@ -926,6 +926,10 @@ export const PARCEL_IDS = Object.keys(PARCEL_CATALOG) as ParcelId[];
 export const FENCE_COST = 4;
 export const GATE_COST = 10;
 export const DITCH_COST = 8;
+/** Dig a new pond tile (sunken water) on unlocked dry land. */
+export const DIG_POND_COST = 12;
+/** Landfill / fill in a pond tile back to meadow grass. */
+export const FILL_POND_COST = 6;
 export const HEDGEROW_COST = 18;
 export const FENCE_REPAIR_COST = 2;
 export const SPRAY_COST = 3;

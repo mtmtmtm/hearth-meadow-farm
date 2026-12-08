@@ -8,9 +8,11 @@ import {
   CROP_CATALOG,
   CROP_IDS,
   CULTIVAR_CATALOG,
+  DIG_POND_COST,
   DITCH_COST,
   EQUIPMENT_IDS,
   FENCE_COST,
+  FILL_POND_COST,
   FISH_CATALOG,
   FISH_SPECIES_LIST,
   GATE_COST,
@@ -47,6 +49,7 @@ import {
   Fish,
   Hammer,
   Heart,
+  Mountain,
   ShoppingBasket,
   Shovel,
   SprayCan,
@@ -109,6 +112,8 @@ const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolButton[] }> = [
     label: "Pond & Herd",
     tools: [
       { mode: "fish", label: "Fish", shortcut: "5", key: "5", icon: Fish },
+      { mode: "dig_pond", label: "Dig Pond", shortcut: "P", key: "p", cost: `${DIG_POND_COST}c`, icon: Waves },
+      { mode: "fill_pond", label: "Landfill", shortcut: "L", key: "l", cost: `${FILL_POND_COST}c`, icon: Mountain },
       { mode: "herd", label: "Herd", shortcut: "6", key: "6", icon: Bell },
       { mode: "spray", label: "Spray", shortcut: "7", key: "7", cost: `${SPRAY_COST}c`, icon: SprayCan },
     ],
@@ -235,6 +240,10 @@ function planLabel(state: FarmState, plan: FarmPlan): string {
       return "Gate";
     case "ditch":
       return "Ditch";
+    case "dig_pond":
+      return "Dig Pond";
+    case "fill_pond":
+      return "Landfill";
     case "hedgerow":
       return "Hedgerow";
     case "herd":

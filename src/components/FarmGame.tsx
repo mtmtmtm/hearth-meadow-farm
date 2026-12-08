@@ -61,6 +61,10 @@ function toolToPlanKind(mode: ToolMode): PlanKind | null {
       return "gate";
     case "ditch":
       return "ditch";
+    case "dig_pond":
+      return "dig_pond";
+    case "fill_pond":
+      return "fill_pond";
     case "hedgerow":
       return "hedgerow";
     case "herd":
@@ -81,6 +85,8 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
   switch (kind) {
     case "till":
     case "ditch":
+    case "dig_pond":
+    case "fill_pond":
     case "clear_ditch":
       return "till";
     case "water":
@@ -341,6 +347,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         }
         case "ditch":
           return handleAction({ type: "dig_ditch", x: task.tx, z: task.tz }).ok;
+        case "dig_pond":
+          return handleAction({ type: "dig_pond", x: task.tx, z: task.tz }).ok;
+        case "fill_pond":
+          return handleAction({ type: "fill_pond", x: task.tx, z: task.tz }).ok;
         case "clear_ditch":
           return handleAction({ type: "clear_ditch", x: task.tx, z: task.tz }).ok;
         case "hedgerow":

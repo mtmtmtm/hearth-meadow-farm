@@ -91,7 +91,7 @@ function artist(g: CanvasRenderingContext2D) {
 type Artist = ReturnType<typeof artist>;
 export type GrowthStage = 0 | 1 | 2 | 3;
 type FarmerWorkPose = `work_${FarmerWorkKind}`;
-export type FarmerPose = "idle" | "walk1" | "walk2" | "walkA" | "walkB" | "hoe" | "water" | "tend" | "work" | "riding" | FarmerWorkPose;
+export type FarmerPose = "idle" | "walk" | "walk1" | "walk2" | "walkA" | "walkB" | "hoe" | "water" | "tend" | "work" | "riding" | FarmerWorkPose;
 export type AnimalPose = "idle" | "walk1" | "walk2" | "nap" | "rooting" | "prancing" | "honking" | "splashing";
 export type CompanionPose = "idle" | "walk" | "nap" | "active";
 export type CarryKind = "harvest_crop" | "harvest_fish" | "harvest_animal" | "harvest_flour" | "feed" | "wheat_to_mill";
@@ -199,158 +199,174 @@ function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_t
 }
 
 const FARMER_SKIN = "#e9a064", FARMER_SKIN_SHADE = "#bd775d";
-const FARMER_SHIRT = "#68898a", FARMER_DENIM = "#406b7d";
+const FARMER_SHIRT = "#829c91", FARMER_DENIM = "#4b7180";
+const FARMER_WALK_FRAMES = 12;
+export const FARMER_WALK_CYCLE = .98;
+export const FARMER_CARRY_ANCHOR = [27, 17] as const;
 
 const FARMER_WORK_STANCE: Record<FarmerWorkKind, readonly [lean: number, crouch: number, leanMotion: number, crouchMotion: number]> = {
-  till: [.09, 0, .22, 4],
-  water: [.06, 0, .16, 1.5],
-  plant: [.22, 5, .18, 6],
-  harvest: [.24, 5, .21, 8],
-  fish: [.07, 1, .23, 4],
-  build: [-.09, 0, .27, 3],
-  spray: [.10, 1, .09, 2],
-  feed: [.10, 2, .18, 4],
-  bell: [-.07, 0, .08, 0],
-  operate: [.08, 1, .13, 2],
+  till: [.015, 1, .21, 5],
+  water: [.025, 0, .15, 2],
+  plant: [.09, 2, .31, 9],
+  harvest: [.045, 1, .31, 7],
+  fish: [0, 0, .18, 3],
+  build: [-.02, 0, .18, 4],
+  spray: [.06, 0, .10, 2],
+  feed: [.035, 0, .18, 3],
+  bell: [-.035, 0, .11, 1],
+  operate: [.08, 1, .09, 2],
 };
 const FARMER_WORK_BOUNDS: Record<FarmerWorkKind, readonly [width: number, height: number, bottom: number]> = {
-  till: [154, 108, 15],
-  water: [150, 110, 17],
+  till: [152, 128, 17],
+  water: [160, 112, 17],
   plant: [136, 108, 15],
-  harvest: [136, 108, 15],
-  fish: [168, 108, 15],
+  harvest: [142, 112, 19],
+  fish: [188, 116, 17],
   build: [162, 124, 15],
   spray: [158, 108, 15],
   feed: [136, 108, 15],
   bell: [136, 108, 15],
-  operate: [136, 108, 15],
+  operate: [142, 108, 15],
 };
 
 function farmerWorkKind(pose: FarmerPose) {
   return pose.startsWith("work_") ? pose.slice(5) as FarmerWorkKind : null;
 }
 
+function farmerWorkPulse(phase: number, start: number, peak: number, end: number) {
+  return THREE.MathUtils.smoothstep(phase, start, peak) * (1 - THREE.MathUtils.smoothstep(phase, peak, end));
+}
+
 export function farmerWorkStroke(kind: FarmerWorkKind, phase: number) {
-  const pulse = (center: number, width: number) => {
-    const distance = Math.min(1, Math.abs(phase - center) / width);
-    return .5 + .5 * Math.cos(Math.PI * distance);
-  };
+  const pulse = (start: number, peak: number, end: number) => farmerWorkPulse(phase, start, peak, end);
   switch (kind) {
-    case "till": return Math.max(pulse(.28, .19), .86 * pulse(.71, .24));
-    case "build": return Math.max(pulse(.29, .17), .90 * pulse(.71, .22));
-    case "water": return Math.sin(Math.PI * phase) ** .7;
-    case "plant": return pulse(.56, .60);
-    case "harvest": return pulse(.43, .51);
-    case "fish": return pulse(.56, phase < .56 ? .38 : .44);
-    case "spray": return .3 + .7 * Math.sin(TAU * phase) ** 2;
-    case "feed": return pulse(.59, .57);
-    case "bell": return Math.sin(TAU * 2 * phase);
-    case "operate": return Math.sin(TAU * phase) * Math.sin(Math.PI * phase);
+    case "till": return pulse(.28, .56, 1) - .7 * pulse(0, .27, .53);
+    case "build": return pulse(.30, .55, 1) - .9 * pulse(0, .28, .51);
+    case "water": return THREE.MathUtils.smoothstep(phase, 0, .42) * (1 - THREE.MathUtils.smoothstep(phase, .67, 1));
+    case "plant": return pulse(0, .57, 1);
+    case "harvest": return pulse(0, .44, .83);
+    case "fish": return pulse(.29, .57, 1) - .7 * pulse(0, .28, .55);
+    case "spray": return pulse(.12, .38, .58) + .84 * pulse(.51, .69, .94);
+    case "feed": return pulse(.20, .53, 1) - .45 * pulse(0, .19, .47);
+    case "bell": return Math.sin(TAU * 2 * phase) * Math.sin(Math.PI * phase);
+    case "operate": return Math.sin(TAU * phase) * .64;
   }
 }
 
-function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying = false, workPhase = 0) {
+function paintFarmerArm(a: Artist, shoulder: number, elbowX: number, elbowY: number, handX: number, handY: number, open = false) {
+  const { p, line, oval } = a;
+  const shoulderY = -42;
+  const arm = `M${shoulder} ${shoulderY} Q${elbowX} ${elbowY} ${handX} ${handY}`;
+  line(arm, p.ink, 8.6);
+  line(arm, FARMER_SKIN_SHADE, 6.6);
+  line(`M${shoulder + .35} ${shoulderY - .7} Q${elbowX + .4} ${elbowY - 1} ${handX} ${handY - 1}`, FARMER_SKIN, 4.7);
+  const sleeve = `M${shoulder} ${shoulderY} Q${shoulder + (elbowX - shoulder) * .31} ${shoulderY + (elbowY - shoulderY) * .31} ${shoulder + (elbowX - shoulder) * .61} ${shoulderY + (elbowY - shoulderY) * .61}`;
+  line(sleeve, p.ink, 12);
+  line(sleeve, FARMER_SHIRT, 9.7);
+  oval(handX, handY, open ? 5.3 : 3.8, open ? 2.8 : 3.25, FARMER_SKIN, open ? -.29 : 0, .72);
+  line(`M${handX + .2} ${handY + 1.2} q2 .3 2.1 -1.6`, FARMER_SKIN_SHADE, .76);
+}
+
+function paintFarmer(a: Artist, pose: FarmerPose, accentColor: string, carrying = false, phase = 0) {
   const { g, p, shape, line, oval, eye } = a;
   const accent = new THREE.Color(accentColor);
-  const scarfShade = "#" + accent.clone().multiplyScalar(.72).getHexString();
-  const scarfLight = "#" + accent.lerp(new THREE.Color(p.cream), .22).getHexString();
+  const scarfShade = "#" + accent.clone().multiplyScalar(.60).getHexString();
+  const scarfLight = "#" + accent.lerp(new THREE.Color(p.cream), .28).getHexString();
   const skin = FARMER_SKIN, shade = FARMER_SKIN_SHADE;
-  const shirt = FARMER_SHIRT, denim = FARMER_DENIM;
   const work = farmerWorkKind(pose);
-  const stroke = work ? farmerWorkStroke(work, workPhase) : 0;
-  const stride = pose === 'walk1' ? -6 : pose === 'walk2' ? 6 : 0;
+  const riding = pose === "riding";
+  const walking = pose === "walk";
+  const stroke = work ? farmerWorkStroke(work, phase) : 0;
   const [lean, crouch, leanMotion, crouchMotion] = work ? FARMER_WORK_STANCE[work] : [0, 0, 0, 0];
-  const bend = lean + leanMotion * stroke;
-  const dip = crouch + crouchMotion * stroke;
-  g.save();
-  g.translate(stride, -Math.max(0, stride) * .4);
-  shape('M-9-16 Q-6-8 -8-5 Q-9 0 -19 0 Q-24-1 -21-5 L-16-9 L-16-17Z', '#624c42', '#483b36', -16, 0);
-  g.restore();
-  g.save();
-  g.translate(-stride, Math.min(0, stride) * .4);
-  shape('M5-15 Q9-9 8-5 Q12-5 15-1 Q15 2 5 1 L0-1 L-1-16Z', '#715142', '#483b36', -17, 0);
-  g.restore();
-  g.save();
-  if (work) {
-    // The bib and head follow the hips while the short, bent legs stay above planted boots.
-    shape(`M-16 ${-32 + dip} Q-2 ${-39 + dip} 8 ${-30 + dip} L11-18 L7-10 Q2-7 -3-11 L-6-19 L-9-11 Q-14-8 -17-11 L-20-20Z`,
-      denim, "#3f5c6a", -36, -10);
-    line("M-7-20 L-9-15 M6-18 L5-13", "#b1c0ae", .85, .7);
-    g.translate(dip * .33, -29 + dip);
-    g.rotate(bend);
-    g.translate(0, 29);
-  } else if (pose === 'hoe' || pose === 'tend' || pose === 'water') {
-    g.translate(5, 1);
-    g.rotate(.14);
-  }
-  if (!work) shape('M-17-35 Q-2-42 8-31 L10-20 L7-10 Q2-7 -3-11 L-6-21 L-9-11 Q-14-8 -17-11 L-20-21Z', denim, '#3f5c6a', -40, -10);
-  shape('M-16-46 Q-8-49 0-47 Q8-44 12-38 L7-30 Q1-29 -4-31 Q-10-27 -19-31 Q-22-34 -20-41Z', shirt, denim, -46, -30);
-  shape('M-16-45 Q-10-39 -11-35 L2-34 Q3-41 7-44 L10-41 Q6-37 7-30 Q0-26 -10-29 L-16-34 L-19-44Z', denim, '#3a5e6e', -47, -27, .8);
-  line('M-11-33 L3-32 Q3-27 -3-27 Q-10-27 -11-33', '#b1c0ae', .85, .7);
-  if (!work) line('M-7-20 L-9-15 M6-18 L5-13', '#b1c0ae', .85, .7);
-  oval(-10, -37, 1.32, 1.24, p.wheat);
-  oval(5, -36, 1.32, 1.24, p.wheat);
-  if (!work) {
-    shape('M12-41 Q15-38 14-33 L18-28 Q21-25 17-23 Q13-22 12-26 L8-32 L8-38Z', skin, shade, -41, -22, .95);
-    shape('M-19-42 Q-14-40 -16-34 L-15-29 Q-12-27 -12-24 Q-14-20 -18-25 L-21-32 Q-23-37 -19-42Z', skin, shade, -43, -22);
-  }
-  if (!carrying && (pose === "hoe" || pose === "idle")) {
+  const swing = walking ? Math.cos(phase * TAU) : 0;
+  const hipY = -29 + (riding ? 16 : crouch + crouchMotion * stroke) - (walking && !carrying ? 1.6 * swing ** 2 : 0);
+  const hipX = riding ? -3 : carrying ? 0 : (hipY + 29) * .26;
+  const bend = riding ? .12 : work ? lean + leanMotion * stroke : walking && !carrying ? .085 + swing * .035 : 0;
+
+  // Each boot travels back at constant speed through contact, then lifts to pass the other foot.
+  for (const far of [true, false]) {
+    const step = (phase + (far ? .5 : 0)) % 1;
+    const contact = step < .5;
+    const swingPhase = (step - .5) * 2;
+    const sweep = contact ? 1 - 4 * step : -1 + 2 * THREE.MathUtils.smoothstep(swingPhase, 0, 1);
+    const stance = far ? 4 : -8;
+    const x = riding ? (far ? 15 : 7) : walking ? (far ? 2 : -3) + sweep * 8 : stance + (work ? (far ? 4 : -3) : 0);
+    const y = riding ? (far ? -9 : -3) : (far ? -3 : 0) - (walking && !contact ? Math.sin(Math.PI * swingPhase) * 6.4 : 0);
+    const hip = hipX + (far ? 4 : -7);
+    const kneeX = riding ? x + 1 : hip * .35 + x * .65 + (walking && !contact ? 4 : 2);
+    const kneeY = riding ? hipY - 1 : (hipY + y) * .5 - 1;
+    shape(`M${hip - 5} ${hipY - 4} Q${kneeX - 5} ${kneeY} ${x - 4} ${y - 6}
+      Q${x} ${y - 3} ${x + 5} ${y - 7} Q${kneeX + 5} ${kneeY} ${hip + 7} ${hipY - 3}Z`,
+      far ? "#557683" : "#73939b", far ? "#394f58" : FARMER_DENIM, hipY - 7, y, .95);
+    line(`M${hip + 2} ${hipY + 1} Q${kneeX + 2} ${kneeY} ${x + 1} ${y - 8}`, "#c3c9b0", .9, far ? .4 : .71);
     g.save();
-    if (pose === "hoe") { g.translate(7, 1); g.rotate(-.45); }
-    line('M25-30 Q25-18 26-2', p.woodDark, 2.65);
-    line('M24-30 Q24-18 25-3', p.woodLight, .78);
-    shape('M24-4 L29-2 L31 2 Q27 4 22 0Z', '#808984', '#4f605f', -5, 4, .75);
+    g.translate(x, y);
+    shape("M-4-9 Q0-7 5-9 L5-5 Q10-5 11-1 Q9 1 1 1 L-5 0 Q-7-3-4-9Z",
+      far ? "#8a624c" : "#af7954", "#65483b", -9, 1, 1.04);
+    line("M-4-1 Q1 1 10-1 M4-5 l4 1", far ? "#ac8562" : "#dec391", .87, .84);
     g.restore();
-  } else if (!carrying && pose === "water") {
-    shape("M13-24 Q24-27 29-22 L29-9 Q21-5 13-9Z M27-16 L39-22 L40-19 L28-10Z", p.pond, "#3B6E69", -25, -7);
-    line("M14-19 Q5-25 11-29 Q16-30 19-23 M17-21 L24-22", p.ink, 1.6);
-    oval(39, -21, 2.8, 2.1, p.woodLight, -.48, .6);
-    for (let i = 0; i < 5; i++) oval(42 + i * 2.2, -18 + i * i * .58, .8, 1.3, "#CAE3CB", -.5);
-  } else if (!carrying && pose === "tend") {
-    shape("M12-23 L32-23 L29-12 Q22-9 15-13Z", p.woodLight, p.wood, -24, -11, .8);
-    line("M16-23 Q21-38 27-23 M15-19 L30-19 M17-16 L28-16", p.woodDark, .9);
-    leafAtBasket();
   }
 
-  function leafAtBasket() {
-    a.leaf(23, -22, 8, -.4, p.leaf);
-    a.leaf(25, -22, 8, .7, p.shoot);
+  g.save();
+  g.translate(hipX, hipY);
+  g.rotate(bend);
+  g.translate(0, 29);
+
+  if (!work) {
+    if (riding) paintFarmerArm(a, 7, 14, -37, 17, -34);
+    else if (carrying) paintFarmerArm(a, 7, 14, -32, 24, -23);
+    else paintFarmerArm(a, 7, 10 + swing * 5, -31, 13 + swing * 8, -24 - swing * 2);
   }
 
-  shape('M-13-47 Q-11-49 0-49 L8-45 L3-40 L-1-41 L-6-34 L-8-42 Q-13-42 -16-44Z', accentColor, scarfShade, -50, -36, .93);
-  line('M-12-45 Q-4-42 3-45', scarfLight, .8);
-  shape('M-16-56 Q-18-65 -6-70 Q7-73 12-62 L11-57 Q16-57 15-52 Q13-49 9-50 Q3-45 -6-48 Q-12-49 -14-53 Q-19-52 -19-56 Q-18-58 -16-56Z',
-    skin, shade, -68, -46, 1.02);
-  shape('M-16-55 Q-18-67 -11-70 L3-68 Q2-63 -3-58 L-7-56 Q-11-52 -13-54 L-14-58Z', '#885c45', '#674335', -70, -52, .65);
-  eye(-3.7, -56.6, 1.45);
-  eye(6.4, -57.8, 1.30);
-  oval(-7, -52.5, 2.45, 1.45, p.blossom);
-  oval(8.6, -52.8, 2.3, 1.42, p.blossom);
-  line('M.5-51.5 Q3-49 5.8-52', '#894a43', .9);
-  shape('M-27-64 C-31-68 -21-70 -15-71 Q-14-82 -10-83 Q0-86 8-82 L12-73 Q23-73 25-70 Q26-65 12-64 Q-7-61 -27-64Z',
-    p.wheat, p.woodLight, -83, -61, 1.28);
-  shape('M-15-73 Q-6-72 11-76 L12-72 Q1-68 -15-70Z', accentColor, scarfShade, -76, -68, .35);
-  line('M-25-66 Q-9-64 12-67 Q18-68 22-70 M-10-81 l-2 7 M-6-82 l-1 8 M-1-82 l1 7 M4-81 l2 6', p.cream, .81, .62);
-  shape('M6-75 Q8-81 14-81 Q12-76 6-75Z', p.leaf, p.shade, -82, -74, .5);
-  if (work) paintFarmerWork(a, work, workPhase, stroke);
+  shape("M-13-46 Q-4-51 5-47 Q12-44 13-39 L10-31 Q7-27 9-23 Q-3-20-15-24 Q-17-30-18-38 Q-18-43-13-46Z",
+    "#adbd9f", "#5d807d", -48, -22, 1.26);
+  shape("M-15-44 L-10-45 L-7-37 Q0-39 6-37 L7-44 L10-41 L9-34 Q8-30 11-24 Q3-20-12-23 L-15-29 L-13-36Z",
+    "#7496a1", "#395e6c", -43, -21, .79);
+  shape("M-9-34 Q-3-33 3-35 L3-29 Q-3-26-8-29Z", scarfLight, scarfShade, -35, -27, .5);
+  line("M-8-33 Q-2-32 2-33 M-11-26 Q-3-23 6-25", p.cream, .67, .75);
+  oval(-9, -37.5, 1.35, 1.24, p.wheat, 0, .27);
+  oval(6.3, -37.3, 1.22, 1.14, p.wheat, 0, .26);
+
+  if (work) paintFarmerWork(a, work, phase, stroke);
+  else if (riding) paintFarmerArm(a, -13, -4, -31, 15, -32);
+  else if (carrying) paintFarmerArm(a, -13, -4, -21, 13, -22);
+  else paintFarmerArm(a, -14, -17 - swing * 5, -32, -14 - swing * 9, -22 + swing * 2);
+
+  const tail = walking ? swing * 1.7 - 1 : -Math.max(0, stroke) * 2.7;
+  shape(`M-13-46 Q-4-49 7-47 L9-43 Q3-39-5-42 L${-11 + tail} -37 L${-12 + tail} -41
+    L${-19 + tail} -39 L-15-44Z`, accentColor, scarfShade, -48, -38, .87);
+  line("M-12-45 Q-3-42 6-45", scarfLight, 1.02, .92);
+  oval(-11.5, -44.2, 2.5, 2.1, scarfLight, -.2, .53);
+
+  g.save();
+  g.translate(1, -47);
+  g.rotate(-bend * .38 + (walking ? -.028 * swing : 0));
+  shape("M-15-11 Q-17-21-7-25 Q4-29 12-21 Q15-18 14-12 Q19-12 18-8 L14-6 Q10 0 2 1 Q-7 1-12-5 Q-17-3-19-8 Q-20-12-15-11Z",
+    "#f6bc81", shade, -26, 1, 1.14);
+  shape("M-16-9 Q-19-19-12-23 Q-3-27 5-24 Q4-20-3-17 Q-4-11-10-9 L-12-12 Q-14-12-16-9Z",
+    "#9b6549", "#644231", -24, -9, .72);
+  oval(-15, -8.5, 2.2, 2.6, skin, -.24, .28);
+  line("M5-15 q3-2 5 0", p.woodDark, 1);
+  eye(8.5, -11.3, 1.38);
+  oval(5, -5.9, 3.9, 1.85, p.blossom, -.2);
+  line("M10-4 Q12-3 13-4.8", "#894a43", .89);
+
+  shape("M-23-22 Q-22-26-14-27 Q-15-35-10-38 Q-3-42 7-39 Q11-37 13-29 Q22-30 28-27 Q33-24 26-21 "
+    + "Q14-17-2-18 Q-15-17-23-19 Q-27-20-23-22Z", "#f3cb75", p.woodLight, -40, -17, 1.27);
+  shape("M-14-30 Q-2-28 12-33 L14-28 Q0-24-14-26Z", accentColor, scarfShade, -33, -24, .48);
+  line("M-23-21 Q-6-18 13-22 Q23-23 27-26 M-10-36 l-.8 4 M-6-38 l.4 5 M-2-38 l.6 4 M2-37 l.7 2",
+    p.cream, .97, .76);
+  shape("M8-31 Q9-37 16-38 Q15-33 8-31Z", p.shoot, p.leaf, -38, -31, .63);
+  g.restore();
   g.restore();
 }
+
 
 function paintFarmerWork(a: Artist, kind: FarmerWorkKind, phase: number, stroke: number) {
   const { g, p, shape, line, oval, leaf } = a;
   const brassLight = "#f4cf77", brassShade = "#a8753f";
   const aqua = "#afe8d9";
-
-  function arm(shoulder: number, elbowX: number, elbowY: number, handX: number, handY: number, open = false) {
-    const forearm = `M${shoulder} -39 Q${elbowX} ${elbowY} ${handX} ${handY}`;
-    line(forearm, p.ink, 7.1);
-    line(forearm, FARMER_SKIN, 5.1);
-    const sleeve = `M${shoulder} -39 L${shoulder + (elbowX - shoulder) * .35} ${-39 + (elbowY + 39) * .35}`;
-    line(sleeve, p.ink, 9.3);
-    line(sleeve, FARMER_SHIRT, 7.1);
-    oval(handX, handY, open ? 5 : 3.7, open ? 2.4 : 3.1, FARMER_SKIN, open ? -.28 : 0, .65);
-    line(`M${handX - .7} ${handY + 1.2} q2 .2 2.5 -1.45`, FARMER_SKIN_SHADE, .8);
-  }
+  const arm = paintFarmerArm.bind(null, a);
 
   function inHand(x: number, y: number, angle: number, draw: () => void) {
     g.save();
@@ -365,39 +381,31 @@ function paintFarmerWork(a: Artist, kind: FarmerWorkKind, phase: number, stroke:
     line(path, light, width);
   }
 
-  function seeds(x: number, y: number, lift: number, fall: number) {
-    for (let i = 0; i < 6; i++) {
-      const travel = (phase + i * .14) % 1;
-      const dx = 3 + travel * (14 + i * 1.15);
-      oval(x + dx, y - Math.sin(travel * Math.PI) * lift + travel ** 2 * fall,
-        1.55, .92, i % 3 ? brassLight : p.wheat, .3 + travel, .38);
-    }
-  }
-
   switch (kind) {
     case "till": {
-      const x = 19 + 11 * stroke, y = -42 + 5 * stroke, angle = -1.24 + 1.96 * stroke;
+      const x = 25 + 7 * stroke, y = -43 + 2 * stroke, angle = -.61 + .91 * stroke;
       inHand(x, y, angle, () => {
         shaft("M-23 0 Q3 -1 36 0", 3.2);
         line("M-20 -1 Q2 -2 32 -1", p.cream, .65, .68);
         shape("M32-1 L37-1 L38 5 Q36 10 30 13 L26 9 Q32 5 32-1Z", "#a4ada1", "#55615b", -3, 13, .9);
         line("M28 9 Q34 6 35 2", "#e1d9ae", .9);
       });
-      arm(-15, -2, -37, x - 11 * Math.cos(angle), y - 11 * Math.sin(angle));
-      arm(9, 13, -32, x, y);
-      if (stroke > .42) {
-        const tipX = x + Math.cos(angle) * 32, tipY = y + Math.sin(angle) * 32 + 4;
+      arm(7, 13, -32, x, y);
+      arm(-14, -3, -34, x - 13 * Math.cos(angle), y - 13 * Math.sin(angle));
+      if (phase >= .5 && phase < .81) {
+        const travel = (phase - .5) / .31;
+        const tipX = x + Math.cos(angle) * 32, tipY = y + Math.sin(angle) * 32 + 8;
         for (let i = 0; i < 4; i++) {
-          const dx = (i - 1.5) * (4 + 4 * stroke);
-          const dy = 3 + (i % 3) * 2 + (1 - stroke) * 10;
-          oval(tipX + dx, tipY - dy, 1.8 - i * .22, 1.2, i % 2 ? p.earth : p.clay, i * .6, .4);
+          const dx = (i - 1) * (3 + 9 * travel);
+          const lift = Math.sin(Math.PI * travel);
+          oval(tipX + dx, tipY - (7 + i * 2.2) * lift, (2 - i * .28) * (1 - travel), .5 + lift,
+            i % 2 ? p.earth : p.clay, i * .6);
         }
-        line(`M${tipX + 5} ${tipY + 1} q4 -3 8 -2`, p.woodDark, .9, .65);
       }
       break;
     }
     case "water": {
-      const x = 24 + 4 * stroke, y = -36 + 3 * stroke, angle = -.13 + .63 * stroke;
+      const x = 23 + 5 * stroke, y = -39 + 3 * stroke, angle = -.19 + .74 * stroke;
       inHand(x, y, angle, () => {
         shaft("M-8 2 C-13 -12 7 -13 8 1 M-9 4 C-22 -1 -23 14 -7 15", 2, brassLight);
         shape("M-12 3 Q-2-1 13 3 L13 18 Q2 23 -11 17Z M11 10 Q19 4 26-2 L29 2 L13 16Z",
@@ -405,17 +413,18 @@ function paintFarmerWork(a: Artist, kind: FarmerWorkKind, phase: number, stroke:
         oval(26.5, -.3, 3.4, 2.3, brassLight, -.5, .72);
         line("M-9 7 Q1 3 10 6 M-9 16 Q0 20 10 17 M-7 9 L-7 14", "#e0e8c6", 1.03);
       });
-      arm(-15, -5, -23, x - 10, y + 11);
-      arm(9, 12, -32, x, y - 5);
+      arm(7, 13, -36, x + 5 * Math.sin(angle), y - 5 * Math.cos(angle));
+      arm(-14, -8, -22, x - 15 * Math.cos(angle) - 8 * Math.sin(angle), y - 15 * Math.sin(angle) + 8 * Math.cos(angle));
       const spoutX = x + 28 * Math.cos(angle), spoutY = y + 28 * Math.sin(angle);
-      if (stroke > .1) {
+      if (stroke > .43) {
+        const flow = THREE.MathUtils.smoothstep(stroke, .43, .88);
         for (let i = 0; i < 7; i++) {
           const fall = (phase * 2 + i / 7) % 1;
-          const dx = 2 + fall * (10 + i % 3 * 2) * stroke;
-          const dy = -3 * Math.sin(fall * Math.PI) + 18 * fall ** 2;
-          oval(spoutX + dx, spoutY + dy, .94, 1.85, i % 2 ? aqua : "#d8f4dd", -.55 + fall * .5, .26);
+          const dx = 1 + fall * (10 + i % 3 * 2) * flow;
+          const dy = 14 * fall ** 2;
+          oval(spoutX + dx, spoutY + dy, .94 * flow, 2.1 * flow, i % 2 ? aqua : "#d8f4dd", -.55 + fall * .5);
         }
-        line(`M${spoutX + 1} ${spoutY} q4 -4 ${3 + stroke * 6} 0`, aqua, 1.15, .85);
+        line(`M${spoutX} ${spoutY} q${5 * flow} 1 ${9 * flow} ${7 * flow}`, aqua, 1.25, flow);
       }
       break;
     }
@@ -424,122 +433,146 @@ function paintFarmerWork(a: Artist, kind: FarmerWorkKind, phase: number, stroke:
       line("M-22-28 Q-17-25 -11-28 M-22-23 Q-18-21 -12-23 M-22-19 L-14-19 M-19-27 L-20-19 M-15-27 L-16-18", p.woodDark, .73);
       oval(-17, -28, 1.2, .76, p.wheat, -.2);
       arm(-16, -23, -32, -18, -29);
-      const x = 15 + stroke * 20, y = -35 + stroke * 4;
-      arm(8, 14, -23, x, y, stroke > .38);
-      if (stroke > .38) seeds(x, y, 5, 9);
+      const x = 13 + stroke * 14, y = -34 + stroke * 13;
+      arm(8, 16, -30, x, y, stroke > .72);
+      const tuck = farmerWorkPulse(phase, .36, .59, .77);
+      if (tuck > .1) {
+        for (let i = 0; i < 3; i++) {
+          oval(x + 3 + i * 2.8, y + 2 + tuck * (3 + i * 1.3), 1.3 * tuck, .94, i % 2 ? brassLight : p.wheat, -.28);
+        }
+      }
       break;
     }
     case "harvest": {
-      const x = 20 + stroke * 8, y = -32 - stroke;
-      const bunchX = 20 - stroke * 10, bunchY = -25 + stroke * 4;
-      shape(`M${bunchX - 3} ${bunchY} q-4 -4 -1 -7 q4 -3 8 0 q3 3 -1 8Z`, p.brightRed, p.red, bunchY - 7, bunchY + 1, .63);
-      leaf(bunchX, bunchY - 5, 10, -.51, p.leaf);
-      leaf(bunchX + 2, bunchY - 6, 8, .48, p.shoot);
-      arm(-15, -6, -22, bunchX, bunchY);
-      inHand(x, y, -.65 + stroke * .31, () => {
+      const x = 17 + stroke * 16, y = -35 + stroke * 6;
+      const pull = THREE.MathUtils.smoothstep(phase, .45, .78);
+      const bunchX = 10 + stroke * 17 + pull * 3, bunchY = -26 + stroke * 10 - pull * 9;
+      inHand(x, y, -.61 + stroke * .67, () => {
         shaft("M-5 0 L13 0", 3.7);
         shape("M10-2 C26-6 33 5 27 14 Q26 4 12 2Z", "#c2c7ac", "#687571", -4, 13, .92);
         line("M15-1 Q27-1 28 9", "#fff1ce", 1);
       });
       arm(9, 19, -32, x, y);
-      break;
-    }
-    case "fish": {
-      const x = 20 + stroke * 9, y = -37, angle = -.52 + stroke * .78;
-      inHand(x, y, angle, () => {
-        shaft("M-21 0 Q5-1 30 0", 3.1, "#dab477");
-        line("M-9-2 v4 M5-2 v4 M18-2 v4", p.woodDark, 1.1);
-        shape("M29-4 Q36-12 48-6 Q51 0 47 6 L42 14 Q36 17 32 9Z", "#8c9e865e", null, 0, 0, .65);
-        line("M32-4 L43 13 M37-7 L46 8 M44-7 L48 3 M34 10 L49-1 M32 4 L46-5 M37 14 L48 6", "#d1c4a2", .85);
-        oval(39, -2, 11, 6.3, "#698c7f46", -.1, 1.22);
-        line("M30-4 Q37-11 46-7", brassLight, 1.15);
-      });
-      arm(-15, -4, -26, x - 13 * Math.cos(angle), y - 13 * Math.sin(angle));
-      arm(9, 15, -31, x, y);
-      if (stroke > .45) {
-        const splashX = x + 39 * Math.cos(angle), splashY = y + 39 * Math.sin(angle) + 10;
-        line(`M${splashX - 10} ${splashY} q5 3 16 1 M${splashX - 5} ${splashY - 1} q1 -5 -3 -8 M${splashX + 3} ${splashY} q4 -8 8 -8`, aqua, 1.4);
-        oval(splashX - 11, splashY - 10 - 2 * stroke, 1.25, 2.1, aqua, -.64, .33);
-        oval(splashX + 9, splashY - 11 - 3 * stroke, 1.15, 1.8, aqua, .6, .33);
+      arm(-15, -6, -22, bunchX, bunchY);
+      if (phase >= .42) {
+        shape(`M${bunchX + 1} ${bunchY - 1} q-2 -4 3 -6 q5 0 7 3 q3 4 -3 9Z`,
+          p.brightRed, p.red, bunchY - 7, bunchY + 5, .67);
+        leaf(bunchX + 5, bunchY - 6, 9, -.46, p.leaf);
+        leaf(bunchX + 6, bunchY - 7, 7, .69, p.shoot);
       }
       break;
     }
+    case "fish": {
+      const x = 21 + stroke * 8, y = -38 + stroke * 3, angle = -.58 + stroke * .68;
+      const tipX = x + 43 * Math.cos(angle) + 8 * Math.sin(angle);
+      const tipY = y + 43 * Math.sin(angle) - 8 * Math.cos(angle);
+      const cast = THREE.MathUtils.smoothstep(phase, .32, .66) * (1 - THREE.MathUtils.smoothstep(phase, .71, 1));
+      const floatX = tipX + 3 + cast * 13, floatY = tipY + 12 + cast * 8;
+      line(`M${tipX} ${tipY} Q${(tipX + floatX) * .5 + cast * 6} ${tipY + cast * 8} ${floatX} ${floatY}`, p.ink, .9, .81);
+      oval(floatX, floatY, 1.8, 2.7, p.brightRed, .29, .58);
+      const splash = farmerWorkPulse(phase, .56, .7, .86);
+      if (splash > .05) {
+        line(`M${floatX - 8 * splash} ${floatY + 3} q${9 * splash} 2 ${16 * splash} 0`, aqua, 1.35, splash);
+        oval(floatX + 4, floatY - 9 * splash, .9 * splash, 1.9 * splash, aqua, .55);
+      }
+      inHand(x, y, angle, () => {
+        shape("M-15-2 Q17-2 43-8 Q32-2 15 1 L-15 2Z", "#e1bc7b", p.woodDark, -9, 2, .72);
+        shaft("M-16 0 L4 0", 3.4);
+        oval(5, 3.4, 4.2, 3.6, brassShade, .22, .77);
+        oval(5, 2.7, 2.15, 1.75, brassLight, .22);
+      });
+      arm(8, 15, -32, x, y);
+      arm(-14, -5, -27, x - 12 * Math.cos(angle), y - 12 * Math.sin(angle));
+      break;
+    }
     case "build": {
-      const x = 26 + stroke * 7, y = -68 + stroke * 30, angle = -1.97 + stroke * 2.6;
+      const x = 27 + stroke * 5, y = -51 + stroke * 17, angle = -.63 + stroke * 1.30;
+      shape("M23-19 L48-20 L54-16 L52-10 L27-8 L21-12Z", p.woodLight, p.woodDark, -21, -8, .87);
+      line("M23-18 L28-14 L53-16 M27-13 L27-9 M33-12 l14-1", p.woodDark, 1.04);
+      line("M45-19 v-5 m-2 0 h4", p.ink, 1.45);
       inHand(x, y, angle, () => {
         shaft("M-9 0 L19 0", 3.7);
         shape("M15-10 Q21-12 26-9 L27 10 Q21 13 14 9Z", p.woodLight, p.woodDark, -12, 12, 1.08);
         shape("M14-10 L17-10 L17 10 L14 9Z M23-10 L27-8 L28 9 L24 11Z", brassLight, brassShade, -11, 11, .55);
         line("M20-7 L19 6 M22-5 L22 3", p.woodDark, .91);
       });
-      arm(-15, -17, -26, -6 + stroke * 9, -24 - stroke * 2);
-      arm(9, 25, -39 - (1 - stroke) * 7, x, y);
+      arm(8, 24, -43 - (1 - stroke) * 4, x, y);
+      arm(-14, -4, -23, 24, -18);
       if (stroke > .6) {
-        const tipX = x + 20 * Math.cos(angle), tipY = y + 20 * Math.sin(angle);
-        line(`M${tipX + 6} ${tipY + 3} l8 -4 m-10 8 l6 1 m-10 2 l3 4`, brassLight, 1.5);
+        line("M50-24 l7-5 M52-22 l8-1 M52-19 l6 2", brassLight, 1.5, stroke);
       }
       break;
     }
     case "spray": {
-      const x = 19, y = -29 - stroke * 3;
-      inHand(x, y, -.13 - stroke * .14, () => {
+      const x = 19 + 2 * stroke, y = -31 - stroke * 3, angle = -.14 - stroke * .10;
+      const pump = -19 + stroke * 10;
+      inHand(x, y, angle, () => {
         shape("M-8-5 Q0-8 8-4 L9 13 Q7 20 -2 17 Q-9 16 -10 11Z", brassLight, brassShade, -7, 18, 1.05);
         shape("M-8 1 Q0-2 8 1 L8 7 Q1 10 -9 7Z", p.shoot, p.shade, 0, 8, .52);
         shaft("M-7-5 Q-2-10 24-8", 3.4, brassLight);
         shape("M21-10 L27-11 L29-7 L22-5Z", brassLight, brassShade, -11, -4, .67);
-        shaft(`M-6-7 L${-9 - stroke * 9} -8`, 2.6, p.woodLight);
-        line(`M${-9 - stroke * 9} -11 v6`, p.woodDark, 2.8);
+        shaft(`M-6-7 L${pump} -8`, 2.6, p.woodLight);
+        line(`M${pump} -11 v6`, p.woodDark, 2.8);
       });
-      arm(-15, -8, -32, x - 9 - stroke * 9, y - 8);
-      arm(9, 12, -28, x, y + 2);
-      for (let i = 0; i < 3; i++) {
-        const drift = (phase * 2 + i / 3) % 1;
-        oval(x + 29 + 17 * drift, y - 13 - 3 * drift + i * 3.4, 3 + 5 * drift, 2.4 + 2.3 * drift,
-          i % 2 ? "#dbe8a870" : "#b8cf847d", -.29);
+      arm(7, 12, -25, x, y + 2);
+      arm(-14, -7, -34, x + pump * Math.cos(angle) + 8 * Math.sin(angle), y + pump * Math.sin(angle) - 8 * Math.cos(angle));
+      const nozzleX = x + 27 * Math.cos(angle) + 8 * Math.sin(angle);
+      const nozzleY = y + 27 * Math.sin(angle) - 8 * Math.cos(angle);
+      const mist = Math.max(farmerWorkPulse(phase, .28, .47, .64), farmerWorkPulse(phase, .60, .78, .98));
+      if (mist > .05) {
+        for (let i = 0; i < 4; i++) {
+          const drift = (phase * 2 + i / 4) % 1;
+          oval(nozzleX + 5 + 18 * drift, nozzleY - 4 - 2 * drift + i * 2.9,
+            (2.8 + 4 * drift) * mist, (1.8 + 2.7 * drift) * mist, i % 2 ? "#dbe8a870" : "#b8cf847d", -.23);
+        }
+        line(`M${nozzleX} ${nozzleY} q7 -3 12 -1`, "#e1efbc", .9, mist);
       }
-      line(`M${x + 29} ${y - 13} q7 -3 12 -1`, "#e1efbc", .9, .7);
       break;
     }
     case "feed": {
-      const x = 20 + stroke * 14, y = -30 + stroke * 9;
-      arm(-15, -21, -30, -17, -23);
-      arm(9, 15, -24, x, y, true);
-      if (stroke > .35) {
-        seeds(x, y, 7, 12);
-        inHand(x + 12 + phase * 4, y - 12 - phase * 9, .16, () => {
-          shape("M0 4 C-11-2 -4-8 0-4 C4-9 10-3 0 4Z", p.blossom, "#d27c6c", -6, 4, .51);
-          oval(-2.5, -3, 1.1, .65, p.cream, -.42);
-        });
+      const x = 14 + stroke * 23, y = -27 - stroke * 8;
+      shape("M-23-25 L-12-25 Q-8-18-10-14 Q-19-10-26-16 Q-27-21-23-25Z", p.stone, p.wood, -25, -12, .87);
+      line("M-24-23 Q-18-21-12-23 M-22-20 l-1 4", p.woodDark, 1);
+      arm(8, 15, -31, x, y, stroke > .54);
+      arm(-14, -20, -32, -19, -24);
+      const toss = (phase - .47) / .53;
+      if (toss >= 0 && toss < 1) {
+        for (let i = 0; i < 6; i++) {
+          const dx = toss * (12 + i * 2.4);
+          const dy = -Math.sin(Math.PI * toss) * (6 + i * 1.5) + toss ** 2 * (18 + i);
+          oval(34 + dx, -35 + dy + i * 1.15, 1.8 * (1 - toss * .75), 1.15, i % 2 ? brassLight : p.wheat, toss);
+        }
       }
       break;
     }
     case "bell": {
-      const x = 32 + 2 * stroke, y = -75 - 4 * Math.sin(Math.PI * phase);
-      arm(-15, -20, -29, -16, -23);
-      arm(9, 25, -44, x, y);
-      inHand(x + 2, y + 2, stroke * .39 - .1, () => {
+      const lift = Math.sin(Math.PI * phase);
+      const x = 33 + 5 * stroke, y = -34 - 28 * lift;
+      arm(-14, -20, -29, -16, -23);
+      inHand(x, y + 1, stroke * .57 - .15, () => {
         line("M0 -1 v4 M0 15 v5", p.ink, 2.5);
         oval(0, 19, 2.1, 2.3, brassShade, 0, .58);
         shape("M-4 1 Q0-2 4 1 Q7 4 7 10 Q8 13 11 15 Q11 19 0 18 Q-11 18 -11 15 Q-8 13 -7 9 Q-7 4 -4 1Z",
           brassLight, brassShade, 0, 18, .99);
         line("M-6 10 Q-5 3 -2 3 M-9 15 Q0 18 9 15", p.cream, 1.14);
       });
-      const arcX = x + 13 + Math.abs(stroke) * 3;
-      line(`M${arcX} ${y + 3} q5 4 2 9 M${arcX + 5} ${y + 1} q7 6 3 14`, p.ink, 1.05, .87);
-      line(`M${arcX + 2} ${y + 2} q5 4 2 9`, brassLight, 1.18);
+      arm(8, 26, -42 + 5 * stroke, x, y);
+      const ring = Math.abs(stroke);
+      const arcX = x + 13 + ring * 5;
+      if (ring > .16) {
+        line(`M${arcX} ${y + 3} q5 4 2 9 M${arcX + 5} ${y + 1} q7 6 3 14`, brassShade, 1.15, ring);
+      }
       break;
     }
     case "operate": {
-      const x = 25 + 3 * stroke, y = -35 + 5 * stroke, angle = -.4 + stroke * .91;
-      inHand(x, y, angle, () => {
-        shape("M-10-3 L10-2 Q12-7 19-8 L24-6 L18-3 L18 2 L24 5 Q19 10 13 6 L10 3 L-10 4 Q-14 1 -10-3Z",
-          brassLight, brassShade, -8, 9, 1.02);
-        line("M-8-1 L10 0 Q12-4 16-5", p.cream, .88);
-        oval(-9.5, 0, 1.5, 1.25, p.woodDark, 0);
-        line("M20-12 l2-5 m4 7 l4-3 m-4 19 l5 2", brassLight, 1.4, .89);
-      });
-      arm(-15, -5, -25, x - 8, y + 5);
-      arm(9, 16, -30, x, y);
+      const angle = (THREE.MathUtils.smoothstep(phase, 0, 1) + .5) * TAU;
+      const x = 35 + 9 * Math.cos(angle), y = -32 + 10 * Math.sin(angle);
+      shape("M35-34 Q41-37 46-33 L46-10 Q41-7 34-10Z", p.woodLight, p.woodDark, -35, -8, .95);
+      line("M44-29 L43-11 M36-13 L40-13", p.woodDark, .81);
+      oval(35, -32, 5, 6, brassShade, -.12, .87);
+      shaft(`M35-32 L${x} ${y} l-5 2`, 2.8, brassLight);
+      arm(8, 18, -33, x - 3, y + 1);
+      arm(-14, -4, -24, 31, -28);
       break;
     }
   }
@@ -2117,8 +2150,10 @@ function paintTractor(a: Artist, riderAccent?: string) {
   const { g, p, line, oval, shape } = a;
   shape("M-35-17 L38-17 L36-8 L-34-8Z", p.woodDark, p.ink, -17, -8, 1.4);
   if (riderAccent !== undefined) {
+    shape("M-29-40 Q-26-42-24-38 L-23-32 Q-19-31-13-33 L-10-30 Q-17-26-26-29Z",
+      "#af7954", p.woodDark, -42, -26, .91);
     g.save();
-    g.translate(-16, -12);
+    g.translate(-16, -21);
     g.scale(.74, .74);
     paintFarmer(a, "riding", riderAccent);
     g.restore();
@@ -3423,23 +3458,32 @@ export class StyleBAtlas {
     return result;
   }
 
-  farmer(pose: FarmerPose, accentColor = DEFAULT_FARMER_ACCENT, carrying = false, workPhase = .5) {
-    if (pose === "walkA") pose = "walk1";
-    if (pose === "walkB") pose = "walk2";
-    if (pose === "work") pose = "hoe";
+  farmer(pose: FarmerPose, accentColor = DEFAULT_FARMER_ACCENT, carrying = false, phase = .5) {
+    if (pose === "walkA" || pose === "walk1") {
+      pose = "walk";
+      phase = 0;
+    } else if (pose === "walkB" || pose === "walk2") {
+      pose = "walk";
+      phase = .5;
+    }
+    if (!carrying) {
+      if (pose === "work" || pose === "hoe") pose = "work_till";
+      else if (pose === "water") pose = "work_water";
+      else if (pose === "tend") pose = "work_plant";
+    }
     const work = farmerWorkKind(pose);
     if (work) {
       // Sample a bounded set of ink frames and share them across repeat chores.
-      const intervals = 8;
-      const frame = Math.round(THREE.MathUtils.clamp(workPhase, 0, 1) * intervals);
+      const intervals = 12;
+      const frame = Math.round(THREE.MathUtils.clamp(phase, 0, 1) * intervals);
       const [width, height, bottom] = FARMER_WORK_BOUNDS[work];
       return this.sprite(`farmer/${pose}/${accentColor}/${frame}`, width, height, bottom,
         a => paintFarmer(a, pose, accentColor, false, frame / intervals), true, 2);
     }
-    return this.sprite("farmer/" + pose + "/" + accentColor + "/" + carrying, 106, 100, 7, a => {
-      if (pose === "riding") paintTractor(a, accentColor);
-      else paintFarmer(a, pose, accentColor, carrying);
-    });
+    if (pose === "riding") return this.sprite(`farmer/riding/${accentColor}`, 106, 100, 7, a => paintTractor(a, accentColor));
+    const frame = pose === "walk" ? THREE.MathUtils.euclideanModulo(Math.round(phase * FARMER_WALK_FRAMES), FARMER_WALK_FRAMES) : 0;
+    return this.sprite(`farmer/${pose}/${accentColor}/${carrying}/${frame}`, 80, 100, 7,
+      a => paintFarmer(a, pose, accentColor, carrying, frame / FARMER_WALK_FRAMES), true, 2);
   }
 
   crop(id: CropId, stage: GrowthStage, variant: number, season: Season = "spring", cultivar?: CultivarId, giant = false) {

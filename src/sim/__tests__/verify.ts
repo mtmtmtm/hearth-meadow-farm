@@ -5315,6 +5315,40 @@ test("weather-wave state round-trips through JSON & legacy saves gain new seeds/
   assert.ok(off.tiles.filter((t) => t.onFire).length <= cropsMod.MAX_ACTIVE_FIRES);
 });
 
+console.log("\nDig pond & landfill");
+
+test("dig_pond scoops a sunken water tile; fill_pond restores meadow (and needs fish cleared)", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 500;
+  // Find an unlocked dry grass tile away from starter structures.
+  const spot = s.tiles.find(
+    (t) =>
+      t.parcelId === "homestead" &&
+      t.ground === "grass" &&
+      !t.structure &&
+      !t.crop &&
+      !t.hasDitch &&
+      t.enclosureId === null
+  );
+  assert.ok(spot, "need a clear grass tile");
+  const { x, z } = spot!;
+  const dig = act(s, { type: "dig_pond", x, z });
+  assert.ok(dig.ok, dig.message);
+  const pond = getTile(s, x, z)!;
+  assert.equal(pond.ground, "water");
+  assert.ok(pond.elevation <= 0.05);
+  assert.equal(act(s, { type: "dig_pond", x, z }).ok, false, "already water");
+  // A fish in the tile blocks landfill until removed.
+  pond.fish = { species: "carp", stockedAt: T0, growth: 1, fedBoost: 0, variantSeed: 0.4 };
+  assert.equal(act(s, { type: "fill_pond", x, z }).ok, false, "fish blocks landfill");
+  pond.fish = null;
+  const fill = act(s, { type: "fill_pond", x, z });
+  assert.ok(fill.ok, fill.message);
+  const land = getTile(s, x, z)!;
+  assert.equal(land.ground, "grass");
+  assert.ok(land.elevation > 0.05);
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} check(s) failed (${passed} passed):\n  - ${failures.join("\n  - ")}\n`);
   process.exit(1);

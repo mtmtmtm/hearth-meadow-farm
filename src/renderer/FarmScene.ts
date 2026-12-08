@@ -8,7 +8,8 @@ import {
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
 import {
-  FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES, WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
+  FARMER_CARRY_ANCHOR, FARMER_WALK_CYCLE, FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES,
+  WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
   type AnimalPose, type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
 } from "./styleBAtlas";
 
@@ -46,16 +47,16 @@ const CARRY_ART: Record<(typeof HARVEST_ITEMS)[keyof typeof HARVEST_ITEMS]["kind
   crop: "harvest_crop", fish: "harvest_fish", animal: "harvest_animal", artisan: "harvest_flour",
 };
 const FARMER_WORK_MOTION: Record<FarmerWorkKind, { bob: number; roll: number; stretch: number }> = {
-  till: { bob: -.035, roll: -.09, stretch: -.065 },
-  water: { bob: .017, roll: -.043, stretch: .032 },
-  plant: { bob: -.023, roll: -.061, stretch: -.075 },
-  harvest: { bob: -.032, roll: -.074, stretch: -.104 },
-  fish: { bob: .055, roll: -.11, stretch: .05 },
-  build: { bob: -.04, roll: -.112, stretch: -.075 },
-  spray: { bob: .024, roll: -.044, stretch: .026 },
-  feed: { bob: -.012, roll: -.075, stretch: -.035 },
-  bell: { bob: .022, roll: .062, stretch: .027 },
-  operate: { bob: .018, roll: -.063, stretch: .039 },
+  till: { bob: -.012, roll: -.023, stretch: -.019 },
+  water: { bob: 0, roll: -.013, stretch: -.006 },
+  plant: { bob: 0, roll: -.008, stretch: -.012 },
+  harvest: { bob: -.006, roll: -.016, stretch: -.013 },
+  fish: { bob: .008, roll: -.018, stretch: .014 },
+  build: { bob: -.013, roll: -.027, stretch: -.017 },
+  spray: { bob: 0, roll: -.008, stretch: .008 },
+  feed: { bob: .005, roll: -.018, stretch: .011 },
+  bell: { bob: 0, roll: .019, stretch: .012 },
+  operate: { bob: 0, roll: -.009, stretch: .008 },
 };
 const DEFAULT_FISH: FishSpecies = "carp";
 const FISH_SURFACE_HEIGHT = .032;
@@ -103,7 +104,8 @@ function floodedBank(state: FarmState, tile: FarmTile) {
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
 const CELEBRATIONS = ["blossom_picnic", "firefly_concert", "harvest_bonfire", "solstice_lanterns"] as const;
-const VISUAL_EVENTS = ["rainbow_bloom", "double_rainbow", "butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
+/** Rainbow events stay sim-only — no screen-fixed overlay (was NDC full-screen). */
+const VISUAL_EVENTS = ["butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
 type Celebration = typeof CELEBRATIONS[number];
 const MAX_DEW_PATCHES = 72;
 const MAX_BEES = 16;
@@ -118,20 +120,19 @@ interface WeatherArt {
   snow?: boolean;
   flood?: boolean;
   warmHaze?: boolean;
-  rainbow?: boolean;
 }
 
 function weatherArt(weather: WeatherType): WeatherArt {
   switch (weather) {
     case "sunny":
-    case "breezy": return {};
+    case "breezy":
+    case "rainbow": return {};
     case "rain": return { rain: .29 };
     case "storm": return { rain: .29, storm: true };
     case "fog": return { fog: 1 };
     case "blizzard": return { snow: true, fog: .6 };
     case "flood": return { rain: .18, flood: true, fog: .19 };
     case "brushfire": return { warmHaze: true };
-    case "rainbow": return { rainbow: true };
   }
 }
 
@@ -199,43 +200,6 @@ function paintChatter(text: string) {
   g.textAlign = "center";
   g.textBaseline = "middle";
   rows.forEach((row, i) => g.fillText(row, 192, top + 25 + 28 * i, w - 30));
-  return canvasTexture(canvas);
-}
-
-function paintRainbow(secondary = false) {
-  const { canvas, context: g } = makeCanvas(768, 384);
-  const pigments = [P.red, P.brightRed, P.wheat, P.shoot, P.pond, "#8995a8", "#a88aa2"];
-  if (secondary) pigments.reverse();
-  const rand = seededInk(851);
-  for (const [i, pigment] of pigments.entries()) {
-    const inset = i * 6.4;
-    const curve = (jitter: number) => {
-      g.beginPath();
-      g.moveTo(25 + inset, 311);
-      g.bezierCurveTo(76 + inset, 209, 197, 84 + inset + jitter, 385, 83 + inset + jitter);
-      g.bezierCurveTo(540, 75 + inset + jitter, 693 - inset, 183, 750 - inset, 304);
-    };
-    const brush = g.createLinearGradient(27, 0, 747, 0);
-    brush.addColorStop(0, pigment + "00");
-    brush.addColorStop(.22, pigment + "a3");
-    brush.addColorStop(.48, pigment + "d0");
-    brush.addColorStop(.74, pigment + "ad");
-    brush.addColorStop(1, pigment + "00");
-    g.strokeStyle = brush;
-    for (const [width, opacity] of [[20, .15], [11, .24], [6.5, .57]]) {
-      g.globalAlpha = opacity;
-      g.lineWidth = width;
-      curve((rand() - .5) * 2.5);
-      g.stroke();
-    }
-    g.lineWidth = 1.15;
-    g.globalAlpha = .42;
-    g.setLineDash([25 + rand() * 35, 5, 12 + rand() * 10, 16]);
-    g.lineDashOffset = rand() * 44;
-    curve(-2.7 + rand() * 1.5);
-    g.stroke();
-    g.setLineDash([]);
-  }
   return canvasTexture(canvas);
 }
 
@@ -1177,11 +1141,12 @@ interface AnimalArt {
 
 interface FarmerArt {
   figure: Figure;
+  walkPhase: number;
   cargo?: ArtMesh;
   hitch?: Figure;
   chatter?: { text: string; mesh: ArtMesh };
   workRing?: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
-  work?: { kind: FarmerWorkKind; remaining: number; duration: number };
+  work?: { kind: FarmerWorkKind; phase: number; countdown?: { remaining: number; duration: number; start: number } };
 }
 
 interface CompanionArt {
@@ -1353,7 +1318,6 @@ export class FarmScene {
   private readonly cursor = new THREE.Vector2();
   private readonly pointer = new THREE.Vector2();
   private readonly sky: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
-  private readonly rainbow: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private readonly tint = new THREE.Color(0xffffff);
   private readonly winterTint = new THREE.Color("#e3e8d4");
   private readonly tintedWeather = new THREE.Color("#8695a0");
@@ -1376,7 +1340,7 @@ export class FarmScene {
   private readonly soilTiles: TilePoint[] = [];
   private readonly waterTiles: TilePoint[] = [];
   private readonly eventAmount: Record<typeof VISUAL_EVENTS[number], number> = {
-    rainbow_bloom: 0, double_rainbow: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0,
+    butterfly_swarm: 0, firefly_night: 0, morning_dew: 0,
     blossom_picnic: 0, firefly_concert: 0, harvest_bonfire: 0, solstice_lanterns: 0,
   };
   private readonly wildlifeArt = new Map<string, { figure: Figure; x: number; z: number }>();
@@ -1441,7 +1405,6 @@ export class FarmScene {
   private blizzardAmount = 0;
   private floodAmount = 0;
   private warmHazeAmount = 0;
-  private rainbowAmount = 0;
   private nightAmount = 0;
   private elapsed = 0;
   private worldKey = "";
@@ -1464,7 +1427,6 @@ export class FarmScene {
 
     this.scene.fog = this.fog;
     this.sky = this.createSky();
-    this.rainbow = this.createRainbow();
     this.terrain = new Terrain(this.scene);
     this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
     this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
@@ -1617,44 +1579,6 @@ export class FarmScene {
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
     mesh.frustumCulled = false;
     mesh.renderOrder = -100;
-    this.scene.add(mesh);
-    return mesh;
-  }
-
-  private createRainbow() {
-    const material = new THREE.ShaderMaterial({
-      uniforms: {
-        rainbow: { value: paintRainbow() }, secondary: { value: paintRainbow(true) },
-        opacity: { value: 0 }, secondaryOpacity: { value: 0 }, clipDepth: { value: 0 },
-      },
-      vertexShader: /* glsl */`
-        uniform float clipDepth;
-        varying vec2 arcUv;
-        void main() { arcUv = uv; gl_Position = vec4(position.xy, clipDepth, 1.0); }
-      `,
-      fragmentShader: /* glsl */`
-        uniform sampler2D rainbow;
-        uniform sampler2D secondary;
-        uniform float opacity;
-        uniform float secondaryOpacity;
-        varying vec2 arcUv;
-        void main() {
-          vec4 paint = texture2D(rainbow, vec2(arcUv.x, (arcUv.y - .50) / .50));
-          vec4 outer = texture2D(secondary, vec2(.5 + (arcUv.x - .5) / 1.15, (arcUv.y - .56) / .50));
-          float alpha = paint.a * opacity * smoothstep(.52, .75, arcUv.y);
-          float outerAlpha = outer.a * secondaryOpacity * smoothstep(.57, .78, arcUv.y);
-          outerAlpha *= smoothstep(0.0, .15, arcUv.x) * (1.0 - smoothstep(.85, 1.0, arcUv.x));
-          gl_FragColor = vec4(mix(paint.rgb, outer.rgb, outerAlpha / max(alpha + outerAlpha, .001)),
-            alpha + outerAlpha * (1.0 - alpha));
-          #include <colorspace_fragment>
-        }
-      `,
-      transparent: true, depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
-    mesh.frustumCulled = false;
-    mesh.renderOrder = -4;
-    mesh.visible = false;
     this.scene.add(mesh);
     return mesh;
   }
@@ -2441,7 +2365,7 @@ export class FarmScene {
       this.clearEcologyActors();
       for (const type of VISUAL_EVENTS) this.eventAmount[type] = 0;
       this.rainAmount = this.stormAmount = this.fogAmount = this.blizzardAmount = 0;
-      this.floodAmount = this.warmHazeAmount = this.rainbowAmount = 0;
+      this.floodAmount = this.warmHazeAmount = 0;
       this.previousTiles.clear();
       this.penKey = "";
     }
@@ -3105,56 +3029,71 @@ export class FarmScene {
       const id = "id" in farmer ? farmer.id : "";
       const accent = "accentColor" in farmer ? farmer.accentColor : undefined;
       present.add(id);
-      const phase = index * 1.17;
-      const stride = Math.sin(t * (farmer.ridingTractor ? 17 : 13) + phase);
+      const offset = index * 1.17;
+      const riding = farmer.ridingTractor;
       let entry = this.farmers.get(id);
-      const workKind = farmer.working && !farmer.ridingTractor
+      const workKind = farmer.working && !riding
         ? (("workKind" in farmer ? farmer.workKind : undefined) ?? "till") : null;
       const progress = "id" in farmer ? farmer.workProgress : undefined;
       const duration = "id" in farmer ? (farmer.workDuration ?? 0) : 0;
-      const previousWork = entry?.work;
+      const previousWork = entry?.work?.kind === workKind ? entry.work : undefined;
       const remaining = farmer.workAnimTimer;
-      // Capture the countdown on each new chore so shorter and longer jobs both finish their gesture.
-      const work = workKind && Number.isFinite(remaining) && remaining > 0 ? {
-        kind: workKind, remaining,
-        duration: previousWork?.kind === workKind && remaining <= previousWork.remaining
-          ? previousWork.duration : remaining,
-      } : undefined;
-      let workPhase = workKind && progress !== undefined ? clamp(progress, 0, 1)
-        : work ? clamp(1 - remaining / work.duration, 0, 1) : (t * 1.45 + phase * .1) % 1;
-      if (this.reducedMotion) workPhase = workKind === "build" || workKind === "till" ? .25 : .5;
+      const previousCountdown = previousWork?.countdown;
+      const continuingCountdown = previousCountdown && remaining <= previousCountdown.remaining;
+      // The controller clears progress before its final short timer. Finish the current gesture from there.
+      const countdown = workKind && progress === undefined && Number.isFinite(remaining) && remaining > 0
+        ? continuingCountdown ? { ...previousCountdown, remaining }
+          : { remaining, duration: remaining, start: previousCountdown ? 0 : (previousWork?.phase ?? 0) }
+        : undefined;
+      const workPhase = progress !== undefined ? .92 * clamp(progress, 0, 1)
+        : countdown ? lerp(countdown.start, 1, clamp(1 - remaining / countdown.duration, 0, 1))
+        : (t * 1.45 + offset * .1) % 1;
+      const paintedWorkPhase = this.reducedMotion ? (workKind === "build" ? .33 : .5) : workPhase;
 
-      let pose: FarmerPose = "idle";
-      if (farmer.ridingTractor) pose = "riding";
-      else if (workKind) pose = `work_${workKind}`;
-      else if (farmer.moving) pose = stride > 0 ? "walk1" : "walk2";
-
-      const carrying = !workKind && "carrying" in farmer && farmer.carrying;
-      const art = this.atlas.farmer(pose, accent, Boolean(carrying), workPhase);
       let { x, z } = farmer;
+      let travel = 0, gap = 0;
       if (entry) {
-        this.setArt(entry.figure, art);
         const previous = entry.figure.mesh.position;
-        if (Math.hypot(x - previous.x, z - previous.z) <= 3) {
+        gap = Math.hypot(x - previous.x, z - previous.z);
+        if (gap <= 3) {
           x = damp(previous.x, x, 23, dt);
           z = damp(previous.z, z, 23, dt);
+          travel = Math.hypot(x - previous.x, z - previous.z);
+        } else {
+          entry.walkPhase = .25;
+          gap = 0;
         }
+      }
+      const moving = farmer.moving || gap > .025;
+      const walkPhase = ((entry?.walkPhase ?? .25) + (moving && !workKind ? travel / FARMER_WALK_CYCLE : 0)) % 1;
+
+      let pose: FarmerPose = "idle";
+      if (riding) pose = "riding";
+      else if (workKind) pose = `work_${workKind}`;
+      else if (moving && !this.reducedMotion) pose = "walk";
+
+      const carrying = !workKind && "carrying" in farmer && farmer.carrying;
+      const art = this.atlas.farmer(pose, accent, Boolean(carrying), workKind ? paintedWorkPhase : walkPhase);
+      if (entry) {
+        this.setArt(entry.figure, art);
       } else {
-        entry = { figure: this.makeFigure(art, .0225, this.figureRoot, true) };
+        entry = { figure: this.makeFigure(art, .0225, this.figureRoot, true), walkPhase };
         entry.figure.mesh.userData.farmerId = id;
         this.farmers.set(id, entry);
       }
-      entry.work = work;
+      entry.walkPhase = walkPhase;
+      entry.work = workKind ? { kind: workKind, phase: workPhase, countdown } : undefined;
       const { figure } = entry;
       const motion = workKind ? FARMER_WORK_MOTION[workKind] : null;
       const stroke = workKind && !this.reducedMotion ? farmerWorkStroke(workKind, workPhase) : 0;
-      const walkBob = farmer.moving ? Math.abs(stride) * (farmer.ridingTractor ? .035 : .09) : 0;
-      const bob = motion ? .028 + motion.bob * stroke : walkBob;
-      const roll = motion ? motion.roll * stroke * farmer.facing : 0;
-      const stretch = motion ? 1 + motion.stretch * stroke : 1;
+      const breath = pose === "idle" && !this.reducedMotion ? Math.sin(t * 2.3 + offset) : 0;
+      const bounce = riding && moving && !this.reducedMotion ? .019 * Math.sin(walkPhase * TAU) ** 2 : 0;
+      const bob = motion ? motion.bob * stroke : bounce;
+      const roll = (motion ? motion.roll * stroke : breath * .013) * farmer.facing;
+      const stretch = motion ? 1 + motion.stretch * stroke : 1 + breath * .013;
       this.placeFigure(figure, x, z, bob, roll, farmer.facing, stretch);
       this.updateShadow(figure);
-      const implement = farmer.ridingTractor && "hitchedImplement" in farmer ? farmer.hitchedImplement : null;
+      const implement = riding && "hitchedImplement" in farmer ? farmer.hitchedImplement : null;
       if (implement) {
         const attachment = this.atlas.hitch(implement);
         const hitch = entry.hitch ??= this.makeFigure(attachment, figure.scale, this.figureRoot, false);
@@ -3172,7 +3111,7 @@ export class FarmScene {
         ring.material.uniforms.uProgress.value = progress;
         ring.position.copy(figure.mesh.position)
           .addScaledVector(this.cameraRight, .4)
-          .addScaledVector(this.cameraUp, figure.mesh.scale.y * (1 - art.pivotY))
+          .addScaledVector(this.cameraUp, 89 * figure.scale * stretch)
           .addScaledVector(this.cameraToward, .12);
         ring.quaternion.copy(this.camera.quaternion);
       } else if (entry.workRing) {
@@ -3187,16 +3126,11 @@ export class FarmScene {
         if (!cargo.parent) this.figureRoot.add(cargo);
         cargo.material = this.solidMaterial(cargoArt);
         cargo.geometry = this.geometry(cargoArt.pivotY);
-        const riding = farmer.ridingTractor;
         const carryScale = figure.scale * (riding ? .68 : .83);
-        const handX = (riding ? 3 : 23) * figure.scale * farmer.facing;
-        const handY = (riding ? 21 : 13) * figure.scale + (farmer.moving ? stride * .034 : 0);
-        cargo.position.copy(figure.mesh.position)
-          .addScaledVector(this.cameraRight, handX)
-          .addScaledVector(this.cameraUp, handY)
-          .addScaledVector(this.cameraToward, .06);
+        const [handX, handY] = riding ? [3, 21] : FARMER_CARRY_ANCHOR;
+        cargo.position.set(handX * figure.scale * farmer.facing, handY * figure.scale * stretch, .06)
+          .applyQuaternion(figure.mesh.quaternion).add(figure.mesh.position);
         cargo.quaternion.copy(figure.mesh.quaternion);
-        cargo.rotateZ(farmer.moving ? stride * .065 * farmer.facing : 0);
         cargo.scale.set(cargoArt.pixelWidth * carryScale * farmer.facing, cargoArt.pixelHeight * carryScale, 1);
         cargo.visible = true;
       } else if (entry.cargo) {
@@ -3328,7 +3262,6 @@ export class FarmScene {
     this.blizzardAmount = damp(this.blizzardAmount, Number(Boolean(weather.snow)), 2.1, blendTime);
     this.floodAmount = damp(this.floodAmount, Number(Boolean(weather.flood || clock.flooding)), 1.45, blendTime);
     this.warmHazeAmount = damp(this.warmHazeAmount, Number(Boolean(weather.warmHaze || clock.brushfire)), 1.65, blendTime);
-    this.rainbowAmount = damp(this.rainbowAmount, Number(Boolean(weather.rainbow)), 1.45, blendTime);
     const strength = clamp(this.rainAmount * .53 + this.stormAmount * .17, 0, 1);
     this.nightAmount = damp(this.nightAmount, lerp(first.night, next.night, fraction), 3.8, blendTime);
     const simulatedFlash = ((t + state.seed * .17) % 19 + 19) % 19;
@@ -3637,16 +3570,7 @@ export class FarmScene {
       this.eventAmount[type] = damp(this.eventAmount[type], Number(active), active ? 1.8 : 1.35, dt);
     }
     this.animateCelebrations(state, t);
-    const { rainbow_bloom, double_rainbow, morning_dew } = this.eventAmount;
-    const rainbow = Math.max(rainbow_bloom, double_rainbow, this.rainbowAmount);
-    this.rainbow.visible = rainbow > .008;
-    if (this.rainbow.visible) {
-      const { near, far } = this.camera;
-      const distance = DIAGONAL.length() + this.span * .39;
-      this.rainbow.material.uniforms.clipDepth.value = 2 * (distance - near) / (far - near) - 1;
-      this.rainbow.material.uniforms.opacity.value = rainbow * (.83 - .20 * this.nightAmount);
-      this.rainbow.material.uniforms.secondaryOpacity.value = double_rainbow * (.48 - .13 * this.nightAmount);
-    }
+    const { morning_dew } = this.eventAmount;
 
     const count = morning_dew > .008 ? Math.min(this.soilTiles.length, MAX_DEW_PATCHES) : 0;
     if (count) {
@@ -4639,10 +4563,6 @@ export class FarmScene {
       this.selectionRingArt, this.selectionFrameArt, ...Object.values(this.dropArt)]) art.texture.dispose();
     this.sky.geometry.dispose();
     this.sky.material.dispose();
-    this.rainbow.material.uniforms.rainbow.value.dispose();
-    this.rainbow.material.uniforms.secondary.value.dispose();
-    this.rainbow.geometry.dispose();
-    this.rainbow.material.dispose();
     this.penTint.geometry.dispose();
     this.penTint.material.dispose();
     this.rain.geometry.dispose();

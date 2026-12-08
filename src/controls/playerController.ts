@@ -6,7 +6,9 @@ import {
   ANIMAL_CATALOG,
   CROP_CATALOG,
   CROP_IDS,
+  DIG_POND_COST,
   DITCH_COST,
+  FILL_POND_COST,
   FENCE_COST,
   FENCE_REPAIR_COST,
   FISH_CATALOG,
@@ -1148,6 +1150,12 @@ function taskStillValid(state: FarmState, task: QueuedTask): boolean {
     return tile.structure?.type === "hedgerow" && tile.structure.overgrown === true;
   }
   if (task.kind === "ditch") return state.coins >= DITCH_COST && tile.hasDitch !== true;
+  if (task.kind === "dig_pond") {
+    return state.coins >= DIG_POND_COST && tile.ground !== "water" && !tile.structure && !tile.crop && !tile.hasDitch;
+  }
+  if (task.kind === "fill_pond") {
+    return state.coins >= FILL_POND_COST && tile.ground === "water" && !tile.fish && !tile.structure;
+  }
   if (task.kind === "hedgerow") return state.coins >= HEDGEROW_COST && !tile.structure;
   if (task.kind === "plant") {
     if (!task.cropId || (state.inventory.seeds[task.cropId] ?? 0) <= 0) return false;
@@ -1391,6 +1399,8 @@ function planIsFunded(state: FarmState, plan: FarmPlan): boolean {
       if (task.kind === "fence") coinHold += FENCE_COST;
       else if (task.kind === "gate") coinHold += GATE_COST;
       else if (task.kind === "ditch") coinHold += DITCH_COST;
+      else if (task.kind === "dig_pond") coinHold += DIG_POND_COST;
+      else if (task.kind === "fill_pond") coinHold += FILL_POND_COST;
       else if (task.kind === "hedgerow") coinHold += HEDGEROW_COST;
       else if (task.kind === "spray") coinHold += SPRAY_COST;
       else if (task.kind === "place_machinery" && task.machineryId) {
@@ -1408,6 +1418,8 @@ function planIsFunded(state: FarmState, plan: FarmPlan): boolean {
   if (plan.kind === "fence") return state.coins >= FENCE_COST + coinHold;
   if (plan.kind === "gate") return state.coins >= GATE_COST + coinHold;
   if (plan.kind === "ditch") return state.coins >= DITCH_COST + coinHold;
+  if (plan.kind === "dig_pond") return state.coins >= DIG_POND_COST + coinHold;
+  if (plan.kind === "fill_pond") return state.coins >= FILL_POND_COST + coinHold;
   if (plan.kind === "hedgerow") return state.coins >= HEDGEROW_COST + coinHold;
   if (plan.kind === "spray") return state.coins >= SPRAY_COST + coinHold;
   if (plan.kind === "plant") {
