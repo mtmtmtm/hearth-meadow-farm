@@ -53,6 +53,12 @@ const IMPLEMENT_CHORE_SPEEDUP = 0.7;
 /** Tomorrow's rain lets crew skip watering while moisture is still acceptable. */
 const RAIN_AHEAD_MOISTURE = 0.34;
 const LANE_WEAR_PER_SECOND = 0.035;
+/** After parking, wait before auto-boarding again (stops board/dismount thrashing). */
+const TRACTOR_REBOARD_COOLDOWN_MS = 14_000;
+/** Need this many tractor-worthy open-field jobs before anyone auto-boards. */
+const TRACTOR_BOARD_MIN_JOBS = 3;
+
+const tractorParkedAt = new Map<string, number>();
 const CHORE_FOLLOW_THROUGH = 0.22;
 const GATE_PASS_REACH = 1.25;
 const GATE_PASS_HOLD_MS = 900;
@@ -171,11 +177,17 @@ function isFieldTaskKind(kind: string): boolean {
   return FIELD_TASK_KINDS.has(kind);
 }
 
-function dismountTractor(state: FarmState, farmer: FarmerAgent): void {
+function dismountTractor(state: FarmState, farmer: FarmerAgent, nowMs = Date.now()): void {
   farmer.hitchedImplement = null;
   if (!farmer.ridingTractor) return;
   farmer.ridingTractor = false;
   if (state.farmers[0]?.id === farmer.id) state.player.ridingTractor = false;
+  tractorParkedAt.set(farmer.id, nowMs);
+}
+
+function recentlyParkedTractor(farmerId: string, nowMs: number): boolean {
+  const at = tractorParkedAt.get(farmerId);
+  return typeof at === "number" && nowMs - at < TRACTOR_REBOARD_COOLDOWN_MS;
 }
 
 function ownsImplement(state: FarmState, id: TractorImplementId): boolean {
@@ -277,11 +289,12 @@ function parkBeforeFence(
   state: FarmState,
   farmer: FarmerAgent,
   task: QueuedTask,
-  path: Array<{ x: number; z: number }>
+  path: Array<{ x: number; z: number }>,
+  nowMs = Date.now()
 ): void {
   if (!farmer.ridingTractor) return;
   if (standingWhereTractorCannot(state, farmer) || !tractorStaysForTask(state, task) || !pathFitsTractor(state, path)) {
-    dismountTractor(state, farmer);
+    dismountTractor(state, farmer, nowMs);
   }
 }
 
@@ -1891,37 +1904,33 @@ function fieldPlansWaiting(state: FarmState): number {
   return count;
 }
 
-function tractorWorkWaiting(state: FarmState): boolean {
-  return fieldChoreCount(state) >= 2 || fieldPlansWaiting(state) >= 2;
-}
-
-function parkTractor(state: FarmState, farmer: FarmerAgent): void {
-  if (!farmer.ridingTractor) return;
-  if (fieldChoreCount(state) > 0 || fieldPlansWaiting(state) > 0) return;
-  const kind = farmer.activeTask?.kind;
-  if (kind && isFieldTaskKind(kind)) return;
-  if (kind === "spray" && ownsImplement(state, "duster")) return;
-  farmer.hitchedImplement = null;
-  farmer.ridingTractor = false;
-  if (state.farmers[0]?.id === farmer.id) state.player.ridingTractor = false;
-}
-
-function fieldChoreCount(state: FarmState): number {
-  let count = 0;
+/** Jobs where the Vintage Tractor actually helps (open beds — not every bare soil tile). */
+function tractorJobCount(state: FarmState): number {
+  let count = fieldPlansWaiting(state);
   for (const tile of state.tiles) {
     if (!state.unlockedParcels.includes(tile.parcelId)) continue;
     if (tile.enclosureId !== null) continue;
+    if (tile.structure?.type === "gate") continue;
     if ((tile.crop?.growth ?? 0) >= 1) {
       count += 1;
       continue;
     }
-    if (cropWorthWatering(state, tile)) {
-      count += 1;
-      continue;
-    }
-    if (tile.ground === "soil" && !tile.crop && !tile.structure) count += 1;
+    if (cropWorthWatering(state, tile)) count += 1;
   }
   return count;
+}
+
+function tractorWorkWaiting(state: FarmState): boolean {
+  return tractorJobCount(state) >= TRACTOR_BOARD_MIN_JOBS;
+}
+
+function parkTractor(state: FarmState, farmer: FarmerAgent, nowMs: number): void {
+  if (!farmer.ridingTractor) return;
+  if (tractorJobCount(state) > 0) return;
+  const kind = farmer.activeTask?.kind;
+  if (kind && isFieldTaskKind(kind)) return;
+  if (kind === "spray" && ownsImplement(state, "duster")) return;
+  dismountTractor(state, farmer, nowMs);
 }
 
 function tractorIsFree(state: FarmState): boolean {
@@ -1934,6 +1943,51 @@ function tractorIsFree(state: FarmState): boolean {
   return true;
 }
 
+/** Preview a tractor-safe approach to an open-field job from the tractor pad. */
+function tractorCanReachFieldJob(
+  state: FarmState,
+  fromX: number,
+  fromZ: number,
+  tile: FarmTile,
+  kind: "harvest" | "water" | "plant" | "till"
+): boolean {
+  if (tile.enclosureId !== null || tile.structure?.type === "gate") return false;
+  if (kind === "harvest" && (tile.crop?.growth ?? 0) < 1) return false;
+  if (kind === "water" && !cropWorthWatering(state, tile)) return false;
+  if (kind === "plant" && (tile.ground !== "soil" || !!tile.crop || !!tile.structure)) return false;
+  if (kind === "till" && (tile.ground === "soil" || tile.ground === "water" || !!tile.crop || !!tile.structure)) return false;
+  const path = findPath(state, fromX, fromZ, tile.x + 0.5, tile.z + 0.5, true, true);
+  return path.length > 0 || Math.hypot(fromX - (tile.x + 0.5), fromZ - (tile.z + 0.5)) <= WORK_REACH;
+}
+
+function hasTractorReachableJob(state: FarmState, padX: number, padZ: number): boolean {
+  let found = 0;
+  for (const plan of state.plans) {
+    if (!isFieldTaskKind(plan.kind)) continue;
+    const tile = getTile(state, plan.x, plan.z);
+    if (!tile) continue;
+    const kind =
+      plan.kind === "harvest" || plan.kind === "water" || plan.kind === "plant" || plan.kind === "till"
+        ? plan.kind
+        : null;
+    if (!kind) continue;
+    if (tractorCanReachFieldJob(state, padX + 0.5, padZ + 0.5, tile, kind)) {
+      found += 1;
+      if (found >= 1) return true;
+    }
+  }
+  for (const tile of state.tiles) {
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if ((tile.crop?.growth ?? 0) >= 1 && tractorCanReachFieldJob(state, padX + 0.5, padZ + 0.5, tile, "harvest")) {
+      return true;
+    }
+    if (cropWorthWatering(state, tile) && tractorCanReachFieldJob(state, padX + 0.5, padZ + 0.5, tile, "water")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function tractorBoardingChoice(
   state: FarmState,
   farmer: FarmerAgent,
@@ -1941,6 +1995,7 @@ function tractorBoardingChoice(
   nowMs: number
 ): CrewChoice | null {
   if (farmer.ridingTractor || !tractorIsFree(state) || !tractorWorkWaiting(state)) return null;
+  if (recentlyParkedTractor(farmer.id, nowMs)) return null;
   const tractor = nearestTile(
     state,
     farmer,
@@ -1948,6 +2003,8 @@ function tractorBoardingChoice(
     (tile) => tile.structure?.type === "tractor" && !coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)
   );
   if (!tractor) return null;
+  // Only board when a real open-field job is reachable from the pad (avoids mount → instantly park).
+  if (!hasTractorReachableJob(state, tractor.tile.x, tractor.tile.z)) return null;
   return {
     path: tractor.path,
     status: "Boarding Vintage Tractor",
@@ -2897,6 +2954,22 @@ function pickChore(
     };
   };
 
+  // While aboard, only take open-field work the tractor can keep — never board→pet→dismount loops.
+  if (!isVisiting && farmer.ridingTractor) {
+    const mounted = firstChoice([
+      () => tryPlans(true),
+      tryHarvest,
+      tryWater,
+      tryPlant,
+      trySpray,
+    ]);
+    if (mounted && tractorStaysForTask(state, mounted.task) && pathFitsTractor(state, mounted.path)) {
+      return mounted;
+    }
+    // No more tractor-worthy jobs — park and continue on foot this tick.
+    dismountTractor(state, farmer, nowMs);
+  }
+
   if (!isVisiting) {
     const douse = tryDouse();
     if (douse) return douse;
@@ -2923,6 +2996,7 @@ function pickChore(
     const favored = firstChoice(preferred);
     if (favored) return favored;
 
+    // Board only when the next useful work is open-field — after deliveries/leaning, before blueprints.
     const boarding = tryTractor();
     if (boarding) return boarding;
   }
@@ -2980,9 +3054,15 @@ function pickChore(
   ]);
 }
 
-function claimChoice(state: FarmState, farmer: FarmerAgent, choice: CrewChoice, claimed: Set<string>): void {
+function claimChoice(
+  state: FarmState,
+  farmer: FarmerAgent,
+  choice: CrewChoice,
+  claimed: Set<string>,
+  nowMs = Date.now()
+): void {
   abandonChoreMotion(farmer);
-  parkBeforeFence(state, farmer, choice.task, choice.path);
+  parkBeforeFence(state, farmer, choice.task, choice.path, nowMs);
   if (choice.plan) choice.plan.claimedByFarmerId = farmer.id;
   farmer.activeTask = choice.task;
   farmer.path = choice.path;
@@ -3101,8 +3181,8 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     farmer.workAnimTimer = Math.max(0, farmer.workAnimTimer - dt);
     farmer.working = farmer.workAnimTimer > 0;
 
-    if (standingWhereTractorCannot(state, farmer)) dismountTractor(state, farmer);
-    parkTractor(state, farmer);
+    if (standingWhereTractorCannot(state, farmer)) dismountTractor(state, farmer, nowMs);
+    parkTractor(state, farmer, nowMs);
     syncHitch(state, farmer);
 
     if (farmer.activeTask) {
@@ -3140,7 +3220,7 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
       continue;
     }
 
-    claimChoice(state, farmer, choice, claimed);
+    claimChoice(state, farmer, choice, claimed, nowMs);
     pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
     } finally {
       if (Math.hypot(farmer.x - stepX, farmer.z - stepZ) > 1e-4) stampFootTraffic(state, farmer, dt);

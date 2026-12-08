@@ -1868,17 +1868,35 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           s.lastOperatedAt = nowMs;
           s.activeUntil = nowMs + TRACTOR_ACTIVE_MS;
           const driver = farmer ?? state.farmers[0];
-          if (!driver) {
-            state.player.ridingTractor = !state.player.ridingTractor;
-          } else {
-            driver.ridingTractor = !driver.ridingTractor;
-            if (driver === state.farmers[0]) state.player.ridingTractor = driver.ridingTractor;
+          const alreadyRiding = driver ? driver.ridingTractor : state.player.ridingTractor;
+          if (alreadyRiding) {
+            // Same driver parks.
+            if (driver) {
+              driver.ridingTractor = false;
+              driver.hitchedImplement = null;
+              if (driver === state.farmers[0]) state.player.ridingTractor = false;
+            } else {
+              state.player.ridingTractor = false;
+            }
+            const who = driver?.name ?? "You";
+            return { ok: true, message: `${who} parked the ${def.name}.`, sound: "till" };
           }
-          const riding = driver ? driver.ridingTractor : state.player.ridingTractor;
+          // Only one rider — clear anyone else before boarding.
+          for (const crew of state.farmers) {
+            crew.ridingTractor = false;
+            crew.hitchedImplement = null;
+          }
+          state.player.ridingTractor = false;
+          if (driver) {
+            driver.ridingTractor = true;
+            if (driver === state.farmers[0]) state.player.ridingTractor = true;
+          } else {
+            state.player.ridingTractor = true;
+          }
           const who = driver?.name ?? "You";
           return {
             ok: true,
-            message: riding ? `${who} boarded the ${def.name} — tilling & harvesting wider swaths!` : `${who} parked the ${def.name}.`,
+            message: `${who} boarded the ${def.name} — tilling & harvesting wider swaths!`,
             sound: "till",
           };
         }

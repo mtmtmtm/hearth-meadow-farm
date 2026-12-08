@@ -2548,11 +2548,19 @@ export class FarmScene {
     const now = Date.now();
     const motion = this.reducedMotion ? .35 : 1;
     const crew = state.farmers?.length ? state.farmers : [state.player];
+    const tractorOut = crew.some((farmer) => farmer.ridingTractor);
     for (const [index, { animated, figures, pond, gate, weather }] of this.tileArt) {
       const tile = state.tiles[index];
       if (weather) this.animateTileWeather(weather, t, wind, windVector);
       const structure = tile?.structure;
       const active = (structure?.activeUntil ?? 0) > now;
+      // Parked pad hides while a farmer is driving — the rider sprite carries the tractor art.
+      if (structure?.type === "tractor") {
+        for (const figure of figures) {
+          figure.mesh.visible = !tractorOut;
+          if (figure.shadow) figure.shadow.visible = !tractorOut;
+        }
+      }
       const gateIsCurrent = gate && structure?.type === "gate" && structure.placedAt === gate.placedAt;
       if (gateIsCurrent) {
         const passing = (structure.passingOpenUntil ?? 0) > now || crew.some(farmer => {

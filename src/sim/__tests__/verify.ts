@@ -1439,16 +1439,19 @@ test("tractor: farmers board it via operate_machine; swath follows the driver", 
   const tr = getTile(s, 14, 22)!.structure!;
   assert.equal(tr.activeUntil, T0 + 180_000);
   assert.equal(tr.lastOperatedAt, T0);
+  // Head farmer boarding transfers the seat — Clara is parked so only one rider exists.
   assert.ok(act(s, { type: "operate_machine", x: 14, z: 22 }).ok);
+  assert.equal(clara.ridingTractor, false, "previous rider yields the seat");
   assert.equal(s.farmers[0].ridingTractor, true, "defaults to the head farmer");
   assert.equal(s.player.ridingTractor, true);
 
-  // Clara harvests a 3-tile swath: turnips in her arms, the carrot via the hopper.
-  const h = act(s, { type: "harvest", x: 12, z: 13, farmerId: clara.id });
+  // Head farmer harvests a 3-tile swath while driving.
+  const lead = s.farmers[0];
+  const h = act(s, { type: "harvest", x: 12, z: 13, farmerId: lead.id });
   assert.ok(h.ok);
   assert.equal(getTile(s, 11, 13)!.crop, null);
   assert.equal(getTile(s, 13, 13)!.crop, null);
-  assert.ok(clara.carrying?.kind === "harvest" && clara.carrying.itemId === "turnip" && clara.carrying.quantity >= 2);
+  assert.ok(lead.carrying?.kind === "harvest" && lead.carrying.itemId === "turnip" && lead.carrying.quantity >= 2);
   assert.ok(s.inventory.harvest.carrot >= 1);
   assert.ok(act(s, { type: "operate_machine", x: 14, z: 22, farmerId: ROWAN }).ok);
   assert.equal(s.farmers[0].ridingTractor, false, "second operate parks it");
