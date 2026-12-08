@@ -34,6 +34,7 @@ function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
     case "jam":
     case "cheese":
     case "smoked_fish":
+    case "honey":
       return atlas.artisan(id);
     default:
       return atlas.crop(id, 3, 0);

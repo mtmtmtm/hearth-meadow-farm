@@ -63,7 +63,11 @@ export type FarmEventType =
   | "market_festival"
   | "firefly_night"
   | "morning_dew"
-  | "meadow_visitor";
+  | "meadow_visitor"
+  | "blossom_picnic"
+  | "firefly_concert"
+  | "harvest_bonfire"
+  | "solstice_lanterns";
 
 export interface FarmWorldEvent {
   type: FarmEventType;
@@ -77,7 +81,7 @@ export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
 
 export type FishSpecies = "carp" | "trout" | "koi";
 
-export type ArtisanProductId = "flour" | "jam" | "cheese" | "smoked_fish";
+export type ArtisanProductId = "flour" | "jam" | "cheese" | "smoked_fish" | "honey";
 
 export type HarvestItemId = CropId | AnimalProductId | FishSpecies | ArtisanProductId;
 
@@ -87,6 +91,7 @@ export type BuildingId =
   | "fishing_booth"
   | "windmill"
   | "water_tower"
+  | "greenhouse"
   | "preserves_kitchen"
   | "creamery"
   | "smokehouse"
@@ -96,6 +101,8 @@ export type MachineryId =
   | BuildingId
   | "sprinkler"
   | "water_pump"
+  | "beehive"
+  | "compost_bin"
   | "trough"
   | "scarecrow"
   | "tractor"
@@ -124,6 +131,16 @@ export type MapLensMode = "none" | "moisture" | "fertility" | "elevation" | "enc
 export type TractorImplementId = "plow" | "seed_drill" | "reaper" | "duster";
 
 export type AnimalTraitId = "fluffy" | "rich_milk" | "hardy" | "calm" | "prolific" | "golden_egg";
+
+export type HoneyVariety = "meadow" | "sunflower" | "blossom";
+
+export type WildlifeSpecies = "frog" | "hedgehog" | "songbird" | "fox";
+
+export type HearthMealId = "pancakes" | "autumn_pie" | "pond_stew" | "berry_tart";
+
+export type CultivarId = "moonlit_pumpkin" | "ruby_carrot" | "golden_sunwheat" | "striped_tomato";
+
+export type TransitKind = "barge" | "train";
 
 export type ToolMode =
   | "none"
@@ -184,6 +201,8 @@ export interface CropInstance {
   isGiant?: boolean;
   /** True when boosted by nearby bees/pollinators */
   pollinated?: boolean;
+  /** Rare cross-pollinated heirloom cultivar discovered in rich pollinated beds */
+  cultivar?: CultivarId;
 }
 
 export interface PondFishInstance {
@@ -242,6 +261,12 @@ export interface StructureInstance {
   footprintH?: number;
   /** True when a hedgerow has grown wild and could use a light trim chore */
   overgrown?: boolean;
+  /** 0..1 honey fill progress on a Cedar Apiary (`beehive`) */
+  honeyProgress?: number;
+  /** Floral variety of the honey currently brewing in a Cedar Apiary */
+  honeyVariety?: HoneyVariety;
+  /** 0..1 organic compost maturity inside a Compost Tumbler (`compost_bin`) */
+  compostCharge?: number;
 }
 
 export interface PestInstance {
@@ -405,6 +430,8 @@ export interface QueuedTask {
     | "pickup_workshop_input"
     | "deliver_workshop_input"
     | "collect_workshop_output"
+    | "collect_honey"
+    | "apply_compost"
     | "pickup_merchant_trade"
     | "deliver_merchant_trade"
     | "rest_bench"
@@ -414,6 +441,8 @@ export interface QueuedTask {
     | "move";
   tx: number;
   tz: number;
+  sourceX?: number;
+  sourceZ?: number;
   cropId?: CropId;
   fishSpecies?: FishSpecies;
   machineryId?: MachineryId;
@@ -671,6 +700,50 @@ export interface SeasonLedgerState {
   };
 }
 
+export interface WildlifeInstance {
+  id: string;
+  species: WildlifeSpecies;
+  x: number;
+  z: number;
+  facing: -1 | 1;
+  state: "idle" | "hop" | "forage" | "flee";
+  stateTimer: number;
+  variantSeed: number;
+}
+
+export interface HearthKitchenState {
+  standingMeal: HearthMealId | null;
+  activeBuff?: {
+    mealId: HearthMealId;
+    expiresAt: number;
+  } | null;
+  lastCookedDay?: number;
+  mealsCooked: number;
+}
+
+export interface TransitOrderState {
+  kind: TransitKind;
+  title: string;
+  arrivedAt: number;
+  departsAt: number;
+  items: Array<{ itemId: HarvestItemId; qty: number }>;
+  rewardCoins: number;
+  rewardReputation: number;
+  rewardSeed?: CropId;
+  rewardSeedQty?: number;
+  fulfilled: boolean;
+  x: number;
+  z: number;
+}
+
+export interface FarmTransitState {
+  wharfRestored: boolean;
+  railRestored: boolean;
+  activeOrder: TransitOrderState | null;
+  nextArrivalAt: number;
+  completedCount: number;
+}
+
 export interface FarmState {
   version: number;
   id: string;
@@ -704,6 +777,14 @@ export interface FarmState {
   farmhouseTier?: 1 | 2 | 3;
   /** Growing neighboring Village horizon tier (0..3) */
   townTier?: 0 | 1 | 2 | 3;
+  /** Organic meadow wildlife visitors (frogs, hedgehogs, songbirds, foxes) */
+  wildlife?: WildlifeInstance[];
+  /** Farmhouse Hearth Kitchen standing daily crew meals & active buff */
+  hearthKitchen?: HearthKitchenState;
+  /** Rare cross-pollinated heirloom cultivars discovered on this farm */
+  discoveredCultivars?: CultivarId[];
+  /** Duck Creek Canal Barge & Golden Valley Steam Train bulk transit */
+  transit?: FarmTransitState;
   /** Active cozy dynamic farm world event */
   activeEvent?: FarmWorldEvent | null;
   /** Timestamp (ms) after which the next organic world event may roll */
@@ -788,6 +869,13 @@ export type PlayerAction =
   | { type: "pickup_workshop_input"; farmerId: string; targetType: BuildingId; itemId: HarvestItemId }
   | { type: "deliver_workshop_input"; x: number; z: number; farmerId: string }
   | { type: "collect_workshop_output"; x: number; z: number; farmerId: string }
+  | { type: "collect_honey"; x: number; z: number; farmerId?: string }
+  | { type: "apply_compost"; binX: number; binZ: number; targetX: number; targetZ: number; farmerId?: string }
+  | { type: "set_standing_meal"; mealId: HearthMealId | null }
+  | { type: "cook_hearth_meal"; mealId: HearthMealId }
+  | { type: "restore_transit"; kind: TransitKind }
+  | { type: "fulfill_transit_order" }
+  | { type: "spawn_transit_debug"; kind: TransitKind }
   | { type: "queue_merchant_trade" }
   | { type: "pickup_merchant_trade"; farmerId: string }
   | { type: "deliver_merchant_trade"; farmerId: string }

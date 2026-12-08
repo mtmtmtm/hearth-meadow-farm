@@ -1,9 +1,9 @@
 import * as THREE from "three";
-import { ANIMAL_CATALOG, CROP_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
+import { ANIMAL_CATALOG, CROP_CATALOG, CULTIVAR_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, TRANSIT_RESTORE_COST, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
 import {
   WORLD_SIZE, getTile, resolveStructureAnchor, tileIndex,
   type AnimalInstance, type CompanionInstance, type CropId, type FarmerWorkKind, type FarmPlan, type FarmState, type FarmTile, type FishSpecies,
-  type MachineryId, type MapLensMode, type PondFishInstance, type Season, type SelectedTarget, type StructureInstance, type StructureType, type ToolMode,
+  type MachineryId, type MapLensMode, type PondFishInstance, type Season, type SelectedTarget, type StructureInstance, type StructureType, type ToolMode, type TransitKind,
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
 import {
@@ -67,7 +67,7 @@ const HEDGE_SCALE = .0215;
 const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
   // Calibrated against painted eaves, excluding transparent canvas margins.
   barn: .0145, warehouse: .020, coop: .015, fishing_booth: .0155, windmill: .025, water_tower: .027,
-  preserves_kitchen: .022, creamery: .022, smokehouse: .019, farm_stand: .016,
+  greenhouse: .021, preserves_kitchen: .022, creamery: .022, smokehouse: .019, farm_stand: .016,
 };
 const STRUCTURE_SCALE: Partial<Record<StructureType, number>> = {
   ...BUILDING_SCALE, wild_tree: .019, rock: .018, tractor: .021, bench: .018, water_pump: .018, hedgerow: HEDGE_SCALE,
@@ -93,7 +93,9 @@ function ditchSource(tile: FarmTile | null) {
 }
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
-const VISUAL_EVENTS = ["rainbow_bloom", "butterfly_swarm", "firefly_night", "morning_dew"] as const;
+const CELEBRATIONS = ["blossom_picnic", "firefly_concert", "harvest_bonfire", "solstice_lanterns"] as const;
+const VISUAL_EVENTS = ["rainbow_bloom", "butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
+type Celebration = typeof CELEBRATIONS[number];
 const MAX_DEW_PATCHES = 72;
 const MAX_BEES = 16;
 const clamp = THREE.MathUtils.clamp;
@@ -1075,7 +1077,7 @@ interface FoundationArt {
 interface AnimatedFigure {
   figure: Figure;
   type: "fine" | "heirloom" | "foliage" | "windmill" | "water_tower" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "coop" | "fishing_booth"
-    | "eco" | WorkshopArt | "farm_stand" | "giant";
+    | "eco" | WorkshopArt | "farm_stand" | "giant" | "cultivar" | "greenhouse" | "beehive" | "compost_bin";
   x: number;
   z: number;
   phase: number;
@@ -1320,7 +1322,16 @@ export class FarmScene {
   private readonly dewPatches: ArtMesh[] = [];
   private readonly soilTiles: TilePoint[] = [];
   private readonly waterTiles: TilePoint[] = [];
-  private readonly eventAmount = { rainbow_bloom: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0 };
+  private readonly eventAmount: Record<typeof VISUAL_EVENTS[number], number> = {
+    rainbow_bloom: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0,
+    blossom_picnic: 0, firefly_concert: 0, harvest_bonfire: 0, solstice_lanterns: 0,
+  };
+  private readonly wildlifeArt = new Map<string, { figure: Figure; x: number; z: number }>();
+  private readonly celebrationArt = new Map<Celebration, { meshes: ArtMesh[]; anchors: TilePoint[]; light?: GroundMesh }>();
+  private readonly transitStops = new Map<TransitKind, {
+    restored: boolean; group: THREE.Group; pad: ArtMesh[]; figure?: Figure; light?: GroundMesh; glow?: ArtMesh;
+  }>();
+  private transitVehicle?: { kind: TransitKind; figure: Figure; trail: ArtMesh[]; along: number; exit?: { start: number; from: number } };
   private readonly pondRipples: (TilePoint & { mesh: ArtMesh; phase: number; narrow: boolean })[] = [];
   private readonly pointerPositions = new Map<number, THREE.Vector2>();
   private readonly touchPointers = new Set<number>();
@@ -1965,7 +1976,7 @@ export class FarmScene {
       || (!crop && !structure && (tile.ground === "grass" || tile.ground === "meadow_flower"));
     return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52, seasonal && (state.clock.season ?? "spring"),
       crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed, crop?.isGiant,
-      structure?.type, structure?.isPart, structure?.footprintW, structure?.footprintH, crop?.quality, crop && crop.growth >= 1, structure?.type === "gate" ? structure.placedAt : null, structure?.damaged, structure?.variantSeed,
+      structure?.type, structure?.isPart, structure?.footprintW, structure?.footprintH, crop?.quality, crop?.cultivar, crop && crop.growth >= 1, structure?.type === "gate" ? structure.placedAt : null, structure?.damaged, structure?.variantSeed,
       structure?.type === "trough" && (structure.feedLevel ?? .5) < .25,
       structure?.type === "barn" && state.farmhouseTier, structure?.type === "farm_stand" && fairStand(state),
       structure?.type === "hedgerow" && this.hedgeLinks(state, x, z), structure?.overgrown,
@@ -2150,13 +2161,19 @@ export class FarmScene {
       const giant = crop.isGiant === true;
       const stage = giant ? 3 : growthStage(crop.growth);
       const tree = CROP_CATALOG[crop.id].isTree === true;
-      const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed), season);
+      const cultivar = crop.growth >= 1 ? crop.cultivar : undefined;
+      const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed), season, cultivar);
       const scale = (tree ? (stage === 2 ? .0165 : .020) : crop.id === "wheat" ? .0192 : .021)
         * (giant ? 1.72 : crop.nibbled ? .87 : 1);
       const figure = add(art, scale, stage >= 2 || (tree && stage === 1), x, z, 0, giant ? "giant" : "base");
       const detail = giant ? addEffect(this.atlas.decoration("machine_sparkle"), 2, true) : undefined;
       animated.push({ figure, type: giant ? "giant" : "foliage", x, z, phase, detail });
-      if (crop.growth >= 1 && (crop.quality === "fine" || crop.quality === "heirloom")) {
+      if (cultivar) {
+        const glint = addEffect(this.atlas.cropGlint("heirloom"), 2, true);
+        glint.material.color.set(CULTIVAR_CATALOG[cultivar].tintHex);
+        glint.material.blending = THREE.AdditiveBlending;
+        animated.push({ figure, type: "cultivar", x, z, phase, detail: glint });
+      } else if (crop.growth >= 1 && (crop.quality === "fine" || crop.quality === "heirloom")) {
         const quality = crop.quality;
         const glint = addEffect(this.atlas.cropGlint(quality), 2, true);
         animated.push({ figure, type: quality, x, z, phase, detail: glint });
@@ -2263,6 +2280,20 @@ export class FarmScene {
             animated.push({ figure, type, x, z, phase, detail, spill, output, droplets });
           }
         }
+        if (type === "greenhouse") {
+          const detail = addEffect(this.atlas.greenhouseLights(), 2, true);
+          detail.material.blending = THREE.AdditiveBlending;
+          const spill = this.lightPool(group, x, z, w * 1.12, h * .98, "#ffc078", pad);
+          materials.push(spill.material);
+          animated.push({ figure, type, x, z, phase, detail, spill });
+        }
+        if (type === "beehive" || type === "compost_bin") {
+          const hive = type === "beehive";
+          const detail = hive ? addEffect(this.atlas.ecologyProp("honey_drop"), 3, true) : undefined;
+          const droplets = Array.from({ length: 3 }, () =>
+            addEffect(this.atlas.decoration(hive ? "bee" : "workshop_steam"), 3, !hive));
+          animated.push({ figure, type, x, z, phase, detail, droplets });
+        }
         if (type === "sprinkler") {
           const droplets = Array.from({ length: 24 }, () => addEffect(this.atlas.decoration("mist"), 2));
           animated.push({ figure, type, x, z, phase, droplets });
@@ -2314,6 +2345,7 @@ export class FarmScene {
         this.merchant = null;
       }
       this.beeKey = "";
+      this.clearEcologyActors();
       for (const type of VISUAL_EVENTS) this.eventAmount[type] = 0;
       this.previousTiles.clear();
       this.penKey = "";
@@ -2490,8 +2522,8 @@ export class FarmScene {
       }
       for (const entry of animated) {
         const { figure, type, x, z, phase, detail, rotor, droplets, spill, output } = entry;
-        if ((type === "fine" || type === "heirloom") && detail) {
-          const heirloom = type === "heirloom";
+        if ((type === "fine" || type === "heirloom" || type === "cultivar") && detail) {
+          const heirloom = type !== "fine";
           const pulse = this.reducedMotion ? .65 : .55 + .45 * Math.sin(t * 2.8 + phase);
           const size = heirloom ? .72 : .38;
           detail.position.copy(figure.mesh.position)
@@ -2500,7 +2532,7 @@ export class FarmScene {
             .addScaledVector(this.cameraToward, .10);
           detail.quaternion.copy(this.camera.quaternion);
           detail.scale.set(size, size, 1);
-          detail.material.opacity = .45 + .48 * pulse;
+          detail.material.opacity = type === "cultivar" ? .22 + .46 * pulse : .45 + .48 * pulse;
           detail.visible = true;
         } else if (type === "foliage" || type === "giant") {
           const lean = Math.sin(t * (1.15 + wind) + x * .39 + z * .16 + phase * .44)
@@ -2643,6 +2675,35 @@ export class FarmScene {
               shimmer.material.opacity = .18 + pulse * .22;
             }
           }
+        } else if (type === "greenhouse" && detail && spill) {
+          const light = THREE.MathUtils.smoothstep(this.nightAmount + (winter ? .25 : 0), .035, .66);
+          this.alignBuildingLight(figure, detail);
+          detail.visible = spill.visible = light > .008;
+          detail.material.opacity = light * .76;
+          spill.material.uniforms.uIntensity.value = light * .49;
+        } else if (type === "beehive" && detail && droplets) {
+          detail.visible = (structure?.honeyProgress ?? 0) >= 1;
+          if (detail.visible) {
+            detail.position.copy(figure.mesh.position)
+              .addScaledVector(this.cameraRight, .24)
+              .addScaledVector(this.cameraUp, .15)
+              .addScaledVector(this.cameraToward, .10);
+            detail.quaternion.copy(this.camera.quaternion);
+            detail.scale.set(.22, .24, 1);
+            detail.material.opacity = .82 + .14 * Math.sin(t * 3 + phase);
+          }
+          for (const [i, bee] of droplets.entries()) {
+            const orbit = t * (2.1 + i * .27) + phase + i * TAU / 3;
+            const art = this.atlas.decoration("bee", Number(Math.sin(t * 50 + i) > 0));
+            bee.material = this.effectMaterial(art);
+            bee.material.color.copy(this.tint);
+            this.placeBillboard(bee, x + Math.cos(orbit) * (.49 + i * .10),
+              figure.mesh.position.y + .57 + Math.sin(orbit * 1.75) * .13,
+              z + Math.sin(orbit) * .44, .24 * Math.sign(Math.cos(orbit)), .24);
+          }
+        } else if (type === "compost_bin" && droplets) {
+          this.animateSmoke(figure, droplets, [1, -33], t, phase, wind,
+            (structure?.compostCharge ?? 0) >= .5 ? droplets.length : 0, .43);
         } else if (type === "sprinkler" && droplets) {
           for (const [i, droplet] of droplets.entries()) {
             droplet.visible = active || i < 12;
@@ -3144,11 +3205,273 @@ export class FarmScene {
     this.terrain.light(this.tint, this.sun, 1.45 * lerp(1, .30, this.nightAmount) * lerp(1, .25, cloud));
   }
 
+  private animateWildlife(state: FarmState, t: number, dt: number) {
+    const present = new Set<string>();
+    for (const visitor of state.wildlife ?? []) {
+      present.add(visitor.id);
+      const phase = t * (visitor.state === "flee" ? 13 : 7.5) + visitor.variantSeed * TAU;
+      const hopping = visitor.state === "hop" || visitor.state === "flee";
+      const bounce = Math.abs(Math.sin(phase));
+      const art = this.atlas.wildlife(visitor.species, hopping && bounce < .32 ? "idle" : visitor.state);
+      const scale = visitor.species === "fox" ? .019 : .016;
+      const entry = this.wildlifeArt.get(visitor.id) ?? {
+        figure: this.makeFigure(art, scale, this.figureRoot, true),
+        x: visitor.x, z: visitor.z,
+      };
+      this.wildlifeArt.set(visitor.id, entry);
+      entry.x = damp(entry.x, visitor.x, 12, dt);
+      entry.z = damp(entry.z, visitor.z, 12, dt);
+      const bob = hopping ? bounce ** 2 * (visitor.species === "frog" ? .21 : .12) : .012 * bounce;
+      const facing = this.cameraRight.x * visitor.facing < 0 ? -1 : 1;
+      this.setArt(entry.figure, art);
+      this.placeFigure(entry.figure, entry.x, entry.z, bob, hopping ? Math.cos(phase) * .09 * facing : 0, facing);
+      this.updateShadow(entry.figure);
+    }
+    for (const [id, entry] of this.wildlifeArt) {
+      if (present.has(id)) continue;
+      this.removeFigure(entry.figure);
+      this.wildlifeArt.delete(id);
+    }
+  }
+
+  private clearEcologyActors() {
+    for (const { figure } of this.wildlifeArt.values()) this.removeFigure(figure);
+    this.wildlifeArt.clear();
+    for (const { meshes, light } of this.celebrationArt.values()) {
+      for (const mesh of meshes) {
+        mesh.removeFromParent();
+        mesh.material.dispose();
+      }
+      light?.removeFromParent();
+      light?.material.dispose();
+    }
+    this.celebrationArt.clear();
+    for (const stop of this.transitStops.values()) this.removeTransitStop(stop);
+    this.transitStops.clear();
+    this.removeTransitVehicle();
+  }
+
+  private removeTransitStop(stop: { group: THREE.Group; figure?: Figure; light?: GroundMesh; glow?: ArtMesh }) {
+    if (stop.figure) this.removeFigure(stop.figure);
+    stop.light?.material.dispose();
+    stop.glow?.material.dispose();
+    stop.group.removeFromParent();
+  }
+
+  private removeTransitVehicle() {
+    if (this.transitVehicle) {
+      const { figure, trail } = this.transitVehicle;
+      this.removeFigure(figure);
+      for (const mesh of trail) {
+        mesh.removeFromParent();
+        mesh.material.dispose();
+      }
+    }
+    this.transitVehicle = undefined;
+  }
+
+  private animateTransit(state: FarmState, t: number) {
+    for (const kind of ["barge", "train"] as const) {
+      const { parcel, dockX, dockZ } = TRANSIT_RESTORE_COST[kind];
+      const barge = kind === "barge";
+      const restored = (barge ? state.transit?.wharfRestored : state.transit?.railRestored) ?? false;
+      let stop = this.transitStops.get(kind);
+      if (stop && (stop.restored !== restored || !state.unlockedParcels.includes(parcel))) {
+        this.removeTransitStop(stop);
+        this.transitStops.delete(kind);
+        stop = undefined;
+      }
+      if (!state.unlockedParcels.includes(parcel)) continue;
+      if (!stop) {
+        const group = new THREE.Group();
+        this.figureRoot.add(group);
+        const pad = barge ? [] : Array.from({ length: 13 }, () => this.effect(this.atlas.transit("rail", restored), group));
+        const figure = barge || restored
+          ? this.makeFigure(this.atlas.transit(barge ? "wharf" : "platform", restored), barge ? .017 : .016, group, true)
+          : undefined;
+        const light = restored ? this.lightPool(group, dockX + .5, dockZ + (barge ? .6 : 1.1), 1.14, .93, "#ffc078") : undefined;
+        const glow = restored ? this.effect(this.atlas.decoration("glow"), group) : undefined;
+        if (glow) {
+          glow.material = glow.material.clone();
+          glow.material.blending = THREE.AdditiveBlending;
+          glow.renderOrder = 2;
+        }
+        stop = { restored, group, pad, figure, light, glow };
+        this.transitStops.set(kind, stop);
+      }
+      for (const [i, rail] of stop.pad.entries()) {
+        rail.material.color.copy(this.tint);
+        this.layFlat(rail, 14.5 + i, dockZ + .5, 1.004, .80, .063);
+      }
+      if (stop.figure) {
+        this.placeFigure(stop.figure, dockX + .5, dockZ + (barge ? .5 : 1.27), barge ? .12 : .025);
+        this.updateShadow(stop.figure);
+        if (stop.glow) {
+          const [lanternX, lanternY] = barge ? [36, 23] : [23, 43];
+          stop.glow.position.copy(stop.figure.mesh.position)
+            .addScaledVector(this.cameraRight, lanternX * stop.figure.scale)
+            .addScaledVector(this.cameraUp, lanternY * stop.figure.scale)
+            .addScaledVector(this.cameraToward, .04);
+          stop.glow.quaternion.copy(this.camera.quaternion);
+          stop.glow.scale.set(.46, .46, 1);
+          stop.glow.material.opacity = this.nightAmount * (.68 + .08 * Math.sin(t * 5));
+          stop.glow.visible = this.nightAmount > .02;
+        }
+      }
+      if (stop.light) stop.light.material.uniforms.uIntensity.value = this.nightAmount * .6;
+    }
+
+    const order = state.transit?.activeOrder;
+    const kind = order?.kind ?? this.transitVehicle?.kind;
+    if (!kind || !this.transitStops.has(kind)) {
+      this.removeTransitVehicle();
+      return;
+    }
+    const barge = kind === "barge";
+    const { dockX, dockZ } = TRANSIT_RESTORE_COST[kind];
+    const entryPoint = barge ? 20.03 : 14.5;
+    const exitPoint = barge ? 14.65 : 26.5;
+    const berth = barge ? dockZ + .85 : dockX + .5;
+    if (this.transitVehicle?.kind !== kind) {
+      this.removeTransitVehicle();
+      const figure = this.makeFigure(this.atlas.transit(kind), barge ? .013 : .021, this.figureRoot, true);
+      const trail = Array.from({ length: 5 }, () => {
+        const mesh = this.effect(this.atlas.decoration(barge ? "feed_ripple" : "hearth_smoke"), this.figureRoot);
+        mesh.material = mesh.material.clone();
+        mesh.renderOrder = 3;
+        return mesh;
+      });
+      this.transitVehicle = { kind, figure, trail, along: entryPoint };
+    }
+    const vehicle = this.transitVehicle;
+    const now = Date.now();
+    if (order) {
+      vehicle.exit = undefined;
+      const arrival = THREE.MathUtils.smoothstep(now, order.arrivedAt, order.arrivedAt + 4800);
+      const departure = THREE.MathUtils.smoothstep(now, order.departsAt - 4800, order.departsAt);
+      vehicle.along = lerp(lerp(entryPoint, berth, arrival), exitPoint, departure);
+    } else {
+      const exit = vehicle.exit ??= { start: now, from: vehicle.along };
+      if (Math.abs(exit.from - exitPoint) < .04 || now - exit.start >= 4800) {
+        this.removeTransitVehicle();
+        return;
+      }
+      vehicle.along = lerp(exit.from, exitPoint, THREE.MathUtils.smoothstep(now, exit.start, exit.start + 4800));
+    }
+    const x = barge ? dockX + 1.65 : vehicle.along;
+    const z = barge ? vehicle.along : dockZ + .5;
+    const { figure, trail } = vehicle;
+    this.placeFigure(figure, x, z, barge ? .027 + Math.sin(t * 2.7) * .025 : .02, barge ? Math.sin(t * 2.7) * .022 : 0);
+    this.updateShadow(figure);
+    if (barge) {
+      for (const [i, wake] of trail.entries()) {
+        const age = (t * .62 + i / trail.length) % 1;
+        const wakeZ = Math.min(20.95, z + .11 + age * .85);
+        this.layFlat(wake, x + Math.sin(i * 2.4) * age * .28, wakeZ, .42 + age * .58, .22 + age * .36, .054);
+        wake.material.opacity = Math.sin(age * Math.PI) * (.30 + (Math.abs(vehicle.along - berth) > .08 ? .25 : 0));
+      }
+    } else {
+      this.animateSmoke(figure, trail, [68, -72], t * 2, .64, state.clock.windStrength, trail.length, .75);
+    }
+  }
+
+  private animateCelebrations(state: FarmState, t: number) {
+    for (const type of CELEBRATIONS) {
+      const intensity = this.eventAmount[type];
+      let art = this.celebrationArt.get(type);
+      if (intensity <= .008) {
+        if (art) {
+          for (const mesh of art.meshes) {
+            mesh.removeFromParent();
+            mesh.material.dispose();
+          }
+          art.light?.removeFromParent();
+          art.light?.material.dispose();
+          this.celebrationArt.delete(type);
+        }
+        continue;
+      }
+      const picnic = type === "blossom_picnic";
+      const concert = type === "firefly_concert";
+      const bonfire = type === "harvest_bonfire";
+      if (!art) {
+        const mesh = (sprite: StyleBSprite) => {
+          const effect = this.effect(sprite, this.figureRoot);
+          effect.material = effect.material.clone();
+          effect.renderOrder = 3;
+          return effect;
+        };
+        const openMeadow = (tile: FarmTile) => !tile.structure && !tile.crop
+          && (tile.ground === "grass" || tile.ground === "meadow_flower");
+        const home = state.tiles.filter(tile => tile.parcelId === "homestead");
+        const pond = home.filter(tile => tile.ground === "water");
+        const field = home.filter(openMeadow);
+        const bench = state.tiles.filter(tile => tile.structure?.type === "bench" && state.unlockedParcels.includes(tile.parcelId));
+        const near = (x: number, z: number) => field.reduce<TilePoint>((best, tile) =>
+          (tile.x - x) ** 2 + (tile.z - z) ** 2 < (best.x - x) ** 2 + (best.z - z) ** 2 ? tile : best,
+          { x: Number.POSITIVE_INFINITY, z: Number.POSITIVE_INFINITY });
+        const prop = picnic ? near(20, 22) : near(18, 14);
+        const hasProp = (picnic || bonfire) && Number.isFinite(prop.x);
+        const anchors = picnic || bonfire
+          ? [hasProp ? prop : { x: 18, z: 16 }, ...field]
+          : concert ? [...bench, ...field.filter((_, i) => i % 9 === 0)] : pond;
+        const meshes = hasProp ? [mesh(this.atlas.ecologyProp(picnic ? "blanket" : "bonfire"))] : [];
+        const count = concert ? 42 : picnic ? 30 : bonfire ? 26 : 18;
+        for (let i = 0; i < count && anchors.length; i++) {
+          const sprite = picnic ? this.atlas.decoration("petal")
+            : concert ? this.atlas.ecologyProp(i % 5 ? "ember" : "note")
+            : bonfire ? (i % 3 ? this.atlas.ecologyProp("ember") : this.atlas.decoration("autumn_leaf"))
+            : this.atlas.ecologyProp(i < 5 ? "floating_lantern" : "frost");
+          meshes.push(mesh(sprite));
+        }
+        const light = bonfire && hasProp
+          ? this.lightPool(this.figureRoot, prop.x + .5, prop.z + .5, 1.75, 1.57, "#ffc078") : undefined;
+        art = { meshes, anchors, light };
+        this.celebrationArt.set(type, art);
+        if (hasProp) meshes[0].userData.celebrationProp = true;
+      }
+      if (art.light) {
+        art.light.visible = true;
+        art.light.material.uniforms.uIntensity.value = intensity * (.28 + .60 * this.nightAmount + .06 * Math.sin(t * 9));
+      }
+      const { anchors, meshes } = art;
+      for (const [i, mesh] of meshes.entries()) {
+        const center = anchors[0];
+        if (mesh.userData.celebrationProp) {
+          if (picnic) {
+            this.layFlat(mesh, center.x + .5, center.z + .5, 1.24, 1.06, .078, .15);
+            mesh.material.color.copy(this.tint);
+          } else {
+            this.placeBillboard(mesh, center.x + .5, this.terrain.height(center.x + .5, center.z + .5) + .052,
+              center.z + .5, 1.15, 1.02 + .036 * Math.sin(t * 9));
+          }
+          mesh.material.opacity = intensity;
+          continue;
+        }
+        const phase = i * 2.39996;
+        const age = (t * (bonfire ? .60 : .22) + i * .618) % 1;
+        const lantern = !picnic && !concert && !bonfire && i < 5;
+        const note = concert && i % 5 === 0;
+        const anchor = bonfire && i % 3 !== 1 ? center : anchors[(i * 7) % anchors.length];
+        const reach = lantern ? .24 : bonfire ? .12 + age * .54 : .43 + i % 3 * .12;
+        const x = anchor.x + .5 + Math.cos(phase + t * .8) * reach;
+        const z = anchor.z + .5 + Math.sin(phase + t * .68) * reach;
+        const rise = lantern ? .08 + .028 * Math.sin(t + phase)
+          : bonfire ? .46 + age * 1.88 : note ? .44 + age * 1.46 : .30 + age * 1.19;
+        const size = lantern ? .57 : note ? .30 : picnic ? .22 : .18 + .085 * Math.sin(t * 3.7 + phase);
+        this.placeBillboard(mesh, x, this.terrain.height(x, z) + rise, z, size, size,
+          lantern ? .045 * Math.sin(t + phase) : Math.sin(phase + t * 1.7) * .46);
+        mesh.material.opacity = intensity * (lantern ? .96 : Math.sin(age * Math.PI) * (concert ? .94 : .78));
+      }
+    }
+  }
+
   private animateWorldEvents(state: FarmState, t: number, dt: number) {
     for (const type of VISUAL_EVENTS) {
       const active = state.activeEvent?.type === type;
       this.eventAmount[type] = damp(this.eventAmount[type], Number(active), active ? 1.8 : 1.35, dt);
     }
+    this.animateCelebrations(state, t);
     const { rainbow_bloom, morning_dew } = this.eventAmount;
     this.rainbow.visible = rainbow_bloom > .008;
     if (this.rainbow.visible) {
@@ -3710,6 +4033,8 @@ export class FarmScene {
     this.animateTiles(state, t, dt);
     this.animateAnimals(state, t, carriedId);
     this.animateCompanions(state, t, dt);
+    this.animateWildlife(state, t, dt);
+    this.animateTransit(state, t);
     this.animateFarmers(state, t, dt);
     this.animateVillage(state, t, dt);
     this.animateWorldEvents(state, t, dt);
@@ -4109,6 +4434,7 @@ export class FarmScene {
     this.animalArt.clear();
     for (const companion of this.companionArt.values()) this.removeCompanion(companion);
     this.companionArt.clear();
+    this.clearEcologyActors();
     for (const farmer of this.farmers.values()) this.removeFarmer(farmer);
     this.farmers.clear();
     for (const visitor of this.visitors.values()) this.removeVisitor(visitor);

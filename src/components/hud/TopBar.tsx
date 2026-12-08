@@ -1,6 +1,6 @@
 "use client";
 
-import { FARM_EVENTS_CATALOG, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
+import { FARM_EVENTS_CATALOG, HEARTH_MEALS, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
 import type { FarmEventType, FarmState, ForecastDay, PlayerAction, SeasonLedgerState, VillageOrder, WeatherType } from "@/lib/types";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import {
@@ -42,6 +42,10 @@ const WORLD_EVENT_PEEKS: Array<{ id: FarmEventType; label: string }> = [
   { id: "firefly_night", label: "Fireflies" },
   { id: "morning_dew", label: "Dew" },
   { id: "meadow_visitor", label: "Visitor" },
+  { id: "blossom_picnic", label: "Picnic" },
+  { id: "firefly_concert", label: "Concert" },
+  { id: "harvest_bonfire", label: "Bonfire" },
+  { id: "solstice_lanterns", label: "Lanterns" },
 ];
 
 const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
@@ -51,6 +55,10 @@ const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
   firefly_night: "Herds stay extra calm & cozy",
   morning_dew: "Fresh dew on every field & pond",
   meadow_visitor: "Gift seeds & feed at the Warehouse",
+  blossom_picnic: "Crops & animals beam with joy (+25%)",
+  firefly_concert: "Crew mood & XP soar (+25%)",
+  harvest_bonfire: "Artisan workshops simmer +25% faster",
+  solstice_lanterns: "Gentle warmth shields every field from frost",
 };
 
 function formatEventRemaining(ms: number): string {
@@ -359,6 +367,10 @@ export function TopBar({
   const enclosureUrgent = alarm || damaged > 0;
   const fairWeek = state.countyFair?.fairWeekActive === true;
   const windLabel = state.clock.windDirection ?? "E";
+  const hearthBuff = state.hearthKitchen?.activeBuff;
+  const mealLive = hearthBuff && hearthBuff.expiresAt > now ? hearthBuff : null;
+  const transitOrder = state.transit?.activeOrder;
+  const transitLive = transitOrder && !transitOrder.fulfilled && transitOrder.departsAt > now ? transitOrder : null;
 
   useEffect(() => {
     if (!editing) setDraft(state.name);
@@ -603,6 +615,22 @@ export function TopBar({
           >
             Call Merchant Cart
           </button>
+          <div className="mt-1 flex gap-1">
+            <button
+              type="button"
+              className={`${chip} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
+              onClick={() => onAction({ type: "spawn_transit_debug", kind: "barge" })}
+            >
+              Call Barge
+            </button>
+            <button
+              type="button"
+              className={`${chip} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
+              onClick={() => onAction({ type: "spawn_transit_debug", kind: "train" })}
+            >
+              Call Train
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -638,6 +666,29 @@ export function TopBar({
       )}
     </div>
   );
+
+  const mealPill = mealLive ? (
+    <span
+      className="ink-pill inline-flex shrink-0 items-center rounded-full bg-[#f3d48a] px-2.5 py-1 text-xs font-semibold text-[#6a4a12]"
+      title={`${HEARTH_MEALS[mealLive.mealId].buffLabel} · ${formatEventRemaining(mealLive.expiresAt - now)}`}
+    >
+      Meal: {HEARTH_MEALS[mealLive.mealId].name}
+    </span>
+  ) : null;
+
+  const transitPill = transitLive ? (
+    <button
+      type="button"
+      className="ink-btn touch-target inline-flex shrink-0 items-center rounded-full bg-[#6FAAA0] px-2.5 py-1 text-xs font-semibold text-[var(--wheat)]"
+      title="Focus the dock and open the Journal"
+      onClick={() => {
+        onFocusCoord?.(transitLive.x, transitLive.z);
+        onOpenJournal();
+      }}
+    >
+      {transitLive.kind === "train" ? "Steam Train In!" : "Barge at Wharf!"}
+    </button>
+  ) : null;
 
   const fairPill = fairWeek ? (
     <button
@@ -729,6 +780,7 @@ export function TopBar({
                   <div className="ink-card rounded-2xl px-3 py-2">
                     <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Farm Name</p>
                     <div className="mt-1">{nameControl}</div>
+                    {mealPill && <div className="mt-1.5">{mealPill}</div>}
                   </div>
                   <div className="ink-card flex items-center justify-between rounded-2xl px-3 py-2 text-xs">
                     <span className="inline-flex items-center gap-1.5 font-medium">
@@ -832,7 +884,7 @@ export function TopBar({
           </div>
         </div>
 
-        {(enclosureUrgent || merchant || activeEvent || isVisiting || fairWeek) && (
+        {(enclosureUrgent || merchant || activeEvent || isVisiting || fairWeek || transitLive) && (
           <div className="no-scrollbar pointer-events-auto mt-1.5 flex max-w-[calc(100%-2.75rem)] items-center gap-1.5 overflow-x-auto">
             {enclosureUrgent && (
               <button
@@ -857,6 +909,7 @@ export function TopBar({
                 Merchant at Gate
               </button>
             )}
+            {transitPill}
             {eventPill}
             {fairPill}
             {visitingBar}
@@ -875,6 +928,7 @@ export function TopBar({
           <Star className="h-3.5 w-3.5 fill-[#e6a83a] text-[#8a6230]" strokeWidth={2.25} />
           <span className="tabular-nums">{reputation}</span>
         </span>
+        {mealPill}
         {seasonControl}
         <button
           type="button"
@@ -897,6 +951,7 @@ export function TopBar({
             Merchant
           </button>
         )}
+        {transitPill}
         <span className="mx-0.5 h-5 w-px shrink-0 bg-[var(--ink)]/20" aria-hidden />
         {!isVisiting && (
           <button

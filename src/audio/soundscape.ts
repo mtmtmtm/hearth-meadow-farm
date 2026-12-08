@@ -60,6 +60,8 @@ export class FarmSoundscape {
   private nextCricket = 0;
   private nextThunder = 0;
   private nextDrip = 0;
+  private festiveUntil = 0;
+  private nextFestiveChime = 0;
   private lastWeather: WeatherType | null = null;
   private pending: { weather: WeatherType; timeOfDay: number; windStrength: number } | null = null;
 
@@ -161,11 +163,7 @@ export class FarmSoundscape {
         this.tone(320, 0.42, "sine", 0.014, 0.32, 210);
         break;
       case "event":
-        [PENTATONIC[0], PENTATONIC[2], PENTATONIC[3], PENTATONIC[5]].forEach((freq, i) => {
-          const note = freq ?? 523.25;
-          this.tone(note, 0.62, "triangle", 0.022, i * 0.1);
-          this.tone(note, 0.38, "sine", 0.009, i * 0.1 + 0.03);
-        });
+        this.playFestiveEvent();
         break;
       case "expand":
         [261.63, 329.63, 392, 523.25].forEach((freq, i) => {
@@ -179,6 +177,15 @@ export class FarmSoundscape {
       default:
         break;
     }
+  }
+
+  /**
+   * Gentle two-note steam whistle. Used when a barge or train arrives,
+   * and folded into the festive `"event"` fanfare.
+   */
+  playWhistle(): void {
+    if (!this.canPlay()) return;
+    this.whistle(0);
   }
 
   /**
@@ -332,6 +339,33 @@ export class FarmSoundscape {
       this.noiseBurst(1.3, 110, 0.02, "lowpass");
       this.nextThunder = now + 9 + Math.random() * 11;
     }
+    if (this.canPlay() && now < this.festiveUntil && now >= this.nextFestiveChime) {
+      this.tone(392, 0.42, "sine", 0.007);
+      this.tone(523.25, 0.32, "triangle", 0.005, 0.08);
+      this.nextFestiveChime = now + 4.2 + Math.random() * 2.8;
+    }
+  }
+
+  /** Warm hearth fanfare for seasonal celebrations and transit arrivals. */
+  private playFestiveEvent(): void {
+    this.tone(196, 1.2, "sine", 0.018, 0, 164);
+    this.tone(294, 1.05, "triangle", 0.012, 0.05);
+    const festive = [392, 493.88, 587.33, 659.25, 783.99];
+    festive.forEach((freq, i) => {
+      this.tone(freq, 0.72, "triangle", 0.02, i * 0.11);
+      this.tone(freq * 2, 0.26, "sine", 0.006, i * 0.11 + 0.04);
+    });
+    this.whistle(0.62);
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      this.festiveUntil = now + 22;
+      this.nextFestiveChime = now + 1.4;
+    }
+  }
+
+  private whistle(delay: number): void {
+    this.tone(740, 0.22, "sine", 0.015, delay, 880);
+    this.tone(988, 0.3, "triangle", 0.009, delay + 0.16, 740);
   }
 
   private chirp(gain: number): void {

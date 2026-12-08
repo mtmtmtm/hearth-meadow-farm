@@ -1,6 +1,8 @@
 import type {
   CropId,
   CropInstance,
+  CultivarId,
+  HoneyVariety,
   FarmState,
   FarmTile,
   MachineryId,
@@ -10,11 +12,11 @@ import type {
   StructureType,
   WindDirection,
 } from "../lib/types";
-import { CROP_CATALOG, getStructureFootprint, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
+import { CROP_CATALOG, CULTIVAR_CATALOG, CULTIVAR_IDS, getStructureFootprint, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
 import { getTile, resolveStructureAnchor, tileIndex } from "../lib/types";
 import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isRainy, pushFarmEvent } from "./weather";
-import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
-import { crewSkill, hasScrapbook } from "./progression";
+import { BUTTERFLY_CROP_GROWTH, celebrationCropGrowth, isFrostShieldedByLanterns, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
+import { activeHearthMeal, crewSkill, hasScrapbook } from "./progression";
 
 /** Moisture threshold above which soil counts as "watered". */
 export const WATERED_THRESHOLD = 0.35;
@@ -126,6 +128,8 @@ interface MachineContext {
   sprinklers: Array<{ x: number; z: number; r: number }>;
   activeWindmills: Point[];
   boostedGuardians: Map<StructureType, Point[]>;
+  /** Greenhouse tiles a farmer recently vented & misted. */
+  activeGreenhouses: Point[];
 }
 
 /** Drain sprinkler pressure and gather which machines are currently boosted. */
@@ -136,7 +140,7 @@ function prepareMachines(
   unlocked: Set<string>,
   towers: WaterTowerInfo[] = []
 ): MachineContext {
-  const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map() };
+  const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map(), activeGreenhouses: [] };
   const towerRadius = radiusOf("water_tower");
   for (const t of state.tiles) {
     const own = t.structure;
@@ -157,6 +161,9 @@ function prepareMachines(
       }
       case "windmill":
         if (isMachineActive(s, nowMs)) ctx.activeWindmills.push([t.x, t.z]);
+        break;
+      case "greenhouse":
+        if (isMachineActive(s, nowMs)) ctx.activeGreenhouses.push([t.x, t.z]);
         break;
       case "water_tower": {
         if (own.isPart) break;
@@ -262,7 +269,13 @@ export const GIANT_BASE_CHANCE = 0.28;
 export const GIANT_SCRAPBOOK_BONUS = 0.1;
 
 /** Roll the quality tier for a crop ripening with environment multiplier `env`. */
-export function rollCropQuality(state: FarmState, env: number, roll: number, pollinated: boolean): QualityTier {
+export function rollCropQuality(
+  state: FarmState,
+  env: number,
+  roll: number,
+  pollinated: boolean,
+  opts: { beePollinated?: boolean; orchard?: boolean; nowMs?: number } = {}
+): QualityTier {
   let heirloom = env >= HEIRLOOM_ENV_THRESHOLD ? 0.55 : env >= FINE_ENV_THRESHOLD ? 0.12 : 0.02;
   let fine = env >= HEIRLOOM_ENV_THRESHOLD ? 0.4 : env >= FINE_ENV_THRESHOLD ? 0.6 : env >= 1.1 ? 0.2 : 0.05;
   if (hasScrapbook(state, "first_heirloom")) {
@@ -274,6 +287,15 @@ export function rollCropQuality(state: FarmState, env: number, roll: number, pol
   heirloom += skill * 0.08;
   fine += skill * 0.05;
   if (pollinated) fine += 0.05;
+  // Cedar Apiary bees: +12% Fine/Heirloom luck.
+  if (opts.beePollinated) {
+    heirloom += BEE_QUALITY_BOOST / 2;
+    fine += BEE_QUALITY_BOOST / 2;
+  }
+  // Field Sketch · Orchard Songbird: +5% orchard luck.
+  if (opts.orchard && hasScrapbook(state, "sketch_songbird")) heirloom += SONGBIRD_LUCK;
+  // A warm Hearth meal (e.g. Orchard Honey Tart) coaxes out Heirloom harvests.
+  if (typeof opts.nowMs === "number") heirloom += activeHearthMeal(state, opts.nowMs)?.heirloomBonus ?? 0;
   if (roll < heirloom) return "heirloom";
   if (roll < heirloom + fine) return "fine";
   return "common";
@@ -282,18 +304,196 @@ export function rollCropQuality(state: FarmState, env: number, roll: number, pol
 /** Ripening bookkeeping: pollination, quality tier and (rarely) a Giant Prize Crop. */
 export function finalizeRipeCrop(state: FarmState, tile: FarmTile, crop: CropInstance, env: number, nowMs: number): void {
   const def = CROP_CATALOG[crop.id];
-  crop.pollinated = scanEcoNeighbors(state, tile).pollinators;
+  const beeNear = isNearBeehive(state, tile.x, tile.z);
+  crop.pollinated = scanEcoNeighbors(state, tile).pollinators || beeNear;
   const seedKey = Math.floor((crop.plantedAt ?? 0) / 1000);
   const roll = hash01(state.seed, tile.x, tile.z, seedKey, crop.regrowHarvests, 0x9a11);
-  crop.quality = rollCropQuality(state, env, roll, crop.pollinated);
+  crop.quality = rollCropQuality(state, env, roll, crop.pollinated, { beePollinated: beeNear, orchard: !!def?.isTree, nowMs });
   crop.isGiant = false;
+  delete crop.cultivar;
   if (def?.canGrowGiant && env >= GIANT_ENV_THRESHOLD) {
-    const chance = GIANT_BASE_CHANCE + (hasScrapbook(state, "giant_prize") ? GIANT_SCRAPBOOK_BONUS : 0);
+    const chance = GIANT_BASE_CHANCE + (hasScrapbook(state, "giant_prize") ? GIANT_SCRAPBOOK_BONUS : 0) + (beeNear ? BEE_QUALITY_BOOST : 0);
     if (hash01(state.seed, tile.x, tile.z, seedKey, 0x61a7) < chance) {
       crop.isGiant = true;
       crop.quality = "heirloom";
       pushFarmEvent(state, `A Giant ${def.name} grew in your field!`, "success", nowMs, "giant");
     }
+  }
+  if (!crop.isGiant && crop.pollinated) {
+    const cultivar = rollCultivar(state, tile, crop, beeNear, seedKey);
+    if (cultivar) {
+      crop.cultivar = cultivar;
+      crop.quality = "heirloom";
+      pushFarmEvent(state, `A rare ${CULTIVAR_CATALOG[cultivar].name} cross-pollinated in your field!`, "success", nowMs, "cultivar");
+    }
+  }
+}
+
+/* Cozy ecology: Cedar Apiary, Glass Conservatory, Compost Tumbler & cultivars */
+
+/** Chebyshev radius of a Cedar Apiary's pollinating bees. */
+export const BEEHIVE_RADIUS = 4;
+/** Bees add +12% Fine/Heirloom (and Giant) crop luck. */
+export const BEE_QUALITY_BOOST = 0.12;
+/** Field Sketch · Orchard Songbird: +5% orchard & honey luck. */
+export const SONGBIRD_LUCK = 0.05;
+/** Seconds for a hive to fill a jar of honey in neutral conditions. */
+export const HONEY_FILL_SECONDS = 140;
+/** Chebyshev radius of the Glass Conservatory's warmth. */
+export const GREENHOUSE_RADIUS = 4;
+/** Extra growth near a freshly vented & misted conservatory. */
+export const CONSERVATORY_GROWTH = 1.15;
+/** How long venting a conservatory keeps its +15% Conservatory Warmth. */
+export const GREENHOUSE_ACTIVE_MS = 300_000;
+/** Seconds for a Compost Tumbler to fully cure in neutral conditions. */
+export const COMPOST_CURE_SECONDS = 180;
+/** Hedge trimmings or ditch silt add this much compost charge. */
+export const COMPOST_CHORE_BOOST = 0.25;
+/** Spreading compost uses this much charge. */
+export const COMPOST_APPLY_COST = 0.5;
+/** Fertility one spread of compost adds to a soil bed. */
+export const COMPOST_FERTILITY_BOOST = 0.3;
+/** Cultivar cross-pollination needs this rich a soil bed. */
+export const CULTIVAR_MIN_FERTILITY = 0.78;
+export const CULTIVAR_BASE_CHANCE = 0.22;
+export const CULTIVAR_BEE_BONUS = 0.1;
+export const CULTIVAR_KEEPSAKE_BONUS = 0.06;
+/** Companion crop search radius (widened to 4 near a beehive). */
+export const CULTIVAR_COMPANION_RADIUS = 2;
+
+/** Positions of every anchor tile of `type` on unlocked land. */
+function anchorsOf(state: FarmState, type: StructureType): FarmTile[] {
+  const unlocked = new Set(state.unlockedParcels);
+  const out: FarmTile[] = [];
+  for (const t of state.tiles) if (t.structure?.type === type && !t.structure.isPart && unlocked.has(t.parcelId)) out.push(t);
+  return out;
+}
+
+/** Is (x, z) within reach of a Cedar Apiary's bees? */
+export function isNearBeehive(state: FarmState, x: number, z: number, r = BEEHIVE_RADIUS): boolean {
+  const unlocked = new Set(state.unlockedParcels);
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const t = getTile(state, x + dx, z + dz);
+      if (t?.structure?.type === "beehive" && unlocked.has(t.parcelId)) return true;
+    }
+  }
+  return false;
+}
+
+/** Is (x, z) warmed by an unlocked Glass Conservatory (any footprint tile within 4)? */
+export function isGreenhouseWarmed(state: FarmState, x: number, z: number): boolean {
+  const unlocked = new Set(state.unlockedParcels);
+  const r = GREENHOUSE_RADIUS;
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const t = getTile(state, x + dx, z + dz);
+      if (t?.structure?.type === "greenhouse" && unlocked.has(t.parcelId)) return true;
+    }
+  }
+  return false;
+}
+
+export interface HiveBloomScan {
+  sunflower: boolean;
+  blossom: boolean;
+  /** Number of blooming flowers / sunflowers / fruit trees within reach. */
+  blooms: number;
+}
+
+/** Blooms around a hive: drives honey speed, variety and quality. */
+export function scanHiveBlooms(state: FarmState, x: number, z: number): HiveBloomScan {
+  const out: HiveBloomScan = { sunflower: false, blossom: false, blooms: 0 };
+  const r = BEEHIVE_RADIUS;
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const n = getTile(state, x + dx, z + dz);
+      if (!n) continue;
+      const c = n.crop;
+      if (c && c.growth >= POLLINATOR_BLOOM_GROWTH) {
+        if (c.id === "sunflower") {
+          out.sunflower = true;
+          out.blooms++;
+        } else if (c.id === "apple_tree" || c.id === "peach_tree") {
+          out.blossom = true;
+          out.blooms++;
+        }
+      } else if (n.wildflower > POLLINATOR_WILDFLOWER) out.blooms++;
+    }
+  }
+  return out;
+}
+
+export function honeyVarietyFor(scan: HiveBloomScan): HoneyVariety {
+  return scan.sunflower ? "sunflower" : scan.blossom ? "blossom" : "meadow";
+}
+
+/** Roll a jar's quality: rich blooms, the songbird sketch & hearth meals favor Fine/Heirloom. */
+export function rollHoneyQuality(state: FarmState, scan: HiveBloomScan, roll: number, nowMs: number): QualityTier {
+  const richness = Math.min(1, scan.blooms / 12);
+  let heirloom = 0.06 + richness * 0.3 + (scan.sunflower || scan.blossom ? 0.08 : 0);
+  let fine = 0.25 + richness * 0.25;
+  if (hasScrapbook(state, "sketch_songbird")) heirloom += SONGBIRD_LUCK;
+  heirloom += activeHearthMeal(state, nowMs)?.heirloomBonus ?? 0;
+  fine += crewSkill(state, "artisan") * 0.05;
+  if (roll < heirloom) return "heirloom";
+  if (roll < heirloom + fine) return "fine";
+  return "common";
+}
+
+/** Has `cropId` (growing) within `r` tiles of (x, z)? */
+function hasCropNear(state: FarmState, x: number, z: number, cropId: CropId, r: number): boolean {
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx === 0 && dz === 0) continue;
+      if (getTile(state, x + dx, z + dz)?.crop?.id === cropId) return true;
+    }
+  }
+  return false;
+}
+
+/** Rare cross-pollinated heirloom cultivar roll for a ripening pollinated crop (null when none). */
+export function rollCultivar(state: FarmState, tile: FarmTile, crop: CropInstance, beeNear: boolean, seedKey: number): CultivarId | null {
+  if (fertilityOf(tile) < CULTIVAR_MIN_FERTILITY) return null;
+  const radius = beeNear ? BEEHIVE_RADIUS : CULTIVAR_COMPANION_RADIUS;
+  for (const id of CULTIVAR_IDS) {
+    const def = CULTIVAR_CATALOG[id];
+    if (def.parentCrop !== crop.id) continue;
+    if (!hasCropNear(state, tile.x, tile.z, def.companionCrop, radius)) continue;
+    const chance = CULTIVAR_BASE_CHANCE + (beeNear ? CULTIVAR_BEE_BONUS : 0) + (hasScrapbook(state, "rare_cultivar") ? CULTIVAR_KEEPSAKE_BONUS : 0);
+    if (hash01(state.seed, tile.x, tile.z, seedKey, crop.regrowHarvests, 0xc017) < chance) return id;
+  }
+  return null;
+}
+
+/** Hives fill with varietal honey; compost tumblers slowly cure. */
+function tickHivesAndCompost(state: FarmState, dt: number, nowMs: number, pasture: Point[]): void {
+  const season = currentSeason(state);
+  const seasonRate = season === "spring" || season === "summer" ? 1.3 : season === "winter" ? 0.6 : 1;
+  for (const t of anchorsOf(state, "beehive")) {
+    const s = t.structure!;
+    const scan = scanHiveBlooms(state, t.x, t.z);
+    s.honeyVariety = honeyVarietyFor(scan);
+    const bloomRate = scan.sunflower || scan.blossom || scan.blooms > 0 ? 1.25 : 1;
+    const p = typeof s.honeyProgress === "number" && Number.isFinite(s.honeyProgress) ? s.honeyProgress : 0;
+    if (p < 1) {
+      s.honeyProgress = Math.min(1, p + (dt / HONEY_FILL_SECONDS) * seasonRate * bloomRate);
+      if (s.honeyProgress >= 1 && !hasRecentEvent(state, "honey", 120_000, nowMs)) {
+        pushFarmEvent(state, "A Cedar Apiary is brimming with golden honey — ready to collect!", "success", nowMs, "honey");
+      }
+    }
+  }
+  const compostRadius = radiusOf("compost_bin");
+  const structures = collectStructures(state);
+  const animals: Point[] = [...pasture, ...(state.animals ?? []).map((a) => [Math.floor(a.x), Math.floor(a.z)] as const)];
+  for (const t of anchorsOf(state, "compost_bin")) {
+    const s = t.structure!;
+    const c = typeof s.compostCharge === "number" && Number.isFinite(s.compostCharge) ? s.compostCharge : 0;
+    if (c >= 1) continue;
+    let rate = 1;
+    if (withinRadius(animals, t.x, t.z, compostRadius)) rate *= 1.3;
+    if (withinRadius(structures.get("hedgerow"), t.x, t.z, compostRadius)) rate *= 1.2;
+    s.compostCharge = Math.min(1, c + (dt / COMPOST_CURE_SECONDS) * rate);
   }
 }
 
@@ -313,6 +513,8 @@ export interface CropEnvironmentContext {
   activeWindmills: Point[];
   /** Tiles of happy cows & sheep (Pasture Compost); gathered on demand when omitted. */
   pastureAnimals?: Point[];
+  /** Greenhouse tiles a farmer recently vented (Conservatory Warmth); gathered on demand when omitted. */
+  activeGreenhouses?: Point[];
 }
 
 /** Tiles where a happy cow or sheep currently stands. */
@@ -334,6 +536,7 @@ function buildEnvironmentContext(state: FarmState, nowMs: number): CropEnvironme
     sprinklers: [],
     activeWindmills: [],
     pastureAnimals: collectPastureAnimals(state),
+    activeGreenhouses: [],
   };
   for (const t of state.tiles) {
     const own = t.structure;
@@ -345,6 +548,8 @@ function buildEnvironmentContext(state: FarmState, nowMs: number): CropEnvironme
       else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
     } else if (s.type === "windmill" && isMachineActive(s, nowMs)) {
       ctx.activeWindmills.push([t.x, t.z]);
+    } else if (s.type === "greenhouse" && isMachineActive(s, nowMs)) {
+      ctx.activeGreenhouses!.push([t.x, t.z]);
     }
   }
   return ctx;
@@ -407,7 +612,7 @@ export function computeCropEnvironment(
 
   // 4 & 5. Pollinators and pond groundwater
   const eco = scanEcoNeighbors(state, tile);
-  if (eco.pollinators) apply(POLLINATOR_GROWTH, "Pollinators");
+  if (eco.pollinators || withinRadius(env.structures.get("beehive"), tile.x, tile.z, BEEHIVE_RADIUS)) apply(POLLINATOR_GROWTH, "Pollinators");
   if (eco.pond) apply(POND_GROUNDWATER_GROWTH, "Pond Groundwater");
 
   // 6. Eco soil health
@@ -421,19 +626,33 @@ export function computeCropEnvironment(
 
   // 6c. Seasons: crops love their season; winter frost nips unprotected beds
   const season = currentSeason(state);
+  // A Glass Conservatory keeps beds in Best Season warmth year-round, frost-free.
+  const greenhouse = withinRadius(env.structures.get("greenhouse"), tile.x, tile.z, GREENHOUSE_RADIUS);
   if (tile.crop && CROP_CATALOG[tile.crop.id]?.bestSeasons?.includes(season)) {
     apply(SEASON_AFFINITY_GROWTH, `${SEASON_META[season].label} Affinity`);
+  } else if (tile.crop && greenhouse) {
+    apply(SEASON_AFFINITY_GROWTH, "Greenhouse Warmth");
   }
   const lanternLit = withinRadius(env.structures.get("lantern"), tile.x, tile.z, LANTERN_WARMTH_RADIUS);
+  const solstice = isFrostShieldedByLanterns(state, nowMs);
   if (season === "winter") {
-    if (lanternLit) apply(1, "Lantern Warmth");
+    if (greenhouse) apply(1, "Greenhouse Shelter");
+    else if (solstice) apply(1, "Solstice Lanterns");
+    else if (lanternLit) apply(1, "Lantern Warmth");
     else apply(WINTER_FROST_GROWTH, "Winter Frost");
   }
   // 6d. Gentle gusty frost: hedgerow windbreaks (or lantern warmth) keep beds cozy.
   if (clock.gustyFrost) {
-    if (isWindbreakSheltered(state, tile.x, tile.z)) apply(1, "Hedgerow Shelter");
+    if (greenhouse) {
+      if (season !== "winter") apply(1, "Greenhouse Shelter");
+    } else if (solstice) {
+      if (season !== "winter") apply(1, "Solstice Lanterns");
+    } else if (isWindbreakSheltered(state, tile.x, tile.z)) apply(1, "Hedgerow Shelter");
     else if (!lanternLit) apply(GUSTY_FROST_GROWTH, "Gusty Frost");
   }
+  // 6e. A freshly vented & misted conservatory adds Conservatory Warmth.
+  const vented = env.activeGreenhouses ?? buildEnvironmentContext(state, nowMs).activeGreenhouses;
+  if (vented && vented.length > 0 && withinRadius(vented, tile.x, tile.z, GREENHOUSE_RADIUS)) apply(CONSERVATORY_GROWTH, "Conservatory Warmth");
 
   // 7. Fertile parcel biome
   const parcel = PARCEL_CATALOG[tile.parcelId];
@@ -452,6 +671,8 @@ export function computeCropEnvironment(
   // 10. Cozy world events
   if (isWorldEventActive(state, "rainbow_bloom", nowMs)) apply(RAINBOW_CROP_GROWTH, "Sunbreak Rainbow");
   if (isWorldEventActive(state, "butterfly_swarm", nowMs)) apply(BUTTERFLY_CROP_GROWTH, "Butterfly Drift");
+  const picnic = celebrationCropGrowth(state, nowMs);
+  if (picnic > 1) apply(picnic, "Blossom Picnic");
 
   // 11. Pests
   if (tile.pest) apply(PEST_GROWTH_PENALTY, "Pests!");
@@ -459,7 +680,7 @@ export function computeCropEnvironment(
   return { multiplier: mult, factors };
 }
 
-function choosePest(tile: FarmTile, rng: () => number): PestType | null {
+function choosePest(tile: FarmTile, rng: () => number, hedgehogs = false): PestType | null {
   const crop = tile.crop;
   if (!crop) return null;
   const def = CROP_CATALOG[crop.id];
@@ -468,7 +689,10 @@ function choosePest(tile: FarmTile, rng: () => number): PestType | null {
   if (LEAFY_CROPS.has(crop.id)) options.push("aphids");
   if (tile.moisture > 0.6 && !def.isTree) options.push("slugs");
   if (options.length === 0) return null;
-  return options[Math.floor(rng() * options.length)];
+  const pick = options[Math.floor(rng() * options.length)];
+  // Field Sketch · Dusk Hedgehog: friendly hedgehogs keep most slugs away.
+  if (pick === "slugs" && hedgehogs && rng() < 0.6) return null;
+  return pick;
 }
 
 /**
@@ -523,7 +747,9 @@ export function tickCropsAndFlora(
     sprinklers: machines.sprinklers,
     activeWindmills: machines.activeWindmills,
     pastureAnimals: collectPastureAnimals(state),
+    activeGreenhouses: machines.activeGreenhouses,
   };
+  const hedgehogSketch = hasScrapbook(state, "sketch_hedgehog");
 
   for (const tile of state.tiles) {
     if (!unlocked.has(tile.parcelId)) continue;
@@ -624,7 +850,7 @@ export function tickCropsAndFlora(
       } else {
         const chance = (dt / 5000) * (night ? 1.2 : 1);
         if (rng() < chance) {
-          const type = choosePest(tile, rng);
+          const type = choosePest(tile, rng, hedgehogSketch);
           if (type && !isPestGuarded(structures, type, tile.x, tile.z, night, boosted)) {
             tile.pest = { type, spawnedAt: nowMs, severity: 0.25 };
             result.pestsArrived++;
@@ -668,6 +894,9 @@ export function tickCropsAndFlora(
       );
     }
   }
+
+  // ---- Cedar Apiary honey & Compost Tumbler curing ----
+  tickHivesAndCompost(state, dt, nowMs, envCtx.pastureAnimals ?? []);
 
   // ---- Windmill artisan milling coins ----
   if (windmillCount > 0) {

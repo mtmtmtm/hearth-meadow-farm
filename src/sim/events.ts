@@ -1,6 +1,7 @@
-import type { CropId, FarmEventType, FarmState, FarmWorldEvent, WeatherType } from "../lib/types";
+import type { CropId, FarmEventType, FarmState, FarmWorldEvent, Season, WeatherType } from "../lib/types";
 import { CROP_CATALOG, CROP_IDS, FARM_EVENTS_CATALOG } from "../lib/catalog";
-import { createRng, hash32, pushFarmEvent } from "./weather";
+import { createRng, currentSeason, hash32, isRainy, pushFarmEvent } from "./weather";
+import { hasScrapbook } from "./progression";
 
 /* ------------------------------------------------------------------ */
 /* Cozy dynamic farm world events                                      */
@@ -29,6 +30,20 @@ export const MORNING_DEW_FISH_BOOST = 0.7;
 export const MEADOW_VISITOR_SEEDS = 2;
 export const MEADOW_VISITOR_FEED = 3;
 
+/** Seasonal meadow celebrations: +25% to their signature boost. */
+export const CELEBRATION_BOOST = 1.25;
+/** Day within each season on which its signature celebration is favored. */
+export const CELEBRATION_DAY = 3;
+/** Each season's signature meadow celebration. */
+export const SEASON_CELEBRATIONS: Record<Season, FarmEventType> = {
+  spring: "blossom_picnic",
+  summer: "firefly_concert",
+  autumn: "harvest_bonfire",
+  winter: "solstice_lanterns",
+};
+/** Field Sketch · Pond Frog: +5% pond-fish growth while it rains. */
+export const FROG_SKETCH_RAIN_FISH = 1.05;
+
 const VISITOR_CRITTERS = ["hedgehog", "fox kit", "badger", "bunny", "field mouse"] as const;
 
 /** Is `type` the farm's running world event right now? */
@@ -45,7 +60,24 @@ export function eventSellMultiplier(state: FarmState, nowMs?: number): number {
 
 /** Pond-fish growth multiplier from world events (Sunbreak Rainbow = +40%). */
 export function eventFishGrowthMultiplier(state: FarmState, nowMs?: number): number {
-  return isWorldEventActive(state, "rainbow_bloom", nowMs) ? RAINBOW_FISH_GROWTH : 1;
+  let m = isWorldEventActive(state, "rainbow_bloom", nowMs) ? RAINBOW_FISH_GROWTH : 1;
+  if (state.clock && isRainy(state.clock.weather) && hasScrapbook(state, "sketch_frog")) m *= FROG_SKETCH_RAIN_FISH;
+  return m;
+}
+
+/** Blossom Picnic: +25% crop growth (and happier animals). */
+export function celebrationCropGrowth(state: FarmState, nowMs?: number): number {
+  return isWorldEventActive(state, "blossom_picnic", nowMs) ? CELEBRATION_BOOST : 1;
+}
+
+/** Harvest Bonfire: artisan workshops simmer +25% faster. */
+export function celebrationWorkshopSpeed(state: FarmState, nowMs?: number): number {
+  return isWorldEventActive(state, "harvest_bonfire", nowMs) ? CELEBRATION_BOOST : 1;
+}
+
+/** Solstice Lanterns: every field across the meadow is shielded from frost. */
+export function isFrostShieldedByLanterns(state: FarmState, nowMs?: number): boolean {
+  return isWorldEventActive(state, "solstice_lanterns", nowMs);
 }
 
 function rollGap(rng: () => number): number {
@@ -116,6 +148,9 @@ function pickContextualEvent(state: FarmState, rng: () => number): FarmEventType
   if (tod >= 0.78 || tod < 0.22) options.push(["firefly_night", 3]);
   if ((weather === "sunny" || weather === "breezy") && tod > 0.25 && tod < 0.78) options.push(["butterfly_swarm", 3]);
   options.push(["market_festival", 2], ["meadow_visitor", 2]);
+  // Seasonal meadow celebrations: the season's signature party is strongly favored on Day 3.
+  const signature = SEASON_CELEBRATIONS[currentSeason(state)];
+  if (state.clock.dayInSeason === CELEBRATION_DAY) options.push([signature, 12]);
   const total = options.reduce((sum, [, w]) => sum + w, 0);
   let roll = rng() * total;
   for (const [type, w] of options) {

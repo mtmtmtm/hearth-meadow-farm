@@ -3,6 +3,7 @@ import type {
   AnimalInstance,
   AnimalSpecies,
   CropId,
+  CultivarId,
   EnclosureSummary,
   FarmerAgent,
   FishSpecies,
@@ -20,6 +21,8 @@ import type {
   StructureType,
   TractorImplementId,
   WelcomeBackSummary,
+  WildlifeInstance,
+  WildlifeSpecies,
 } from "../lib/types";
 import { getParcelForCoord, getTile, resolveStructureAnchor, tileIndex, WORLD_SIZE } from "../lib/types";
 import {
@@ -28,6 +31,7 @@ import {
   COMPANION_CATALOG,
   CROP_CATALOG,
   CROP_IDS,
+  CULTIVAR_CATALOG,
   DITCH_COST,
   FEED_BUNDLE_COST,
   FEED_BUNDLE_SIZE,
@@ -52,6 +56,7 @@ import {
   seasonalPriceMultiplier,
   SPRAY_COST,
   TRACTOR_IMPLEMENTS,
+  WILDLIFE_CATALOG,
 } from "../lib/catalog";
 import { computeTerrainElevation } from "../lib/neighbors";
 import { isAnimalBarrier, recomputeEnclosures } from "./enclosure";
@@ -63,6 +68,7 @@ import {
   ensureSeasonClock,
   hash01,
   hash32,
+  hasRecentEvent,
   isAlmanacFresh,
   pickWeather,
   pushFarmEvent,
@@ -70,6 +76,14 @@ import {
   weatherDurationFor,
 } from "./weather";
 import {
+  COMPOST_APPLY_COST,
+  COMPOST_CHORE_BOOST,
+  COMPOST_FERTILITY_BOOST,
+  GREENHOUSE_ACTIVE_MS,
+  GREENHOUSE_RADIUS,
+  honeyVarietyFor,
+  rollHoneyQuality,
+  scanHiveBlooms,
   advanceRotation,
   applyHarvestToSoil,
   DEFAULT_FERTILITY,
@@ -92,6 +106,16 @@ import {
   buildAwayLetter,
   claimWish,
   collectWorkshopOutput,
+  cookHearthMeal,
+  ensureEcologyState,
+  fulfillTransitOrder,
+  hasScrapbook,
+  refreshCrewBuffs,
+  restoreTransit,
+  setStandingMeal,
+  spawnTransitOrder,
+  tickHearthKitchen,
+  tickTransit,
   completeVillageOrder,
   deliverMerchantTrade,
   deliverWorkshopInput,
@@ -156,6 +180,8 @@ export { canCompanionOccupy, createStarterCompanions, tickCompanions } from "./c
 export { eventSellMultiplier, isWorldEventActive, tickWorldEvents, triggerWorldEvent } from "./events";
 export { currentSeason, DAYS_PER_SEASON } from "./weather";
 export { fertilityOf, isDitchFedTile, isWindbreakSheltered, recomputeIrrigation } from "./crops";
+export { isGreenhouseWarmed, isNearBeehive, scanHiveBlooms } from "./crops";
+export { activeHearthMeal, missingMealIngredients } from "./progression";
 export { buildWeatherForecast, refreshAlmanac } from "./weather";
 export {
   demandMultiplier,
@@ -367,6 +393,10 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     if (typeof inv.machinery.coop !== "number") inv.machinery.coop = 0;
     inv.machinery.fishing_booth ??= 0;
     inv.machinery.water_tower ??= 0;
+    inv.machinery.beehive ??= 0;
+    inv.machinery.greenhouse ??= 0;
+    inv.machinery.compost_bin ??= 0;
+    inv.harvest.honey ??= 0;
   }
   const market = state.market;
   if (market) {
@@ -391,6 +421,8 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     recomputeIrrigation(state);
   }
   if (state.stats && state.clock) ensureSimFarmState(state);
+  // Cozy ecology: wildlife, Hearth Kitchen, cultivars & Barge / Train transit.
+  ensureEcologyState(state, state.lastSimulatedAt ?? state.createdAt ?? 0);
 }
 
 
@@ -876,8 +908,15 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   acc.babiesBorn += a.babiesBorn;
   acc.fishGrown += tickPondFish(state, dt, nowMs).fishGrown;
   tickCompanions(state, dt, nowMs);
+  tickWildlife(state, dt, nowMs);
   tickWorldEvents(state, prevWeather, dt, nowMs);
+  // Spring Blossom Picnic: grazing animals beam with joy.
+  if (state.activeEvent?.type === "blossom_picnic" && nowMs < state.activeEvent.endsAt) {
+    for (const an of state.animals) an.happiness = clamp(an.happiness + dt * PICNIC_HAPPINESS_RATE, 0, 100);
+  }
+  tickHearthKitchen(state, nowMs);
   acc.standCoins += tickProgression(state, dt, nowMs, a.babiesBorn).standCoins;
+  tickTransit(state, nowMs);
   refreshMarketIfDue(state, nowMs);
   tickLedgerAutoSell(state, nowMs - dt * 1000, nowMs, eventSellMultiplier(state, nowMs));
   syncLandmarkTiers(state, nowMs);
@@ -1034,6 +1073,7 @@ interface HarvestedCrop {
   id: CropId;
   quality: QualityTier;
   isGiant: boolean;
+  cultivar?: CultivarId;
 }
 
 function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): HarvestedCrop | string {
@@ -1045,7 +1085,10 @@ function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): Harves
   if (crop.nibbled) qty = Math.max(1, qty - 1);
   const isGiant = !!crop.isGiant;
   if (isGiant) qty *= GIANT_YIELD_MULTIPLIER;
-  const quality: QualityTier = isGiant ? "heirloom" : crop.quality ?? "common";
+  const cultivar = crop.cultivar && CULTIVAR_CATALOG[crop.cultivar] ? crop.cultivar : undefined;
+  // A rare cross-pollinated cultivar yields an extra Heirloom.
+  if (cultivar) qty += CULTIVAR_EXTRA_YIELD;
+  const quality: QualityTier = isGiant || cultivar ? "heirloom" : crop.quality ?? "common";
   // The caller decides whether the goods go into a farmer's arms or the Warehouse.
   state.stats.totalHarvested += qty;
   const id = crop.id;
@@ -1058,13 +1101,28 @@ function harvestOne(state: FarmState, tile: FarmTile, rng: () => number): Harves
     delete crop.quality;
     delete crop.isGiant;
     delete crop.pollinated;
+    delete crop.cultivar;
   } else {
     tile.crop = null;
     tile.pest = null;
     // Bed Rotation Recipe: plan the next crop in the sequence (resting tired soil first).
     advanceRotation(tile);
   }
-  return { qty, id, quality, isGiant };
+  return cultivar ? { qty, id, quality, isGiant, cultivar } : { qty, id, quality, isGiant };
+}
+
+/** Extra Heirloom units a rare cultivar yields. */
+export const CULTIVAR_EXTRA_YIELD = 1;
+
+/** Record a harvested rare cultivar: discovery log, keepsake & a celebratory toast. */
+function noteCultivarHarvest(state: FarmState, cultivar: CultivarId, nowMs: number): string {
+  const def = CULTIVAR_CATALOG[cultivar];
+  const found = (state.discoveredCultivars ??= []);
+  if (!found.includes(cultivar)) found.push(cultivar);
+  unlockScrapbook(state, "rare_cultivar", nowMs);
+  const msg = `Harvested rare ${def.name}!`;
+  pushFarmEvent(state, msg, "success", nowMs, "cultivar-harvest");
+  return msg;
 }
 
 /* SimFarm Wave 2 + 3 helpers --------------------------------------- */
@@ -1469,6 +1527,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
 
 function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: number): ActionResult {
   ensureFarmStateUpgraded(state);
+  refreshCrewBuffs(state, nowMs);
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), state.stats.totalHarvested, state.coins));
 
   switch (action.type) {
@@ -1551,6 +1610,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         const r = harvestOne(state, t, rng);
         if (typeof r === "string") continue;
         reap(r, t.x, t.z);
+        if (r.cultivar) noteCultivarHarvest(state, r.cultivar, nowMs);
         total += r.qty;
         if (r.quality === "heirloom") heirloomHarvested = true;
         if (r.isGiant) state.stats.giantCropsHarvested = (state.stats.giantCropsHarvested ?? 0) + 1;
@@ -1570,6 +1630,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         if (farmer) setChatter(farmer, "What a giant!", nowMs);
         base = `Harvested a GIANT ${cropName(res.id)} — ${total} Heirloom ${cropName(res.id)}!`;
         pushFarmEvent(state, `${farmer?.name ?? "You"} hauled in a Giant ${cropName(res.id)}!`, "success", nowMs, "giant-harvest");
+      }
+      if (res.cultivar) {
+        base = `${noteCultivarHarvest(state, res.cultivar, nowMs)} (${total} Heirloom)`;
+        if (farmer) setChatter(farmer, "A rare cultivar!", nowMs);
       }
       return {
         ok: true,
@@ -1823,6 +1887,48 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           const fedNote = fed > 0 ? ` Fed ${fed} pond fish nearby.` : "";
           const tail = where === "carried" ? " Off to the Warehouse!" : " Stored in the Warehouse.";
           return { ok: true, message: `${who} caught a fresh ${fishName} at the Fishing Booth!${tail}${fedNote}`, sound: "harvest" };
+        }
+        case "greenhouse": {
+          s.charge = 1;
+          s.activeUntil = nowMs + GREENHOUSE_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          let misted = 0;
+          forTilesNearFootprint(state, tile.x, tile.z, fw, fh, GREENHOUSE_RADIUS, (t) => {
+            if (t.ground !== "soil") return;
+            t.moisture = Math.max(t.moisture, 0.8);
+            misted++;
+          });
+          awardXp(farmer, "crops", 1);
+          return { ok: true, message: `Vented & misted the ${def.name} — ${misted} beds bask in Conservatory Warmth (+15%)!`, sound: "water" };
+        }
+        case "beehive": {
+          s.lastOperatedAt = nowMs;
+          if ((s.honeyProgress ?? 0) >= 1) {
+            return applyPlayerActionInner(state, { type: "collect_honey", x: tile.x, z: tile.z, farmerId: action.farmerId }, nowMs);
+          }
+          return { ok: true, message: `The bees are busy — honey is ${Math.floor((s.honeyProgress ?? 0) * 100)}% full.`, sound: "plant" };
+        }
+        case "compost_bin": {
+          s.lastOperatedAt = nowMs;
+          if ((s.compostCharge ?? 0) >= COMPOST_APPLY_COST) {
+            // Spread onto the most tired soil bed nearby.
+            let target: FarmTile | null = null;
+            forTilesInRadius(state, tile.x, tile.z, def.radius, (t) => {
+              if (t.ground !== "soil" || t.structure) return;
+              if (fertilityOf(t) >= 1) return;
+              if (!target || fertilityOf(t) < fertilityOf(target)) target = t;
+            });
+            const best = target as FarmTile | null;
+            if (best) {
+              return applyPlayerActionInner(
+                state,
+                { type: "apply_compost", binX: tile.x, binZ: tile.z, targetX: best.x, targetZ: best.z, farmerId: action.farmerId },
+                nowMs
+              );
+            }
+          }
+          s.compostCharge = Math.min(1, (s.compostCharge ?? 0) + 0.05);
+          return { ok: true, message: `Turned the ${def.name} — compost is ${Math.floor((s.compostCharge ?? 0) * 100)}% cured.`, sound: "plant" };
         }
         case "lantern": {
           s.charge = 1;
@@ -2107,6 +2213,11 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (action.machineryId === "coop") extra.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (isWorkshopType(action.machineryId)) extra.batchState = "idle";
       if (action.machineryId === "water_tower") extra.charge = 1;
+      if (action.machineryId === "beehive") {
+        extra.honeyProgress = 0;
+        extra.honeyVariety = honeyVarietyFor(scanHiveBlooms(state, tile.x, tile.z));
+      }
+      if (action.machineryId === "compost_bin") extra.compostCharge = 0;
       const { w, h } = getStructureFootprint(action.machineryId);
       for (const p of getFootprintTiles(tile.x, tile.z, w, h)) {
         const t = getTile(state, p.x, p.z)!;
@@ -2612,7 +2723,8 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!tile.ditchClogged) return fail("This ditch is already running clear.");
       tile.ditchClogged = false;
       recomputeIrrigation(state, nowMs);
-      return { ok: true, message: tile.ditchWet ? "Cleared the leaves & silt — water is flowing again!" : "Cleared the ditch.", sound: "water" };
+      const silt = feedNearestCompost(state, tile.x, tile.z) ? " The silt went into the Compost Tumbler." : "";
+      return { ok: true, message: (tile.ditchWet ? "Cleared the leaves & silt — water is flowing again!" : "Cleared the ditch.") + silt, sound: "water" };
     }
 
     case "place_hedgerow": {
@@ -2640,7 +2752,8 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (tile.structure?.type !== "hedgerow") return fail("There's no hedgerow here.");
       if (!tile.structure.overgrown) return fail("This hedgerow is neat and tidy already.");
       tile.structure.overgrown = false;
-      return { ok: true, message: "Trimmed the hedgerow neat and tidy.", sound: "plant" };
+      const clip = feedNearestCompost(state, tile.x, tile.z) ? " Clippings went into the Compost Tumbler." : "";
+      return { ok: true, message: "Trimmed the hedgerow neat and tidy." + clip, sound: "plant" };
     }
 
     case "buy_implement": {
@@ -2676,6 +2789,71 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       return { ok: true, sound: "plant", message: `${updated} bed${updated === 1 ? "" : "s"} now follow ${label}.` };
     }
 
+    case "collect_honey": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const s = tile.structure;
+      if (s?.type !== "beehive") return fail("There's no Cedar Apiary here.");
+      if ((s.honeyProgress ?? 0) < 1) return fail(`The honey isn't ready yet (${Math.floor((s.honeyProgress ?? 0) * 100)}%).`);
+      const farmer = findFarmer(state, action.farmerId);
+      const scan = scanHiveBlooms(state, tile.x, tile.z);
+      const variety = honeyVarietyFor(scan);
+      const roll = hash01(state.seed, tile.x, tile.z, Math.floor(nowMs / 1000), 0x40e7);
+      const quality = rollHoneyQuality(state, scan, roll, nowMs);
+      s.honeyProgress = 0;
+      s.honeyVariety = variety;
+      s.lastOperatedAt = nowMs;
+      const where = giveHarvest(state, farmer, "honey", 1, quality);
+      awardXp(farmer, "artisan", 2);
+      noteArtisanCraft(state, 1, nowMs);
+      const tier = quality === "heirloom" ? "Heirloom " : quality === "fine" ? "Fine " : "";
+      const label = `Collected ${tier}${HONEY_VARIETY_LABEL[variety]} Honey!`;
+      pushFarmEvent(state, label, "success", nowMs, "honey-collect");
+      if (farmer) setChatter(farmer, "Sweet golden honey!", nowMs);
+      return {
+        ok: true,
+        message: where === "carried" && farmer ? `${label} ${farmer.name} is carrying it to the Warehouse.` : label,
+        sound: "harvest",
+      };
+    }
+
+    case "apply_compost": {
+      const bin = landTile(state, action.binX, action.binZ);
+      if (isResult(bin)) return bin;
+      const s = bin.structure;
+      if (s?.type !== "compost_bin") return fail("There's no Compost Tumbler here.");
+      if ((s.compostCharge ?? 0) < COMPOST_APPLY_COST) return fail(`The compost is still curing (${Math.floor((s.compostCharge ?? 0) * 100)}%).`);
+      const target = landTile(state, action.targetX, action.targetZ);
+      if (isResult(target)) return target;
+      if (target.ground === "water") return fail("Compost belongs on the soil, not in the pond.");
+      if (target.structure && !target.crop) return fail("Spread compost onto an open soil bed.");
+      s.compostCharge = Math.max(0, (s.compostCharge ?? 0) - COMPOST_APPLY_COST);
+      s.lastOperatedAt = nowMs;
+      target.fertility = clamp(fertilityOf(target) + COMPOST_FERTILITY_BOOST, 0, 1);
+      awardXp(findFarmer(state, action.farmerId), "crops", 2);
+      const msg = "Spread Black Gold Compost onto the soil bed!";
+      pushFarmEvent(state, msg, "success", nowMs, "compost");
+      return { ok: true, message: msg, sound: "plant" };
+    }
+
+    case "set_standing_meal":
+      return setStandingMeal(state, action.mealId);
+
+    case "cook_hearth_meal":
+      return cookHearthMeal(state, action.mealId, nowMs);
+
+    case "restore_transit":
+      return restoreTransit(state, action.kind, nowMs);
+
+    case "fulfill_transit_order":
+      return fulfillTransitOrder(state, nowMs);
+
+    case "spawn_transit_debug": {
+      if (action.kind !== "barge" && action.kind !== "train") return fail("Unknown transit line.");
+      const order = spawnTransitOrder(state, action.kind, nowMs);
+      return { ok: true, sound: "event", message: `The ${order.title} arrived for a bulk shipment!` };
+    }
+
     case "pin_fair_entry":
       return pinFairEntry(state, action.kind, action.itemId, action.animalId, nowMs);
 
@@ -2695,3 +2873,191 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
 
 /** Can the given animal stand on tile (x,z)? (Re-exported for the renderer / UI.) */
 export { canAnimalOccupy };
+
+/* ------------------------------------------------------------------ */
+/* Cozy ecology helpers: compost feeding & meadow wildlife             */
+/* ------------------------------------------------------------------ */
+
+/** Spring Blossom Picnic: happiness per second for every animal. */
+export const PICNIC_HAPPINESS_RATE = 0.12;
+
+const HONEY_VARIETY_LABEL = { meadow: "Meadow", sunflower: "Sunflower", blossom: "Blossom" } as const;
+
+/** Hedge clippings or ditch silt boost the nearest Compost Tumbler (+0.25). Returns true when one was fed. */
+function feedNearestCompost(state: FarmState, x: number, z: number): boolean {
+  let best: FarmTile | null = null;
+  let bestD = Infinity;
+  for (const t of state.tiles) {
+    if (t.structure?.type !== "compost_bin" || t.structure.isPart || !isUnlocked(state, t)) continue;
+    const d = Math.max(Math.abs(t.x - x), Math.abs(t.z - z));
+    if (d < bestD) {
+      bestD = d;
+      best = t;
+    }
+  }
+  if (!best) return false;
+  const s = best.structure!;
+  s.compostCharge = Math.min(1, (s.compostCharge ?? 0) + COMPOST_CHORE_BOOST);
+  return true;
+}
+
+export const MAX_WILDLIFE = 4;
+/** Mean seconds before a species with habitat wanders in. */
+export const WILDLIFE_SPAWN_SECONDS = 60;
+/** A fox flees when a dog comes within this many tiles. */
+export const FOX_FLEE_RADIUS = 3;
+const WILDLIFE_SPECIES: WildlifeSpecies[] = ["frog", "hedgehog", "songbird", "fox"];
+const WILDLIFE_SPEED: Record<WildlifeSpecies, number> = { frog: 1.6, hedgehog: 0.6, songbird: 2.2, fox: 1.4 };
+
+function isWildlifeFootable(state: FarmState, species: WildlifeSpecies, x: number, z: number): boolean {
+  const t = getTile(state, Math.floor(x), Math.floor(z));
+  if (!t || !isUnlocked(state, t)) return false;
+  if (species === "songbird") return true;
+  if (t.ground === "water") return false;
+  return !t.structure || t.structure.type === "hedgerow" || t.structure.type === "lantern" || t.structure.type === "bench";
+}
+
+/** Habitat tiles where `species` could appear right now. */
+function wildlifeHabitat(state: FarmState, species: WildlifeSpecies): FarmTile[] {
+  const out: FarmTile[] = [];
+  const slugBeds: FarmTile[] = [];
+  const ortho: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  for (const t of state.tiles) {
+    if (!isUnlocked(state, t)) continue;
+    switch (species) {
+      case "frog":
+        if (isWildlifeFootable(state, species, t.x, t.z) && ortho.some(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)?.ground === "water")) out.push(t);
+        break;
+      case "hedgehog":
+        if (t.ground === "soil" && !t.structure) {
+          out.push(t);
+          if (t.pest?.type === "slugs") slugBeds.push(t);
+        }
+        break;
+      case "songbird":
+        if (t.crop && (t.crop.id === "apple_tree" || t.crop.id === "peach_tree") && t.crop.growth >= 0.8) out.push(t);
+        break;
+      case "fox":
+        if (isWildlifeFootable(state, species, t.x, t.z) && t.structure?.type !== "hedgerow" && ortho.some(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)?.structure?.type === "hedgerow")) out.push(t);
+        break;
+    }
+  }
+  return slugBeds.length > 0 ? slugBeds : out;
+}
+
+/** A critter wanders in; the first sighting of each species unlocks its Field Sketch. */
+export function spawnWildlife(state: FarmState, species: WildlifeSpecies, nowMs: number, rng: () => number): WildlifeInstance | null {
+  const list = (state.wildlife ??= []);
+  if (list.length >= MAX_WILDLIFE) return null;
+  const habitat = wildlifeHabitat(state, species);
+  if (habitat.length === 0) return null;
+  const t = habitat[Math.floor(rng() * habitat.length)];
+  const w: WildlifeInstance = {
+    id: `wild-${species}-${Math.floor(nowMs)}-${list.length}`,
+    species,
+    x: t.x + 0.25 + rng() * 0.5,
+    z: t.z + 0.25 + rng() * 0.5,
+    facing: rng() < 0.5 ? -1 : 1,
+    state: "idle",
+    stateTimer: 2 + rng() * 3,
+    variantSeed: rng(),
+  };
+  list.push(w);
+  const def = WILDLIFE_CATALOG[species];
+  if (!hasScrapbook(state, def.scrapbookId)) {
+    pushFarmEvent(state, `You spotted a ${def.name}! A new Field Sketch joins your Scrapbook.`, "success", nowMs, "wildlife");
+    unlockScrapbook(state, def.scrapbookId, nowMs);
+  }
+  return w;
+}
+
+/** Organic meadow wildlife: gentle spawning, hopping, foraging & playful fleeing. */
+export function tickWildlife(state: FarmState, dt: number, nowMs: number): void {
+  const list = (state.wildlife ??= []);
+  if (!(dt > 0)) return;
+  const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0x3117));
+  const rainy = state.clock.weather === "rain" || state.clock.weather === "storm";
+
+  // ---- Gentle arrivals where habitat exists ----
+  if (list.length < MAX_WILDLIFE) {
+    for (const species of WILDLIFE_SPECIES) {
+      if (list.length >= MAX_WILDLIFE) break;
+      if (list.some((w) => w.species === species)) continue;
+      const mult = species === "frog" && rainy ? 2 : 1;
+      if (rng() < (dt / WILDLIFE_SPAWN_SECONDS) * mult) spawnWildlife(state, species, nowMs, rng);
+    }
+  }
+
+  // ---- Movement & behaviour ----
+  const step = Math.min(dt, 1);
+  const dogs = (state.companions ?? []).filter((c) => c.species === "dog");
+  const gone = new Set<WildlifeInstance>();
+  for (const w of list) {
+    w.stateTimer -= dt;
+    const speed = WILDLIFE_SPEED[w.species] ?? 1;
+    if (w.species === "fox" && w.state !== "flee") {
+      const dog = dogs.find((d) => Math.hypot(d.x - w.x, d.z - w.z) <= FOX_FLEE_RADIUS);
+      if (dog) {
+        w.state = "flee";
+        w.facing = w.x >= dog.x ? 1 : -1;
+        w.stateTimer = 4;
+        if (!hasRecentEvent(state, "fox-flee", 120_000, nowMs)) {
+          pushFarmEvent(state, `${dog.name} gave a friendly bark — the shy red fox scampered off playfully!`, "info", nowMs, "fox-flee");
+        }
+      }
+    }
+    switch (w.state) {
+      case "hop": {
+        const nx = w.x + w.facing * speed * step;
+        const nz = w.z + Math.sin(nowMs / 700 + w.variantSeed * Math.PI * 2) * speed * 0.4 * step;
+        if (isWildlifeFootable(state, w.species, nx, nz)) {
+          w.x = nx;
+          w.z = nz;
+        } else w.facing = w.facing === 1 ? -1 : 1;
+        break;
+      }
+      case "flee": {
+        w.x += w.facing * speed * 2.2 * step;
+        if (w.x < 0 || w.x >= WORLD_SIZE || w.stateTimer <= 0) gone.add(w);
+        break;
+      }
+      case "forage": {
+        if (w.species === "hedgehog") {
+          const t = getTile(state, Math.floor(w.x), Math.floor(w.z));
+          const near = [t, ...[[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => getTile(state, Math.floor(w.x) + dx, Math.floor(w.z) + dz))].find(
+            (n) => n?.pest?.type === "slugs"
+          );
+          if (near) {
+            near.pest = null;
+            state.stats.pestsCleared++;
+            if (!hasRecentEvent(state, "hedgehog-snack", 90_000, nowMs)) {
+              pushFarmEvent(state, "A dusk hedgehog snuffled up a garden slug — what a helper!", "success", nowMs, "hedgehog-snack");
+            }
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    if (gone.has(w) || w.stateTimer > 0) continue;
+    // Pick the next little behaviour (and occasionally wander off for the day).
+    if (w.state === "flee" || rng() < 0.06) {
+      gone.add(w);
+      continue;
+    }
+    const r = rng();
+    if (r < 0.4) {
+      w.state = "idle";
+      w.stateTimer = 2 + rng() * 3;
+    } else if (r < 0.75) {
+      w.state = "hop";
+      w.stateTimer = 1.5 + rng() * 1.5;
+      if (rng() < 0.4) w.facing = w.facing === 1 ? -1 : 1;
+    } else {
+      w.state = "forage";
+      w.stateTimer = 3 + rng() * 3;
+    }
+  }
+  if (gone.size > 0) state.wildlife = list.filter((w) => !gone.has(w));
+}

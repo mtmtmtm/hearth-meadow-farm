@@ -13,6 +13,7 @@ import {
   getStructureFootprint,
   HARVEST_ITEMS,
   HEDGEROW_COST,
+  HEARTH_MEALS,
   MACHINERY_CATALOG,
   SPRAY_COST,
 } from "@/lib/catalog";
@@ -298,8 +299,17 @@ function targetsWater(state: FarmState, task: QueuedTask): boolean {
   return false;
 }
 
-function speedOf(farmer: FarmerAgent): number {
-  return farmer.ridingTractor ? TRACTOR_SPEED : WALK_SPEED;
+/** Active hearth-meal work bonus, or 0 when the buffet has cooled. */
+function hearthWorkBonus(state: FarmState, nowMs: number): number {
+  const buff = state.hearthKitchen?.activeBuff;
+  if (!buff || buff.expiresAt <= nowMs) return 0;
+  const bonus = HEARTH_MEALS[buff.mealId]?.workSpeedBonus ?? 0;
+  return bonus > 0 ? bonus : 0;
+}
+
+function speedOf(state: FarmState, farmer: FarmerAgent, nowMs: number): number {
+  if (farmer.ridingTractor) return TRACTOR_SPEED;
+  return WALK_SPEED * (1 + hearthWorkBonus(state, nowMs) * 0.6);
 }
 
 function faceFromDelta(farmer: FarmerAgent, dx: number, dz: number): void {
@@ -314,8 +324,8 @@ function slideTo(state: FarmState, farmer: FarmerAgent, nx: number, nz: number):
   if (isTileWalkableForPlayer(state, farmer.x, nz, riding)) farmer.z = nz;
 }
 
-function followPath(state: FarmState, farmer: FarmerAgent, dt: number): boolean {
-  const speed = speedOf(farmer);
+function followPath(state: FarmState, farmer: FarmerAgent, dt: number, nowMs: number): boolean {
+  const speed = speedOf(state, farmer, nowMs);
   let budget = speed * Math.min(dt, 0.25);
   let moved = false;
   let hops = 0;
@@ -388,6 +398,9 @@ function rememberTask(claimed: Set<string>, task: QueuedTask): void {
   if (task.planId) claimed.add(planKey(task.planId));
   claimed.add(tileKey(task.tx, task.tz));
   if (task.animalId) claimed.add(animalKey(task.animalId));
+  if (typeof task.sourceX === "number" && typeof task.sourceZ === "number") {
+    claimed.add(tileKey(task.sourceX, task.sourceZ));
+  }
 }
 
 function dropTask(state: FarmState, farmer: FarmerAgent, claimed: Set<string>): void {
@@ -404,6 +417,9 @@ function dropTask(state: FarmState, farmer: FarmerAgent, claimed: Set<string>): 
   }
   claimed.delete(tileKey(task.tx, task.tz));
   if (task.animalId) claimed.delete(animalKey(task.animalId));
+  if (typeof task.sourceX === "number" && typeof task.sourceZ === "number") {
+    claimed.delete(tileKey(task.sourceX, task.sourceZ));
+  }
 }
 
 function releaseStalePlanClaims(state: FarmState): void {
@@ -443,6 +459,8 @@ function makeTask(nowMs: number, fields: Omit<QueuedTask, "id">): QueuedTask {
   if (fields.animalId) task.animalId = fields.animalId;
   if (fields.planId) task.planId = fields.planId;
   if (fields.itemId) task.itemId = fields.itemId;
+  if (typeof fields.sourceX === "number") task.sourceX = fields.sourceX;
+  if (typeof fields.sourceZ === "number") task.sourceZ = fields.sourceZ;
   return task;
 }
 
@@ -534,9 +552,12 @@ function workKindForTask(task: QueuedTask): FarmerWorkKind {
     case "pickup_workshop_input":
     case "deliver_workshop_input":
     case "collect_workshop_output":
+    case "collect_honey":
     case "pickup_merchant_trade":
     case "deliver_merchant_trade":
       return "operate";
+    case "apply_compost":
+      return "plant";
     case "rest_bench":
       return "feed";
     default:
@@ -564,8 +585,11 @@ function skillForTask(state: FarmState, task: QueuedTask): FarmerSkillKey {
     case "pickup_workshop_input":
     case "deliver_workshop_input":
     case "collect_workshop_output":
+    case "collect_honey":
     case "pickup_wheat_for_mill":
       return "artisan";
+    case "apply_compost":
+      return "crops";
     case "harvest":
       return getTile(state, task.tx, task.tz)?.ground === "water" ? "pond" : "crops";
     default:
@@ -608,9 +632,14 @@ function baseChoreSeconds(state: FarmState, task: QueuedTask): number {
       if (isTreeCrop(tile?.crop?.id)) return 1.9;
       return 1.65;
     }
+    case "collect_honey":
+      return 1.4;
+    case "apply_compost":
+      return 1.6;
     case "operate_machine": {
       const id = task.machineryId ?? getTile(state, task.tx, task.tz)?.structure?.type;
       if (id === "water_tower") return 2;
+      if (id === "greenhouse") return 1.8;
       return id === "windmill" || id === "fishing_booth" ? 2.15 : 1.75;
     }
     case "stock_fish":
@@ -646,10 +675,12 @@ function baseChoreSeconds(state: FarmState, task: QueuedTask): number {
   }
 }
 
-function scaledChoreDuration(state: FarmState, farmer: FarmerAgent, task: QueuedTask): number {
+function scaledChoreDuration(state: FarmState, farmer: FarmerAgent, task: QueuedTask, nowMs: number): number {
   syncHitch(state, farmer);
   const speed = farmerWorkSpeedMultiplier(farmer, skillForTask(state, task));
   let duration = baseChoreSeconds(state, task) / Math.max(0.25, speed);
+  const mealBonus = hearthWorkBonus(state, nowMs);
+  if (mealBonus > 0) duration /= 1 + mealBonus;
   if (farmer.ridingTractor && isOpenFieldTask(state, task)) duration *= TRACTOR_FIELD_SPEEDUP;
   if (farmer.hitchedImplement && implementForKind(task.kind) === farmer.hitchedImplement) {
     duration *= IMPLEMENT_CHORE_SPEEDUP;
@@ -846,6 +877,25 @@ function taskStillValid(state: FarmState, task: QueuedTask): boolean {
     if (carrying?.kind === "wheat_to_mill") return machineTile.structure.type === "windmill";
     return true;
   }
+  if (task.kind === "collect_honey") {
+    if (carrying) return false;
+    const hive = getTile(state, task.tx, task.tz);
+    return (
+      hive?.structure?.type === "beehive" &&
+      !hive.structure.isPart &&
+      (hive.structure.honeyProgress ?? 0) >= 1
+    );
+  }
+  if (task.kind === "apply_compost") {
+    if (carrying) return false;
+    const bin = getTile(state, task.sourceX ?? -1, task.sourceZ ?? -1);
+    if (!bin?.structure || bin.structure.isPart || bin.structure.type !== "compost_bin") return false;
+    if ((bin.structure.compostCharge ?? 0) < 0.5) return false;
+    const soil = getTile(state, task.tx, task.tz);
+    if (!soil || !state.unlockedParcels.includes(soil.parcelId) || soil.ground !== "soil") return false;
+    if (tileHasPlan(state, soil.x, soil.z)) return false;
+    return (soil.fertility ?? 0.72) < 0.65;
+  }
 
   if (!task.animalId && tileHasPlan(state, task.tx, task.tz)) return false;
 
@@ -910,9 +960,9 @@ function farmerInReach(
   return dist <= reach;
 }
 
-function holdForChore(state: FarmState, farmer: FarmerAgent, task: QueuedTask, dt: number): "working" | "finished" {
+function holdForChore(state: FarmState, farmer: FarmerAgent, task: QueuedTask, dt: number, nowMs: number): "working" | "finished" {
   if (!(farmer.workDuration && farmer.workDuration > 0)) {
-    farmer.workDuration = scaledChoreDuration(state, farmer, task);
+    farmer.workDuration = scaledChoreDuration(state, farmer, task, nowMs);
     farmer.workElapsed = 0;
   }
   const duration = farmer.workDuration;
@@ -962,7 +1012,7 @@ function pursue(
       onExecuteTask(farmer, task);
       return "done";
     }
-    if (holdForChore(state, farmer, task, dt) === "working") return "working";
+    if (holdForChore(state, farmer, task, dt, nowMs) === "working") return "working";
     clearChoreClock(farmer);
     farmer.working = true;
     farmer.workAnimTimer = CHORE_FOLLOW_THROUGH;
@@ -992,27 +1042,45 @@ function pursue(
     return "walking";
   }
 
-  let walked = followPath(state, farmer, dt);
+  let walked = followPath(state, farmer, dt, nowMs);
   if (!walked) {
     farmer.path = routeToTask(state, farmer, task, target);
-    walked = farmer.path.length > 0 && followPath(state, farmer, dt);
+    walked = farmer.path.length > 0 && followPath(state, farmer, dt, nowMs);
     if (!walked) return failChore(state, farmer, task, claimed, nowMs);
   }
   farmer.moving = true;
   return "walking";
 }
 
-/** An operate plan on any tile of a Cedar Water Tower targets its 2×2 anchor. */
-function waterTowerOperateApproach(
+/** An operate plan on a Water Tower or Conservatory approaches any edge of its 2×2 anchor. */
+function footprintOperateApproach(
   state: FarmState,
   plan: FarmPlan
-): { ax: number; az: number; w: number; h: number } | null {
+): { ax: number; az: number; w: number; h: number; machineryId: MachineryId; status: string } | null {
   if (plan.kind !== "operate_machine") return null;
   const anchor = resolveStructureAnchor(state, plan.x, plan.z);
   const structure = anchor?.structure;
-  if (!anchor || !structure || structure.isPart || structure.type !== "water_tower") return null;
+  if (!anchor || !structure || structure.isPart) return null;
+  if (structure.type !== "water_tower" && structure.type !== "greenhouse") return null;
   const fp = getStructureFootprint(structure.type, structure);
-  return { ax: anchor.x, az: anchor.z, w: fp.w, h: fp.h };
+  if (structure.type === "greenhouse") {
+    return {
+      ax: anchor.x,
+      az: anchor.z,
+      w: fp.w,
+      h: fp.h,
+      machineryId: "greenhouse",
+      status: "Misting the Conservatory",
+    };
+  }
+  return {
+    ax: anchor.x,
+    az: anchor.z,
+    w: fp.w,
+    h: fp.h,
+    machineryId: "water_tower",
+    status: "Pumping the Water Tower",
+  };
 }
 
 function planStatus(plan: FarmPlan): string {
@@ -1136,20 +1204,20 @@ function pickPlan(
       }
     )
     .map((plan) => {
-      const tower = waterTowerOperateApproach(state, plan);
-      const fp = tower
-        ? { w: tower.w, h: tower.h }
+      const footprintJob = footprintOperateApproach(state, plan);
+      const fp = footprintJob
+        ? { w: footprintJob.w, h: footprintJob.h }
         : plan.kind === "place_machinery"
           ? (plan.machineryId
               ? (MACHINERY_CATALOG[plan.machineryId].footprint ?? getStructureFootprint(plan.machineryId))
               : { w: 1, h: 1 })
           : null;
-      const ax = tower?.ax ?? plan.x;
-      const az = tower?.az ?? plan.z;
+      const ax = footprintJob?.ax ?? plan.x;
+      const az = footprintJob?.az ?? plan.z;
       const dist = fp
         ? footprintEdgeDistance(farmer.x, farmer.z, ax, az, fp.w, fp.h)
         : Math.hypot(farmer.x - (plan.x + 0.5), farmer.z - (plan.z + 0.5));
-      return { plan, dist, fp, ax, az, pumping: tower != null };
+      return { plan, dist, fp, ax, az, footprintJob };
     })
     .sort((a, b) => a.dist - b.dist);
 
@@ -1161,16 +1229,16 @@ function pickPlan(
     return {
       plan: spot.plan,
       path,
-      status: spot.pumping ? "Pumping the Water Tower" : planStatus(spot.plan),
+      status: spot.footprintJob?.status ?? planStatus(spot.plan),
       task: makeTask(nowMs, {
         kind: spot.plan.kind,
-        tx: spot.pumping ? spot.ax : spot.plan.x,
-        tz: spot.pumping ? spot.az : spot.plan.z,
+        tx: spot.footprintJob ? spot.ax : spot.plan.x,
+        tz: spot.footprintJob ? spot.az : spot.plan.z,
         planId: spot.plan.id,
         cropId: spot.plan.cropId,
         fishSpecies:
           spot.plan.kind === "stock_fish" ? (spot.plan.fishSpecies ?? preferredFishSpecies) : spot.plan.fishSpecies,
-        machineryId: spot.pumping ? "water_tower" : spot.plan.machineryId,
+        machineryId: spot.footprintJob?.machineryId ?? spot.plan.machineryId,
       }),
     };
   }
@@ -2036,6 +2104,106 @@ function pickWorkshopSupply(state: FarmState, farmer: FarmerAgent, nowMs: number
   };
 }
 
+function pickHoneyCollect(
+  state: FarmState,
+  farmer: FarmerAgent,
+  claimed: Set<string>,
+  nowMs: number
+): CrewChoice | null {
+  if (farmer.carrying) return null;
+  const hive = nearestStructure(
+    state,
+    farmer,
+    "beehive",
+    (tile) => {
+      const structure = tile.structure;
+      if (!structure || structure.isPart || structure.type !== "beehive") return false;
+      if ((structure.honeyProgress ?? 0) < 1) return false;
+      return !coolingDown(farmer.id, "collect_honey", tile.x, tile.z, nowMs);
+    },
+    claimed
+  );
+  if (!hive) return null;
+  return {
+    path: hive.path,
+    status: "Collecting varietal honey",
+    task: makeTask(nowMs, {
+      kind: "collect_honey",
+      tx: hive.tile.x,
+      tz: hive.tile.z,
+      machineryId: "beehive",
+      itemId: "honey",
+    }),
+  };
+}
+
+function pickCompostSpread(
+  state: FarmState,
+  farmer: FarmerAgent,
+  claimed: Set<string>,
+  nowMs: number
+): CrewChoice | null {
+  if (farmer.carrying) return null;
+  const bins: FarmTile[] = [];
+  for (const tile of state.tiles) {
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    const structure = tile.structure;
+    if (!structure || structure.isPart || structure.type !== "compost_bin") continue;
+    if ((structure.compostCharge ?? 0) < 0.5) continue;
+    if (claimed.has(tileKey(tile.x, tile.z))) continue;
+    bins.push(tile);
+  }
+  if (bins.length === 0) return null;
+
+  const tired: FarmTile[] = [];
+  for (const tile of state.tiles) {
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (tile.ground !== "soil" || tile.structure) continue;
+    if (claimed.has(tileKey(tile.x, tile.z))) continue;
+    if (tileHasPlan(state, tile.x, tile.z)) continue;
+    if ((tile.fertility ?? 0.72) >= 0.65) continue;
+    if (coolingDown(farmer.id, "apply_compost", tile.x, tile.z, nowMs)) continue;
+    tired.push(tile);
+  }
+  tired.sort((a, b) => {
+    const fertility = (a.fertility ?? 0.72) - (b.fertility ?? 0.72);
+    if (Math.abs(fertility) > 0.0001) return fertility;
+    const da = Math.hypot(farmer.x - (a.x + 0.5), farmer.z - (a.z + 0.5));
+    const db = Math.hypot(farmer.x - (b.x + 0.5), farmer.z - (b.z + 0.5));
+    return da - db;
+  });
+
+  const limit = Math.min(tired.length, PATH_ATTEMPTS);
+  for (let i = 0; i < limit; i += 1) {
+    const soil = tired[i];
+    if (!soil) continue;
+    const path = approachPath(state, farmer, soil.x + 0.5, soil.z + 0.5, true);
+    if (!path) continue;
+    let bin = bins[0];
+    if (!bin) return null;
+    let best = Math.hypot(soil.x - bin.x, soil.z - bin.z);
+    for (const candidate of bins) {
+      const dist = Math.hypot(soil.x - candidate.x, soil.z - candidate.z);
+      if (dist < best) {
+        best = dist;
+        bin = candidate;
+      }
+    }
+    return {
+      path,
+      status: "Spreading Black Gold Compost",
+      task: makeTask(nowMs, {
+        kind: "apply_compost",
+        tx: soil.x,
+        tz: soil.z,
+        sourceX: bin.x,
+        sourceZ: bin.z,
+      }),
+    };
+  }
+  return null;
+}
+
 function pickBenchRest(state: FarmState, farmer: FarmerAgent, nowMs: number): CrewChoice | null {
   if ((farmer.mood ?? 70) >= 85) return null;
   const bench = nearestStructure(
@@ -2108,6 +2276,33 @@ function pickMachine(
         tx: tower.tile.x,
         tz: tower.tile.z,
         machineryId: "water_tower",
+      }),
+    };
+  }
+
+  const greenhouse = nearestStructure(
+    state,
+    farmer,
+    "greenhouse",
+    (tile) => {
+      const structure = tile.structure;
+      if (!structure || structure.isPart || structure.type !== "greenhouse") return false;
+      if (tileHasPlan(state, tile.x, tile.z)) return false;
+      if (coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)) return false;
+      if ((structure.activeUntil ?? 0) > nowMs) return false;
+      return nowMs - (structure.lastOperatedAt ?? 0) > TEND_GAP_MS;
+    },
+    claimed
+  );
+  if (greenhouse) {
+    return {
+      path: greenhouse.path,
+      status: "Misting the Conservatory",
+      task: makeTask(nowMs, {
+        kind: "operate_machine",
+        tx: greenhouse.tile.x,
+        tz: greenhouse.tile.z,
+        machineryId: "greenhouse",
       }),
     };
   }
@@ -2414,7 +2609,7 @@ function pickChore(
     const leaning = farmer.leaning ?? "balanced";
     const preferred: Array<() => CrewChoice | null> =
       leaning === "crops"
-        ? [tryTractor, () => tryPlans(true), tryHarvest, tryWater, tryPlant]
+        ? [tryTractor, () => tryPlans(true), tryHarvest, tryWater, () => pickCompostSpread(state, farmer, claimed, nowMs), tryPlant]
         : leaning === "herd"
           ? [tryEscape, () => tryFeed("barn"), tryProduct, tryPet]
           : leaning === "pond"
@@ -2422,6 +2617,7 @@ function pickChore(
             : leaning === "artisan"
               ? [
                   () => pickWorkshopCollect(state, farmer, nowMs),
+                  () => pickHoneyCollect(state, farmer, claimed, nowMs),
                   () => pickWorkshopSupply(state, farmer, nowMs),
                   () => pickWindmillHaul(state, farmer, nowMs),
                 ]
@@ -2473,9 +2669,11 @@ function pickChore(
     tryFish,
     tryProduct,
     () => pickWorkshopCollect(state, farmer, nowMs),
+    () => pickHoneyCollect(state, farmer, claimed, nowMs),
     () => pickMachine(state, farmer, claimed, nowMs),
     () => pickWorkshopSupply(state, farmer, nowMs),
     tryWater,
+    () => pickCompostSpread(state, farmer, claimed, nowMs),
     tryPlant,
     tryPet,
     () => pickBenchRest(state, farmer, nowMs),

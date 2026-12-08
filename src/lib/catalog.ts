@@ -5,10 +5,12 @@ import type {
   BuildingId,
   CompanionSpecies,
   CropId,
+  CultivarId,
   FarmEventType,
   FarmState,
   FishSpecies,
   HarvestItemId,
+  HearthMealId,
   MachineryId,
   ParcelId,
   QualityTier,
@@ -17,6 +19,8 @@ import type {
   StructureInstance,
   StructureType,
   TractorImplementId,
+  TransitKind,
+  WildlifeSpecies,
   WindDirection,
 } from "./types";
 
@@ -448,6 +452,7 @@ export const HARVEST_ITEMS: Record<
   jam: { id: "jam", name: "Orchard Jam", basePrice: 145, accentColor: "#C84B52", kind: "artisan" },
   cheese: { id: "cheese", name: "Farmhouse Cheese", basePrice: 165, accentColor: "#E8B949", kind: "artisan" },
   smoked_fish: { id: "smoked_fish", name: "Smoked Fish", basePrice: 190, accentColor: "#A8663C", kind: "artisan" },
+  honey: { id: "honey", name: "Wildflower Honey", basePrice: 130, accentColor: "#E6A83A", kind: "artisan" },
 };
 
 export const HARVEST_ITEM_IDS = Object.keys(HARVEST_ITEMS) as HarvestItemId[];
@@ -457,6 +462,7 @@ export const STRUCTURE_FOOTPRINTS: Partial<Record<StructureType, StructureFootpr
   warehouse: { w: 2, h: 2 },
   windmill: { w: 2, h: 2 },
   water_tower: { w: 2, h: 2 },
+  greenhouse: { w: 2, h: 2 },
   preserves_kitchen: { w: 2, h: 2 },
   creamery: { w: 2, h: 2 },
   coop: { w: 2, h: 1 },
@@ -540,6 +546,16 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     accentColor: "#6FAAA0",
     description: "Elevated timber cistern — feeds connected irrigation ditches anywhere on the farm & keeps nearby sprinklers charged!",
   },
+  greenhouse: {
+    id: "greenhouse",
+    name: "Glass Conservatory",
+    category: "building",
+    cost: 360,
+    radius: 4,
+    footprint: { w: 2, h: 2 },
+    accentColor: "#7FA96B",
+    description: "Warm sunlit conservatory — shields nearby beds from winter & gusty frost and grants year-round Best Season warmth!",
+  },
   preserves_kitchen: {
     id: "preserves_kitchen",
     name: "Preserves Kitchen",
@@ -597,6 +613,24 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     radius: 4,
     accentColor: "#5E9FA3",
     description: "Set beside pond water to pressurize irrigation ditches uphill across higher beds!",
+  },
+  beehive: {
+    id: "beehive",
+    name: "Cedar Apiary",
+    category: "machinery",
+    cost: 135,
+    radius: 4,
+    accentColor: "#E6A83A",
+    description: "Pollinates beds within 4 tiles (+Heirloom & rare cultivars!) and brews jars of varietal Wildflower Honey!",
+  },
+  compost_bin: {
+    id: "compost_bin",
+    name: "Compost Tumbler",
+    category: "machinery",
+    cost: 115,
+    radius: 5,
+    accentColor: "#68483D",
+    description: "Turns hedge clippings, ditch silt & pasture waste into Black Gold Compost — farmers enrich tired soil automatically!",
   },
   trough: {
     id: "trough",
@@ -671,6 +705,7 @@ export const BUILDING_IDS: BuildingId[] = [
   "fishing_booth",
   "windmill",
   "water_tower",
+  "greenhouse",
   "preserves_kitchen",
   "creamery",
   "smokehouse",
@@ -894,6 +929,34 @@ export const FARM_EVENTS_CATALOG: Record<
     durationMs: 90_000,
     accentColor: "#6EA45E",
   },
+  blossom_picnic: {
+    type: "blossom_picnic",
+    title: "Spring Blossom Picnic",
+    description: "Pink orchard petals drift over picnic blankets — crops & animals beam with joy (+25%)!",
+    durationMs: 160_000,
+    accentColor: "#EF9D85",
+  },
+  firefly_concert: {
+    type: "firefly_concert",
+    title: "Summer Firefly Gathering",
+    description: "Warm strings and swirling fireflies around the benches — crew mood & XP soar (+25%)!",
+    durationMs: 160_000,
+    accentColor: "#E6A83A",
+  },
+  harvest_bonfire: {
+    type: "harvest_bonfire",
+    title: "Autumn Harvest Bonfire",
+    description: "A crackling hearth fire glows by the Farmhouse — artisan workshops simmer +25% faster!",
+    durationMs: 160_000,
+    accentColor: "#B84B3D",
+  },
+  solstice_lanterns: {
+    type: "solstice_lanterns",
+    title: "Winter Solstice Lanterns",
+    description: "Floating paper lanterns drift across the pond — gentle warmth shields every field from frost!",
+    durationMs: 160_000,
+    accentColor: "#D3A66F",
+  },
 };
 
 export const FARM_EVENT_TYPES = Object.keys(FARM_EVENTS_CATALOG) as FarmEventType[];
@@ -961,6 +1024,48 @@ export const SCRAPBOOK_CATALOG: ScrapbookEntry[] = [
     description: "Won a coveted Blue Ribbon at the seasonal Hearth Meadow County Fair!",
     category: "world",
     passiveLabel: "+8% Blue-Ribbon prize bonus on winning goods",
+  },
+  {
+    id: "sketch_frog",
+    title: "Field Sketch · Pond Frog",
+    description: "Spotted a singing lilypad frog enjoying your pond during meadow weather.",
+    category: "pond",
+    passiveLabel: "+5% rain pond fish boost",
+  },
+  {
+    id: "sketch_hedgehog",
+    title: "Field Sketch · Dusk Hedgehog",
+    description: "Spotted a friendly hedgehog foraging slugs beside the garden beds.",
+    category: "harvest",
+    passiveLabel: "Fewer garden slugs",
+  },
+  {
+    id: "sketch_songbird",
+    title: "Field Sketch · Orchard Songbird",
+    description: "Spotted a bright songbird nesting in your mature fruit trees.",
+    category: "harvest",
+    passiveLabel: "+5% orchard & honey luck",
+  },
+  {
+    id: "sketch_fox",
+    title: "Field Sketch · Shy Red Fox",
+    description: "Spotted a curious red fox peeking past your hedgerows (and Scout giving a friendly bark!).",
+    category: "world",
+    passiveLabel: "Happier companions",
+  },
+  {
+    id: "rare_cultivar",
+    title: "Pressed Heirloom Cultivar",
+    description: "Cross-pollinated a rare Moonlit Pumpkin, Ruby Carrot, Golden Sun-Wheat, or Striped Tomato!",
+    category: "harvest",
+    passiveLabel: "+6% rare cultivar discovery luck",
+  },
+  {
+    id: "transit_captain",
+    title: "Wharf & Rail Charter",
+    description: "Dispatched your first bulk shipment aboard the Duck Creek Barge or Golden Valley Steam Train!",
+    category: "world",
+    passiveLabel: "+10% Barge & Train coin payouts",
   },
 ];
 
@@ -1140,6 +1245,7 @@ export function seasonalPriceMultiplier(itemId: HarvestItemId, season: Season): 
     jam: [1.15, 0.96, 1.08, 1.32],
     cheese: [1.08, 1.0, 1.16, 1.3],
     smoked_fish: [1.12, 0.98, 1.18, 1.34],
+    honey: [1.14, 1.04, 1.12, 1.32],
   };
   return curves[itemId]?.[safeIdx] ?? 1.05;
 }
@@ -1170,8 +1276,191 @@ export function computeTownTier(state: FarmState): 0 | 1 | 2 | 3 {
   const earned = state.stats?.totalCoinsEarned ?? 0;
   const orders = state.stats?.ordersCompleted ?? 0;
   const ribbons = state.countyFair?.ribbons?.length ?? 0;
-  if (orders >= 9 || ribbons >= 4 || earned >= 4000) return 3;
-  if (orders >= 5 || ribbons >= 2 || earned >= 1800) return 2;
-  if (orders >= 2 || ribbons >= 1 || earned >= 600) return 1;
+  const transitDone = state.transit?.completedCount ?? 0;
+  if (orders + transitDone * 2 >= 9 || ribbons >= 4 || earned >= 4000) return 3;
+  if (orders + transitDone * 2 >= 5 || ribbons >= 2 || earned >= 1800) return 2;
+  if (orders + transitDone * 2 >= 2 || ribbons >= 1 || earned >= 600) return 1;
   return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/*  Ecology, Wildlife, Hearth Kitchen, Cultivars & Transit Catalogs   */
+/* ------------------------------------------------------------------ */
+
+export interface HearthMealDefinition {
+  id: HearthMealId;
+  name: string;
+  ingredients: Array<{ itemId: HarvestItemId; qty: number }>;
+  buffDurationMs: number;
+  workSpeedBonus: number;
+  xpBonus: number;
+  heirloomBonus: number;
+  moodGain: number;
+  buffLabel: string;
+  chatter: string;
+}
+
+export const HEARTH_MEALS: Record<HearthMealId, HearthMealDefinition> = {
+  pancakes: {
+    id: "pancakes",
+    name: "Morning Pancakes",
+    ingredients: [
+      { itemId: "flour", qty: 1 },
+      { itemId: "milk", qty: 1 },
+      { itemId: "egg", qty: 1 },
+    ],
+    buffDurationMs: 720_000,
+    workSpeedBonus: 0.18,
+    xpBonus: 0.1,
+    heirloomBonus: 0,
+    moodGain: 16,
+    buffLabel: "+18% crew speed · +16 mood",
+    chatter: "Warm pancakes before the sunrise!",
+  },
+  autumn_pie: {
+    id: "autumn_pie",
+    name: "Hearth Pumpkin Pie",
+    ingredients: [
+      { itemId: "pumpkin", qty: 1 },
+      { itemId: "cheese", qty: 1 },
+    ],
+    buffDurationMs: 720_000,
+    workSpeedBonus: 0.12,
+    xpBonus: 0.25,
+    heirloomBonus: 0.05,
+    moodGain: 20,
+    buffLabel: "+25% crew XP · +20 mood",
+    chatter: "Best hearth pie in the whole valley!",
+  },
+  pond_stew: {
+    id: "pond_stew",
+    name: "Creekside Pond Stew",
+    ingredients: [
+      { itemId: "carp", qty: 1 },
+      { itemId: "carrot", qty: 1 },
+    ],
+    buffDurationMs: 720_000,
+    workSpeedBonus: 0.22,
+    xpBonus: 0.12,
+    heirloomBonus: 0,
+    moodGain: 18,
+    buffLabel: "+22% chore speed · +18 mood",
+    chatter: "Savory stew keeps boots lively!",
+  },
+  berry_tart: {
+    id: "berry_tart",
+    name: "Orchard Honey Tart",
+    ingredients: [
+      { itemId: "strawberry", qty: 1 },
+      { itemId: "honey", qty: 1 },
+    ],
+    buffDurationMs: 720_000,
+    workSpeedBonus: 0.14,
+    xpBonus: 0.15,
+    heirloomBonus: 0.18,
+    moodGain: 24,
+    buffLabel: "+18% Heirloom luck · +24 mood",
+    chatter: "Sweet honey tart — everyone's beaming!",
+  },
+};
+
+export const HEARTH_MEAL_IDS = Object.keys(HEARTH_MEALS) as HearthMealId[];
+
+export interface CultivarDefinition {
+  id: CultivarId;
+  name: string;
+  parentCrop: CropId;
+  companionCrop: CropId;
+  tintHex: string;
+  accentColor: string;
+  description: string;
+}
+
+export const CULTIVAR_CATALOG: Record<CultivarId, CultivarDefinition> = {
+  moonlit_pumpkin: {
+    id: "moonlit_pumpkin",
+    name: "Moonlit White Pumpkin",
+    parentCrop: "pumpkin",
+    companionCrop: "sunflower",
+    tintHex: "#F4ECD8",
+    accentColor: "#E8D5A8",
+    description: "Cross-pollinate Pumpkin beside Sunflower in rich bee-pollinated soil.",
+  },
+  ruby_carrot: {
+    id: "ruby_carrot",
+    name: "Ruby Heirloom Carrot",
+    parentCrop: "carrot",
+    companionCrop: "strawberry",
+    tintHex: "#C84B52",
+    accentColor: "#C84B52",
+    description: "Cross-pollinate Carrot beside Strawberry in rich bee-pollinated soil.",
+  },
+  golden_sunwheat: {
+    id: "golden_sunwheat",
+    name: "Golden Sun-Wheat",
+    parentCrop: "wheat",
+    companionCrop: "sunflower",
+    tintHex: "#F5C84C",
+    accentColor: "#E6A83A",
+    description: "Cross-pollinate Wheat beside Sunflower in rich bee-pollinated soil.",
+  },
+  striped_tomato: {
+    id: "striped_tomato",
+    name: "Striped Tiger Tomato",
+    parentCrop: "tomato",
+    companionCrop: "cabbage",
+    tintHex: "#D97A38",
+    accentColor: "#B84B3D",
+    description: "Cross-pollinate Tomato beside Cabbage in rich bee-pollinated soil.",
+  },
+};
+
+export const CULTIVAR_IDS = Object.keys(CULTIVAR_CATALOG) as CultivarId[];
+
+export const WILDLIFE_CATALOG: Record<WildlifeSpecies, { species: WildlifeSpecies; name: string; habitat: string; scrapbookId: string; accentColor: string }> = {
+  frog: {
+    species: "frog",
+    name: "Lilypad Frog",
+    habitat: "Pond banks & rain showers",
+    scrapbookId: "sketch_frog",
+    accentColor: "#648740",
+  },
+  hedgehog: {
+    species: "hedgehog",
+    name: "Dusk Hedgehog",
+    habitat: "Garden beds & slug hunting",
+    scrapbookId: "sketch_hedgehog",
+    accentColor: "#8C6245",
+  },
+  songbird: {
+    species: "songbird",
+    name: "Orchard Songbird",
+    habitat: "Mature fruit trees & blooms",
+    scrapbookId: "sketch_songbird",
+    accentColor: "#E6A83A",
+  },
+  fox: {
+    species: "fox",
+    name: "Shy Red Fox",
+    habitat: "Hedgerow edges & dusk meadows",
+    scrapbookId: "sketch_fox",
+    accentColor: "#C85A32",
+  },
+};
+
+export const TRANSIT_RESTORE_COST: Record<TransitKind, { parcel: ParcelId; cost: number; name: string; dockX: number; dockZ: number }> = {
+  barge: {
+    parcel: "duck_creek",
+    cost: 220,
+    name: "Duck Creek Wharf",
+    dockX: 29,
+    dockZ: 18,
+  },
+  train: {
+    parcel: "golden_valley",
+    cost: 260,
+    name: "Golden Valley Rail Siding",
+    dockX: 20,
+    dockZ: 33,
+  },
+};

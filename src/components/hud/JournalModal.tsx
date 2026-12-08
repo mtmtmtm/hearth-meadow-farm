@@ -2,13 +2,17 @@
 
 import {
   CROP_CATALOG,
+  CULTIVAR_CATALOG,
+  CULTIVAR_IDS,
   computeFarmhouseTier,
   computeTownTier,
   FARMHOUSE_TIERS,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
+  PARCEL_CATALOG,
   SCRAPBOOK_CATALOG,
   TOWN_TIERS,
+  TRANSIT_RESTORE_COST,
 } from "@/lib/catalog";
 import type {
   FarmState,
@@ -16,10 +20,11 @@ import type {
   HarvestItemId,
   PlayerAction,
   ScrapbookEntry,
+  TransitKind,
   VillageOrder,
 } from "@/lib/types";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Sparkles, Star, Truck, Wheat, X, type LucideIcon } from "lucide-react";
+import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Ship, Sparkles, Star, TrainFront, Truck, Wheat, X, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 
 export interface JournalModalProps {
@@ -100,6 +105,130 @@ function HarvestThumb({ id, alt, size = 32 }: { id: HarvestItemId; alt: string; 
   );
 }
 
+function TransitCard({
+  state,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const now = Date.now();
+  const transit = state.transit;
+  const order = transit?.activeOrder && !transit.activeOrder.fulfilled && transit.activeOrder.departsAt > now ? transit.activeOrder : null;
+  const canShip = !!order && order.items.every((item) => (state.inventory.harvest[item.itemId] ?? 0) >= item.qty);
+  const stops: Array<{ kind: TransitKind; restore: string }> = [
+    { kind: "barge", restore: "Restore Wharf" },
+    { kind: "train", restore: "Restore Rail" },
+  ];
+
+  return (
+    <article className="ink-card animate-pop-in rounded-2xl border-2! border-[#6FAAA0]! bg-[#f3f7f4]! p-3 sm:p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="inline-flex items-center gap-1 text-[10px] uppercase tracking-[0.16em] text-[#3d6b64]">
+            <Ship className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+            Barge & Steam Train Transit
+          </p>
+          <h3 className="font-serif-cozy pt-0.5 text-lg leading-tight">Bulk cargo from the valley</h3>
+        </div>
+        <span className="ink-pill rounded-full bg-[var(--cream)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums">
+          {transit?.completedCount ?? 0} shipped
+        </span>
+      </div>
+      <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {stops.map(({ kind, restore }) => {
+          const spec = TRANSIT_RESTORE_COST[kind];
+          const unlocked = state.unlockedParcels.includes(spec.parcel);
+          const restored = kind === "barge" ? transit?.wharfRestored === true : transit?.railRestored === true;
+          const arriving = order?.kind === kind;
+          const Icon = kind === "train" ? TrainFront : Ship;
+          let status = `Requires ${PARCEL_CATALOG[spec.parcel].name}`;
+          if (unlocked && !restored) status = `Ready to restore · ${spec.cost}c`;
+          else if (restored && arriving && order) status = `Alongside · ${formatRemain(order.departsAt - now)}`;
+          else if (restored && transit && transit.nextArrivalAt > now) status = `Next arrival · ${formatRemain(transit.nextArrivalAt - now)}`;
+          else if (restored) status = kind === "train" ? "Siding open" : "Wharf open";
+          return (
+            <div key={kind} className="rounded-2xl border border-[var(--ink)]/15 bg-[var(--cream)] px-2.5 py-2">
+              <p className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} aria-hidden />
+                {spec.name}
+              </p>
+              <p className="pt-0.5 text-[10px] text-[var(--ink-soft)]">
+                {spec.cost}c · {status}
+              </p>
+              {unlocked && !restored && (
+                <button
+                  type="button"
+                  className={`${ctaBase} mt-2 bg-[var(--wheat)]`}
+                  disabled={isVisiting || state.coins < spec.cost}
+                  onClick={() => onAction({ type: "restore_transit", kind })}
+                >
+                  {restore}
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {order && (
+        <div className="mt-3 rounded-2xl border border-[var(--ink)]/15 bg-[var(--wheat-soft)] p-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <p className="text-[10px] uppercase tracking-[0.14em] text-[#8a6230]">Bulk Cargo Shipment</p>
+              <h4 className="font-serif-cozy text-base leading-tight">{order.title}</h4>
+            </div>
+            <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
+              <Clock className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+              {formatRemain(order.departsAt - now)}
+            </span>
+          </div>
+          <ul className="mt-2 flex flex-wrap gap-1.5">
+            {order.items.map((item) => {
+              const have = state.inventory.harvest[item.itemId] ?? 0;
+              const name = HARVEST_ITEMS[item.itemId]?.name ?? "Goods";
+              const enough = have >= item.qty;
+              return (
+                <li
+                  key={`${order.kind}-${item.itemId}`}
+                  className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-xs ${
+                    enough
+                      ? "border-[var(--forest)] bg-[var(--forest)] text-[var(--cream)]"
+                      : "border-[var(--ink)]/25 bg-[var(--cream)] text-[var(--ink)]"
+                  }`}
+                >
+                  <HarvestThumb id={item.itemId} alt={name} size={20} />
+                  <span>{name}</span>
+                  <span className="tabular-nums font-semibold">
+                    {have}/{item.qty}
+                  </span>
+                  {enough && <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden />}
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-2 text-[11px] text-[var(--ink-soft)]">
+            Reward {order.rewardCoins} coins · {order.rewardReputation} ★
+            {order.rewardSeed && (order.rewardSeedQty ?? 0) > 0
+              ? ` · ${order.rewardSeedQty} ${CROP_CATALOG[order.rewardSeed].name} seeds`
+              : ""}
+          </p>
+          <button
+            type="button"
+            className={`${ctaBase} mt-3 w-full bg-[var(--forest)] text-[var(--cream)] sm:w-full`}
+            disabled={isVisiting || !canShip}
+            onClick={() => onAction({ type: "fulfill_transit_order" })}
+          >
+            <Ship className="h-4 w-4" strokeWidth={2.25} aria-hidden />
+            Ship Bulk Cargo
+          </button>
+        </div>
+      )}
+    </article>
+  );
+}
+
 function OrdersTab({
   state,
   isVisiting,
@@ -127,6 +256,7 @@ function OrdersTab({
 
   return (
     <div className="flex flex-col gap-3">
+      <TransitCard state={state} isVisiting={isVisiting} onAction={onAction} />
       {cart && (
         <article className="ink-card animate-pop-in relative overflow-hidden rounded-2xl border-2! border-[var(--ink)]! bg-[#f6e2cf]! p-3 sm:p-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
@@ -364,11 +494,52 @@ function scrapbookPages(state: FarmState): ScrapbookEntry[] {
   return pages;
 }
 
+function CultivarScrapbook({ state }: { state: FarmState }) {
+  const found = new Set(state.discoveredCultivars ?? []);
+  const discovered = CULTIVAR_IDS.filter((id) => found.has(id)).length;
+  return (
+    <section className="ink-card rounded-2xl bg-[#fff8e8]! p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Rare Cultivars Discovered</p>
+        <span className="rounded-full border border-[#c5963a] bg-[#f3d48a] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
+          {discovered}/{CULTIVAR_IDS.length}
+        </span>
+      </div>
+      <ul className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {CULTIVAR_IDS.map((id) => {
+          const cultivar = CULTIVAR_CATALOG[id];
+          const open = found.has(id);
+          return open ? (
+            <li
+              key={id}
+              className="rounded-2xl border-2 border-[#c5963a] bg-[#fff8e8] p-2.5 text-[#6a4a12] shadow-[0_0_16px_rgba(243,212,138,0.85)]"
+            >
+              <p className="font-serif-cozy text-sm font-semibold leading-tight">✦ {cultivar.name}</p>
+              <p className="pt-0.5 text-[11px] leading-snug">
+                Grown from {CROP_CATALOG[cultivar.parentCrop].name}
+              </p>
+            </li>
+          ) : (
+            <li
+              key={id}
+              className="rounded-2xl border-2 border-dashed border-[var(--ink)]/25 bg-[var(--parchment-deep)]/50 p-2.5 text-[var(--ink-soft)]"
+            >
+              <p className="text-sm opacity-75">{cultivar.name}</p>
+              <p className="pt-0.5 text-[11px] italic leading-snug">{cultivar.description}</p>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function ScrapbookTab({ state }: { state: FarmState }) {
   const pages = scrapbookPages(state);
   const unlocked = pages.filter((entry) => entry.unlockedAt != null);
   return (
     <div className="flex flex-col gap-3">
+      <CultivarScrapbook state={state} />
       <div className="ink-card rounded-2xl bg-[#f8efd0]! p-3">
         <div className="flex items-center justify-between gap-2">
           <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Cozy passive bonuses</p>
@@ -392,6 +563,7 @@ function ScrapbookTab({ state }: { state: FarmState }) {
           </ul>
         )}
       </div>
+      <p className="px-1 text-[10px] uppercase tracking-[0.16em] text-[var(--ink-soft)]">Keepsakes & wildlife field sketches</p>
       <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {pages.map((entry) => {
           const open = entry.unlockedAt != null;

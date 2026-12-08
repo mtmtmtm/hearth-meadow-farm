@@ -25,7 +25,12 @@ import type {
   FarmState,
   FarmTile,
   FarmWish,
+  FarmTransitState,
   FishSpecies,
+  HearthKitchenState,
+  HearthMealId,
+  TransitKind,
+  TransitOrderState,
   HarvestItemId,
   MerchantCartState,
   QualityBreakdown,
@@ -48,12 +53,14 @@ import {
   FISH_CATALOG,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
+  HEARTH_MEALS,
+  TRANSIT_RESTORE_COST,
   QUALITY_MULTIPLIER,
   SCRAPBOOK_CATALOG,
   SEASON_META,
 } from "../lib/catalog";
-import type { ArtisanRecipe } from "../lib/catalog";
-import { clamp, currentSeason, hash01, isNightTime, pushFarmEvent } from "./weather";
+import type { ArtisanRecipe, HearthMealDefinition } from "../lib/catalog";
+import { clamp, currentSeason, hash01, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
 
 const fail = (message: string): ActionResult => ({ ok: false, message, sound: "error" });
 
@@ -131,8 +138,8 @@ export function ensureFarmerProgress(f: FarmerAgent): void {
 export function awardXp(farmer: FarmerAgent | undefined, skill: FarmerSkillKey, amount: number): void {
   if (!farmer) return;
   ensureFarmerProgress(farmer);
-  // Farmhands leaning toward a chore learn it a little faster.
-  const bonus = farmer.leaning === skill ? 1.25 : 1;
+  // Farmhands leaning toward a chore learn it a little faster; hearth meals & firefly concerts add more.
+  const bonus = (farmer.leaning === skill ? 1.25 : 1) * (1 + (crewBuffs.get(farmer)?.xp ?? 0));
   farmer.xp![skill] = clamp(farmer.xp![skill] + amount * bonus, 0, MAX_SKILL_XP);
 }
 
@@ -151,11 +158,36 @@ export function crewSkill(state: FarmState, skill: FarmerSkillKey): number {
  * Work-speed multiplier for a farmhand doing a chore of `skill`
  * (up to +25% from XP, +10% when it matches their leaning, mood ±8%).
  */
-export function farmerWorkSpeedMultiplier(farmer: FarmerAgent, skill: FarmerSkillKey): number {
+export function farmerWorkSpeedMultiplier(farmer: FarmerAgent, skill: FarmerSkillKey, state?: FarmState, nowMs?: number): number {
   const xp = Number(farmer.xp?.[skill]) || 0;
   const lean = farmer.leaning === skill ? 0.1 : 0;
   const mood = typeof farmer.mood === "number" ? farmer.mood : DEFAULT_FARMER_MOOD;
-  return 1 + (xp / MAX_SKILL_XP) * 0.25 + lean + ((mood - 50) / 50) * 0.08;
+  const base = 1 + (xp / MAX_SKILL_XP) * 0.25 + lean + ((mood - 50) / 50) * 0.08;
+  // A warm Hearth Kitchen meal keeps boots lively.
+  const meal = state && typeof nowMs === "number" ? activeHearthMeal(state, nowMs)?.workSpeedBonus ?? 0 : crewBuffs.get(farmer)?.speed ?? 0;
+  return base * (1 + meal);
+}
+
+/**
+ * Live crew buffs (Hearth meal speed/XP & Firefly Concert XP), refreshed from
+ * `state` every simulation step and action so callers that only hold a farmer
+ * (chore timers, XP awards) still feel them. Never serialized.
+ */
+const crewBuffs = new WeakMap<FarmerAgent, { speed: number; xp: number }>();
+
+/** Firefly Concert: +25% crew XP. */
+export const FIREFLY_CONCERT_XP = 0.25;
+
+export function refreshCrewBuffs(state: FarmState, nowMs: number): void {
+  const meal = activeHearthMeal(state, nowMs);
+  const e = state.activeEvent;
+  const concert = !!e && e.type === "firefly_concert" && nowMs < e.endsAt;
+  const speed = meal?.workSpeedBonus ?? 0;
+  const xp = (meal?.xpBonus ?? 0) + (concert ? FIREFLY_CONCERT_XP : 0);
+  for (const f of state.farmers ?? []) {
+    if (speed === 0 && xp === 0) crewBuffs.delete(f);
+    else crewBuffs.set(f, { speed, xp });
+  }
 }
 
 export function setChatter(farmer: FarmerAgent, text: string, nowMs: number, ms = CHATTER_MS): void {
@@ -701,8 +733,13 @@ export function workshopForInput(itemId: HarvestItemId): WorkshopType | null {
   return WORKSHOP_TYPES.find((w) => ARTISAN_RECIPES[w].inputs.includes(itemId)) ?? null;
 }
 
-function workshopSpeed(state: FarmState): number {
-  return hasScrapbook(state, "artisan_kettle") ? 1.08 : 1;
+/** Harvest Bonfire: artisan workshops simmer +25% faster. */
+export const BONFIRE_WORKSHOP_SPEED = 1.25;
+
+function workshopSpeed(state: FarmState, nowMs?: number): number {
+  const e = state.activeEvent;
+  const bonfire = !!e && e.type === "harvest_bonfire" && (nowMs === undefined || nowMs < e.endsAt);
+  return (hasScrapbook(state, "artisan_kettle") ? 1.08 : 1) * (bonfire ? BONFIRE_WORKSHOP_SPEED : 1);
 }
 
 /** Batch quality from the delivering farmhand's artisan skill (and the input's quality). */
@@ -723,7 +760,7 @@ export function resetWorkshop(s: { batchState?: string; batchProgress?: number; 
 /** Advance every processing batch; finished batches wait on the sill as "ready". */
 export function tickWorkshops(state: FarmState, dt: number, nowMs: number): number {
   let finished = 0;
-  const speed = workshopSpeed(state);
+  const speed = workshopSpeed(state, nowMs);
   for (const t of state.tiles) {
     const s = t.structure;
     // Only anchor tiles tick: a 2×2 workshop must never advance its batch 4×.
@@ -1065,6 +1102,7 @@ export function ensureProgressionState(state: FarmState, nowMs: number): void {
   if (state.inventory?.harvest) refreshVillageOrders(state, nowMs);
   for (const f of state.farmers ?? []) ensureFarmerProgress(f);
   ensureSimFarmState(state);
+  ensureEcologyState(state, nowMs);
 }
 
 export interface ProgressionStepResult {
@@ -1075,6 +1113,7 @@ export interface ProgressionStepResult {
 /** Per-simulation-step upkeep for every progression system. */
 export function tickProgression(state: FarmState, dt: number, nowMs: number, babiesBorn: number): ProgressionStepResult {
   const prevMs = nowMs - dt * 1000;
+  refreshCrewBuffs(state, nowMs);
   const batchesFinished = tickWorkshops(state, dt, nowMs);
   tickMarketDemand(state, dt);
   tickMerchant(state, prevMs, nowMs);
@@ -1083,10 +1122,12 @@ export function tickProgression(state: FarmState, dt: number, nowMs: number, bab
 
   // Crew mood drifts gently toward content; rainbows lift everyone's spirits.
   const rainbow = state.activeEvent?.type === "rainbow_bloom" && nowMs < state.activeEvent.endsAt;
+  // Firefly Concert: a gentle mood lift for the whole crew.
+  const concert = state.activeEvent?.type === "firefly_concert" && nowMs < state.activeEvent.endsAt;
   for (const f of state.farmers ?? []) {
     const mood = typeof f.mood === "number" ? f.mood : DEFAULT_FARMER_MOOD;
-    const target = rainbow ? 100 : isNightTime(state.clock.timeOfDay) ? 55 : 62;
-    const rate = rainbow ? 0.3 : 0.02;
+    const target = rainbow ? 100 : concert ? 85 : isNightTime(state.clock.timeOfDay) ? 55 : 62;
+    const rate = rainbow ? 0.3 : concert ? 0.08 : 0.02;
     f.mood = clamp(mood + clamp(target - mood, -rate * dt, rate * dt), 0, 100);
     if (f.chatter && typeof f.chatterUntil === "number" && nowMs >= f.chatterUntil) {
       delete f.chatter;
@@ -1522,4 +1563,257 @@ export function syncLandmarkTiers(state: FarmState, nowMs: number): boolean {
   state.farmhouseTier = typeof prevHouse === "number" ? (Math.max(prevHouse, house) as 1 | 2 | 3) : house;
   state.townTier = typeof prevTown === "number" ? (Math.max(prevTown, town) as 0 | 1 | 2 | 3) : town;
   return rose;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cozy ecology: Hearth Kitchen meals & Duck Creek / Golden Valley     */
+/* bulk transit (plus the bookkeeping for wildlife & cultivars)        */
+/* ------------------------------------------------------------------ */
+
+/** First Barge / Train arrival after a new farm (or an old save) starts tracking transit. */
+export const TRANSIT_FIRST_ARRIVAL_MS = 240_000;
+/** Inaugural arrival right after a wharf or rail siding is restored. */
+export const TRANSIT_INAUGURAL_MS = 15_000;
+/** How long a moored barge / waiting train stays before departing. */
+export const TRANSIT_STAY_MS = 210_000;
+/** Quiet gap before the next transit arrival. */
+export const TRANSIT_GAP_MS = 240_000;
+export const TRANSIT_REPUTATION = 5;
+/** Wharf & Rail Charter keepsake: +10% transit coin payouts. */
+export const TRANSIT_CAPTAIN_BONUS = 1.1;
+
+const HEARTH_MEAL_ID_SET: ReadonlySet<string> = new Set(Object.keys(HEARTH_MEALS));
+
+function isHearthMealId(id: unknown): id is HearthMealId {
+  return typeof id === "string" && HEARTH_MEAL_ID_SET.has(id);
+}
+
+/** Brings any save up to the ecology / wildlife / hearth / cultivar / transit shape. Idempotent. */
+export function ensureEcologyState(state: FarmState, nowMs: number): void {
+  if (!Array.isArray(state.wildlife)) state.wildlife = [];
+  const hk = state.hearthKitchen;
+  if (!hk || typeof hk !== "object") {
+    state.hearthKitchen = { standingMeal: null, activeBuff: null, mealsCooked: 0 };
+  } else {
+    if (!isHearthMealId(hk.standingMeal)) hk.standingMeal = null;
+    if (hk.activeBuff && (!isHearthMealId(hk.activeBuff.mealId) || typeof hk.activeBuff.expiresAt !== "number")) hk.activeBuff = null;
+    if (hk.activeBuff === undefined) hk.activeBuff = null;
+    if (typeof hk.mealsCooked !== "number" || !Number.isFinite(hk.mealsCooked)) hk.mealsCooked = 0;
+  }
+  if (!Array.isArray(state.discoveredCultivars)) state.discoveredCultivars = [];
+  const tr = state.transit;
+  if (!tr || typeof tr !== "object") {
+    state.transit = {
+      wharfRestored: false,
+      railRestored: false,
+      activeOrder: null,
+      nextArrivalAt: nowMs + TRANSIT_FIRST_ARRIVAL_MS,
+      completedCount: 0,
+    };
+  } else {
+    tr.wharfRestored = !!tr.wharfRestored;
+    tr.railRestored = !!tr.railRestored;
+    if (tr.activeOrder === undefined) tr.activeOrder = null;
+    if (typeof tr.nextArrivalAt !== "number" || !Number.isFinite(tr.nextArrivalAt)) tr.nextArrivalAt = nowMs + TRANSIT_FIRST_ARRIVAL_MS;
+    if (typeof tr.completedCount !== "number" || !Number.isFinite(tr.completedCount)) tr.completedCount = 0;
+  }
+}
+
+/* Hearth Kitchen ---------------------------------------------------- */
+
+function hearth(state: FarmState): HearthKitchenState {
+  if (!state.hearthKitchen) ensureEcologyState(state, state.lastSimulatedAt ?? 0);
+  return state.hearthKitchen!;
+}
+
+/** The crew's warm Hearth meal buff, while it lasts. */
+export function activeHearthMeal(state: FarmState, nowMs: number): HearthMealDefinition | null {
+  const b = state.hearthKitchen?.activeBuff;
+  if (!b || !(b.expiresAt > nowMs)) return null;
+  return HEARTH_MEALS[b.mealId] ?? null;
+}
+
+/** Which ingredients (if any) the Warehouse is short of for a meal. */
+export function missingMealIngredients(state: FarmState, mealId: HearthMealId): Array<{ itemId: HarvestItemId; qty: number }> {
+  const def = HEARTH_MEALS[mealId];
+  if (!def) return [];
+  return def.ingredients.filter((it) => (state.inventory.harvest[it.itemId] ?? 0) < it.qty);
+}
+
+export function setStandingMeal(state: FarmState, mealId: HearthMealId | null): ActionResult {
+  const hk = hearth(state);
+  if (mealId === null) {
+    hk.standingMeal = null;
+    return { ok: true, message: "The Hearth Kitchen will rest — no standing crew meal.", sound: "coin" };
+  }
+  if (!isHearthMealId(mealId)) return fail("Unknown hearth meal.");
+  hk.standingMeal = mealId;
+  const def = HEARTH_MEALS[mealId];
+  return { ok: true, message: `${def.name} is now the crew's standing dawn meal (${def.buffLabel}).`, sound: "plant" };
+}
+
+/** Cook a Hearth meal from Warehouse ingredients and treat the whole crew. */
+export function cookHearthMeal(state: FarmState, mealId: HearthMealId, nowMs: number, auto = false): ActionResult {
+  if (!isHearthMealId(mealId)) return fail("Unknown hearth meal.");
+  const def = HEARTH_MEALS[mealId];
+  const missing = missingMealIngredients(state, mealId);
+  if (missing.length > 0) {
+    const need = missing.map((it) => `${it.qty} ${itemName(it.itemId)}`).join(", ");
+    return fail(`The Hearth Kitchen needs ${need} from the Warehouse for ${def.name}.`);
+  }
+  for (const it of def.ingredients) takeFromWarehouse(state, it.itemId, it.qty, "common");
+  const hk = hearth(state);
+  hk.activeBuff = { mealId, expiresAt: nowMs + def.buffDurationMs };
+  hk.mealsCooked = (hk.mealsCooked ?? 0) + 1;
+  hk.lastCookedDay = state.clock?.dayCount ?? hk.lastCookedDay;
+  for (const f of state.farmers ?? []) {
+    ensureFarmerProgress(f);
+    f.mood = clamp((f.mood ?? DEFAULT_FARMER_MOOD) + def.moodGain, 0, 100);
+    setChatter(f, def.chatter, nowMs);
+  }
+  refreshCrewBuffs(state, nowMs);
+  const lead = auto ? "Dawn at the Hearth" : "Hearth Kitchen";
+  pushFarmEvent(state, `${lead}: the crew shared ${def.name}! (${def.buffLabel})`, "success", nowMs, "hearth");
+  return { ok: true, message: `Cooked ${def.name} for the crew — ${def.buffLabel}!`, sound: "harvest" };
+}
+
+/** Dawn each new day: cook the standing meal when the Warehouse has its ingredients. */
+export function tickHearthKitchen(state: FarmState, nowMs: number): void {
+  const hk = state.hearthKitchen;
+  if (!hk || !hk.standingMeal || !state.clock) return;
+  if (hk.lastCookedDay === state.clock.dayCount) return;
+  if (state.clock.timeOfDay < 0.22) return;
+  if (missingMealIngredients(state, hk.standingMeal).length > 0) {
+    if (!hasRecentEvent(state, "hearth-short", 600_000, nowMs)) {
+      pushFarmEvent(state, `The Hearth Kitchen is short of ingredients for ${HEARTH_MEALS[hk.standingMeal].name}.`, "info", nowMs, "hearth-short");
+    }
+    return;
+  }
+  cookHearthMeal(state, hk.standingMeal, nowMs, true);
+}
+
+/* Duck Creek Barge & Golden Valley Steam Train ---------------------- */
+
+function transit(state: FarmState): FarmTransitState {
+  if (!state.transit) ensureEcologyState(state, state.lastSimulatedAt ?? 0);
+  return state.transit!;
+}
+
+const TRANSIT_MANIFESTS: Record<TransitKind, Array<{ title: string; items: HarvestItemId[] }>> = {
+  barge: [
+    { title: "Duck Creek Mill Barge", items: ["wheat", "flour", "pumpkin"] },
+    { title: "Canal Preserves Barge", items: ["jam", "strawberry", "apple_tree"] },
+    { title: "Riverside Fishmonger Barge", items: ["carp", "trout", "smoked_fish"] },
+    { title: "Lockkeeper's Pantry Barge", items: ["carrot", "cabbage", "honey"] },
+  ],
+  train: [
+    { title: "Golden Valley Dairy Express", items: ["milk", "cheese", "egg"] },
+    { title: "Harvest Line Freight", items: ["wheat", "pumpkin", "sunflower"] },
+    { title: "Valley Bakery Special", items: ["flour", "egg", "honey"] },
+    { title: "Woolen Mills Steam Freight", items: ["wool", "duck_egg", "tomato"] },
+  ],
+};
+const TRANSIT_RARE_SEEDS: CropId[] = ["peach_tree", "apple_tree", "pumpkin", "sunflower", "strawberry"];
+
+/** A themed bulk shipment moors at the wharf (barge) or pulls into the siding (train). */
+export function spawnTransitOrder(state: FarmState, kind: TransitKind, nowMs: number): TransitOrderState {
+  const tr = transit(state);
+  const key = Math.floor(nowMs / 1000) + tr.completedCount * 17;
+  const roll = (salt: number) => hash01(state.seed, key, salt, kind === "barge" ? 0xba29e : 0x7a1a);
+  const manifests = TRANSIT_MANIFESTS[kind];
+  const m = manifests[Math.floor(roll(1) * manifests.length)] ?? manifests[0];
+  const count = roll(2) < 0.5 ? 2 : 3;
+  const items: TransitOrderState["items"] = [];
+  for (let i = 0; i < count && i < m.items.length; i++) {
+    const itemId = m.items[(i + Math.floor(roll(3) * m.items.length)) % m.items.length];
+    if (items.some((it) => it.itemId === itemId)) continue;
+    items.push({ itemId, qty: 3 + Math.floor(roll(10 + i) * 4) });
+  }
+  const dock = TRANSIT_RESTORE_COST[kind];
+  const order: TransitOrderState = {
+    kind,
+    title: m.title,
+    arrivedAt: nowMs,
+    departsAt: nowMs + TRANSIT_STAY_MS,
+    items,
+    rewardCoins: 240 + Math.floor(roll(4) * 181),
+    rewardReputation: TRANSIT_REPUTATION,
+    rewardSeed: TRANSIT_RARE_SEEDS[Math.floor(roll(5) * TRANSIT_RARE_SEEDS.length)],
+    rewardSeedQty: 2,
+    fulfilled: false,
+    x: dock.dockX,
+    z: dock.dockZ,
+  };
+  tr.activeOrder = order;
+  const need = items.map((it) => `${it.qty} ${itemName(it.itemId)}`).join(", ");
+  const where = kind === "barge" ? "moored at Duck Creek Wharf" : "steamed into the Golden Valley siding";
+  pushFarmEvent(state, `The ${m.title} ${where} — it wants ${need} (+${order.rewardCoins} coins)!`, "success", nowMs, "transit");
+  return order;
+}
+
+export function restoreTransit(state: FarmState, kind: TransitKind, nowMs: number): ActionResult {
+  const def = TRANSIT_RESTORE_COST[kind];
+  if (!def) return fail("Unknown transit line.");
+  const tr = transit(state);
+  const already = kind === "barge" ? tr.wharfRestored : tr.railRestored;
+  if (already) return fail(`The ${def.name} is already restored.`);
+  if (!state.unlockedParcels.includes(def.parcel)) return fail(`Unlock ${def.parcel === "duck_creek" ? "Duck Creek" : "Golden Valley"} first to restore the ${def.name}.`);
+  if (state.coins < def.cost) return fail(`Restoring the ${def.name} costs ${def.cost} coins.`);
+  state.coins -= def.cost;
+  if (kind === "barge") tr.wharfRestored = true;
+  else tr.railRestored = true;
+  if (!tr.activeOrder) tr.nextArrivalAt = nowMs + TRANSIT_INAUGURAL_MS;
+  const arrival = kind === "barge" ? "the first Duck Creek Barge" : "the first Golden Valley Steam Train";
+  pushFarmEvent(state, `The ${def.name} is restored — ${arrival} is on its way!`, "success", nowMs, "transit-restore");
+  return { ok: true, message: `Restored the ${def.name} for ${def.cost} coins!`, sound: "expand", coinsDelta: -def.cost };
+}
+
+export function fulfillTransitOrder(state: FarmState, nowMs: number): ActionResult {
+  const tr = transit(state);
+  const order = tr.activeOrder;
+  if (!order || order.fulfilled) return fail("No barge or train is waiting for a shipment.");
+  if (order.departsAt <= nowMs) return fail(`The ${order.title} has already departed.`);
+  const missing = order.items.filter((it) => (state.inventory.harvest[it.itemId] ?? 0) < it.qty);
+  if (missing.length > 0) {
+    const need = missing.map((it) => `${it.qty} ${itemName(it.itemId)}`).join(", ");
+    return fail(`The Warehouse needs ${need} for the ${order.title}.`);
+  }
+  for (const it of order.items) takeFromWarehouse(state, it.itemId, it.qty, "common");
+  const coins = Math.round(order.rewardCoins * (hasScrapbook(state, "transit_captain") ? TRANSIT_CAPTAIN_BONUS : 1));
+  earnCoins(state, coins, nowMs);
+  recordIncome(state, "orders", coins);
+  state.reputation = (state.reputation ?? 0) + order.rewardReputation;
+  if (order.rewardSeed) {
+    state.inventory.seeds[order.rewardSeed] = (state.inventory.seeds[order.rewardSeed] ?? 0) + (order.rewardSeedQty ?? 1);
+  }
+  order.fulfilled = true;
+  tr.completedCount += 1;
+  tr.activeOrder = null;
+  tr.nextArrivalAt = nowMs + TRANSIT_GAP_MS;
+  unlockScrapbook(state, "transit_captain", nowMs);
+  const seedNote = order.rewardSeed ? ` & ${order.rewardSeedQty ?? 1} rare ${CROP_CATALOG[order.rewardSeed]?.name ?? order.rewardSeed} seeds` : "";
+  pushFarmEvent(state, `The ${order.title} departed fully loaded! (+${coins} coins)`, "success", nowMs, "transit");
+  return {
+    ok: true,
+    message: `Loaded the ${order.title}: +${coins} coins, +${order.rewardReputation} reputation${seedNote}!`,
+    sound: "coin",
+    coinsDelta: coins,
+  };
+}
+
+/** Arrivals & departures once the wharf or the rail siding is restored. */
+export function tickTransit(state: FarmState, nowMs: number): void {
+  const tr = state.transit;
+  if (!tr) return;
+  const order = tr.activeOrder;
+  if (order && !order.fulfilled && nowMs >= order.departsAt) {
+    tr.activeOrder = null;
+    tr.nextArrivalAt = nowMs + TRANSIT_GAP_MS;
+    pushFarmEvent(state, `The ${order.title} departed — another will call soon.`, "info", nowMs, "transit");
+    return;
+  }
+  if (tr.activeOrder || !(tr.wharfRestored || tr.railRestored) || nowMs < tr.nextArrivalAt) return;
+  let kind: TransitKind = tr.wharfRestored ? "barge" : "train";
+  if (tr.wharfRestored && tr.railRestored) kind = hash01(state.seed, Math.floor(nowMs / 1000), 0x7e4) < 0.5 ? "barge" : "train";
+  spawnTransitOrder(state, kind, nowMs);
 }

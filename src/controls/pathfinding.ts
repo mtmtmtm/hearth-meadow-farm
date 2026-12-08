@@ -5,7 +5,8 @@ import { getTile, inBounds, WORLD_SIZE, type FarmState } from "@/lib/types";
  * Wooden gates stay walkable on foot. Crops, soil, grass, and paths stay walkable on foot.
  * Irrigation ditches (`tile.hasDitch`) stay walkable on foot and crossable by a tractor.
  * Hedgerows and shoreline pumps are solid 1×1 obstacles.
- * A Cedar Water Tower blocks every tile of its 2×2 footprint.
+ * A Cedar Water Tower and Glass Conservatory block every tile of their 2×2 footprints.
+ * Cedar Apiaries and Compost Tumblers are solid 1×1 obstacles.
  * A riding Vintage Tractor refuses gates, fenced pens, and any tile with a planted crop.
  */
 const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
@@ -31,6 +32,9 @@ const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
   "smokehouse",
   "farm_stand",
   "bench",
+  "beehive",
+  "greenhouse",
+  "compost_bin",
 ]);
 
 /** Diagonal neighbors sit ~1.41 tiles away, inside the farmer's 1.45 work reach. */

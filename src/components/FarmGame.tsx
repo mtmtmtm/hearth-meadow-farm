@@ -116,9 +116,12 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
     case "pickup_workshop_input":
     case "deliver_workshop_input":
     case "collect_workshop_output":
+    case "collect_honey":
     case "pickup_merchant_trade":
     case "deliver_merchant_trade":
       return "operate";
+    case "apply_compost":
+      return "plant";
     case "rest_bench":
       return "feed";
     default:
@@ -378,6 +381,17 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           return handleAction({ type: "deliver_workshop_input", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
         case "collect_workshop_output":
           return handleAction({ type: "collect_workshop_output", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
+        case "collect_honey":
+          return handleAction({ type: "collect_honey", x: task.tx, z: task.tz, farmerId: farmer.id }).ok;
+        case "apply_compost":
+          return handleAction({
+            type: "apply_compost",
+            binX: task.sourceX ?? task.tx,
+            binZ: task.sourceZ ?? task.tz,
+            targetX: task.tx,
+            targetZ: task.tz,
+            farmerId: farmer.id,
+          }).ok;
         case "pickup_merchant_trade":
           return handleAction({ type: "pickup_merchant_trade", farmerId: farmer.id }).ok;
         case "deliver_merchant_trade":

@@ -9,7 +9,10 @@ import {
   computeFarmhouseTier,
   CROP_CATALOG,
   CROP_IDS,
+  CULTIVAR_CATALOG,
   FARMHOUSE_TIERS,
+  HEARTH_MEAL_IDS,
+  HEARTH_MEALS,
   getStructureFootprint,
   HARVEST_ITEM_IDS,
   HARVEST_ITEMS,
@@ -28,6 +31,7 @@ import {
   type CropId,
   type FarmerLeaning,
   type FarmState,
+  type HearthMealId,
   type FarmTile,
   type FarmerAgent,
   type FarmerSkillKey,
@@ -60,6 +64,7 @@ const OPERABLE_MACHINES: ReadonlySet<string> = new Set([
   "owl_perch",
   "lantern",
   "water_tower",
+  "greenhouse",
 ]);
 
 const statusPill = "ink-pill inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[10px] font-semibold";
@@ -563,6 +568,33 @@ const WIND_WORD: Record<WindDirection, string> = {
   W: "west",
 };
 
+/** Chebyshev aura from every tile of a placed machine, including a 2×2 footprint. */
+function auraNear(state: FarmState, x: number, z: number, type: "greenhouse" | "beehive"): boolean {
+  const radius = MACHINERY_CATALOG[type].radius;
+  for (const tile of state.tiles) {
+    if (tile.structure?.type !== type) continue;
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (Math.max(Math.abs(tile.x - x), Math.abs(tile.z - z)) <= radius) return true;
+  }
+  return false;
+}
+
+const HONEY_VARIETY_LABEL = {
+  meadow: "Meadow",
+  sunflower: "Sunflower",
+  blossom: "Blossom",
+} as const;
+
+function mealIngredients(mealId: HearthMealId): string {
+  return HEARTH_MEALS[mealId].ingredients
+    .map((item) => `${item.qty} ${HARVEST_ITEMS[item.itemId]?.name ?? "goods"}`)
+    .join(" · ");
+}
+
+function mealStocked(state: FarmState, mealId: HearthMealId): boolean {
+  return HEARTH_MEALS[mealId].ingredients.every((item) => (state.inventory.harvest[item.itemId] ?? 0) >= item.qty);
+}
+
 /** A hedgerow shelters the four tiles on its downwind side. */
 function tileIsWindbreakSheltered(state: FarmState, x: number, z: number): boolean {
   const wind = state.clock.windDirection ?? "E";
@@ -623,6 +655,10 @@ function FieldCard({
     )?.id ?? "none";
   const irrigated = tile.hasDitch === true && tile.ditchWet === true;
   const sheltered = tileIsWindbreakSheltered(state, x, z);
+  const cultivar = tile.crop?.cultivar ? CULTIVAR_CATALOG[tile.crop.cultivar] : undefined;
+  const conservatory = auraNear(state, x, z, "greenhouse");
+  const apiary = auraNear(state, x, z, "beehive");
+  const fieldPills = irrigated || sheltered || !!cultivar || conservatory || apiary;
 
   const recipeTiles = () => (tileOnly ? [{ x, z }] : contiguousSoilTiles(state, x, z));
 
@@ -639,8 +675,23 @@ function FieldCard({
         <p className="text-[11px] text-[var(--ink-soft)]">
           Field plot · <span className="tabular-nums">{x}, {z}</span>
         </p>
-        {(irrigated || sheltered) && (
+        {fieldPills && (
           <div className="mt-1 flex flex-wrap gap-1">
+            {cultivar && (
+              <span className="ink-pill rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] font-semibold text-[#6a4a12]">
+                ✦ {cultivar.name}
+              </span>
+            )}
+            {conservatory && (
+              <span className="ink-pill rounded-full bg-[#7FA96B] px-2 py-0.5 text-[10px] font-semibold text-[var(--cream)]">
+                Conservatory Warmth
+              </span>
+            )}
+            {apiary && (
+              <span className="ink-pill rounded-full bg-[#E6A83A] px-2 py-0.5 text-[10px] font-semibold text-[var(--ink)]">
+                Apiary Pollinated
+              </span>
+            )}
             {irrigated && <span className="ink-pill rounded-full bg-[#6FAAA0] px-2 py-0.5 text-[10px] font-semibold">Irrigated</span>}
             {sheltered && (
               <span className="ink-pill rounded-full bg-[var(--forest)] px-2 py-0.5 text-[10px] font-semibold text-[var(--cream)]">
@@ -1041,6 +1092,7 @@ function BuildingCard({
             unlocked {state.unlockedParcels.length === 1 ? "parcel" : "parcels"}
           </p>
         </StructureFace>
+        <HearthKitchen state={state} isVisiting={isVisiting} onAction={onAction} />
         {!isVisiting && (
           <button type="button" className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold" onClick={() => onOpenShop?.()}>
             Open Shop
@@ -1184,6 +1236,50 @@ function BuildingCard({
     );
   }
 
+  if (structure.type === "beehive") {
+    const fill = Math.round(Math.max(0, Math.min(1, structure.honeyProgress ?? 0)) * 100);
+    const ready = (structure.honeyProgress ?? 0) >= 1;
+    const variety = HONEY_VARIETY_LABEL[structure.honeyVariety ?? "meadow"];
+    return (
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <StructureFace structure={structure} title="Cedar Apiary" />
+        <span className={`${statusPill} bg-[#E6A83A] text-[var(--ink)]`}>{variety}</span>
+        <Meter label="Honey" value={fill} tone="#E6A83A" />
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          {ready ? "Honey ready to collect!" : "The bees are still filling the frames."}
+        </p>
+        {!isVisiting && ready && (
+          <button
+            type="button"
+            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            onClick={() => onAction({ type: "collect_honey", x, z })}
+          >
+            Collect Honey
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (structure.type === "compost_bin") {
+    const cured = Math.round(Math.max(0, Math.min(1, structure.compostCharge ?? 0)) * 100);
+    const ready = (structure.compostCharge ?? 0) >= 0.5;
+    return (
+      <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+        <StructureFace structure={structure} title="Compost Tumbler" />
+        <Meter label="Compost maturity" value={cured} tone="#68483D" />
+        <span
+          className={`${statusPill} ${
+            ready ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
+          }`}
+        >
+          {ready ? "Ready to enrich soil" : "Still curing"}
+        </span>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.compost_bin.description}</p>
+      </div>
+    );
+  }
+
   if (OPERABLE_MACHINES.has(structure.type) && structure.type in MACHINERY_CATALOG) {
     const def = MACHINERY_CATALOG[structure.type as MachineryId];
     if (structure.type === "water_tower") {
@@ -1220,6 +1316,24 @@ function BuildingCard({
         </div>
       );
     }
+    if (structure.type === "greenhouse") {
+      return (
+        <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+          <StructureFace structure={structure} title={def.name} />
+          <span className={`${statusPill} bg-[#7FA96B] text-[var(--cream)]`}>Frost-free warmth (+20%)</span>
+          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{def.description}</p>
+          {!isVisiting && (
+            <button
+              type="button"
+              className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+              onClick={() => scheduleOperate(onAction, x, z)}
+            >
+              Mist Conservatory
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title={def.name} />
@@ -1242,6 +1356,80 @@ function BuildingCard({
 
   return (
     <StructureFace structure={structure} title={structure.type.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase())} />
+  );
+}
+
+function HearthKitchen({
+  state,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const standing = state.hearthKitchen?.standingMeal ?? null;
+  const buff = state.hearthKitchen?.activeBuff;
+  const buffLive = buff && buff.expiresAt > Date.now() ? buff : null;
+  const canCook = !!standing && mealStocked(state, standing);
+  return (
+    <div className="flex flex-col gap-1.5 rounded-2xl bg-[var(--cream)] px-2.5 py-2">
+      <p className="text-[11px] font-semibold">Hearth Kitchen</p>
+      <div className="flex flex-wrap gap-1" role="group" aria-label="Standing daily meal">
+        <button
+          type="button"
+          aria-pressed={standing === null}
+          disabled={isVisiting}
+          className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+            standing === null ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment)] text-[var(--ink)]"
+          }`}
+          onClick={() => onAction({ type: "set_standing_meal", mealId: null })}
+        >
+          None
+        </button>
+        {HEARTH_MEAL_IDS.map((mealId) => {
+          const meal = HEARTH_MEALS[mealId];
+          const on = standing === mealId;
+          return (
+            <button
+              key={mealId}
+              type="button"
+              aria-pressed={on}
+              disabled={isVisiting}
+              title={`${mealIngredients(mealId)} · ${meal.buffLabel}`}
+              className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+                on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment)] text-[var(--ink)]"
+              }`}
+              onClick={() => onAction({ type: "set_standing_meal", mealId })}
+            >
+              {meal.name}
+            </button>
+          );
+        })}
+      </div>
+      {standing ? (
+        <p className="text-[10px] leading-snug text-[var(--ink-soft)]">
+          {mealIngredients(standing)} · {HEARTH_MEALS[standing].buffLabel}
+        </p>
+      ) : (
+        <p className="text-[10px] leading-snug text-[var(--ink-soft)]">Choose a standing daily meal for the crew.</p>
+      )}
+      {buffLive && (
+        <span className="ink-pill inline-flex w-fit rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] font-semibold text-[#6a4a12]">
+          {HEARTH_MEALS[buffLive.mealId].name} · {formatRemain(buffLive.expiresAt - Date.now())}
+        </span>
+      )}
+      {!isVisiting && (
+        <button
+          type="button"
+          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+          disabled={!canCook}
+          onClick={() => standing && onAction({ type: "cook_hearth_meal", mealId: standing })}
+        >
+          Cook Meal Now
+        </button>
+      )}
+    </div>
   );
 }
 

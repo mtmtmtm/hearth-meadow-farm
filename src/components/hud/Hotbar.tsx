@@ -6,6 +6,7 @@ import {
   BUILDING_IDS,
   CROP_CATALOG,
   CROP_IDS,
+  CULTIVAR_CATALOG,
   DITCH_COST,
   EQUIPMENT_IDS,
   FENCE_COST,
@@ -314,14 +315,17 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
 
   if (tile.crop) {
     const crop = CROP_CATALOG[tile.crop.id];
+    const ripe = tile.crop.growth >= 0.999;
     const pct = Math.round(tile.crop.growth * 100);
-    const growth = tile.crop.growth >= 0.999 ? `${pct}% · Ripe` : `${pct}% grown`;
+    const growth = ripe ? `${pct}% · Ripe` : `${pct}% grown`;
+    const cultivar = ripe && tile.crop.cultivar ? CULTIVAR_CATALOG[tile.crop.cultivar] : undefined;
+    const title = cultivar ? `✦ ${cultivar.name}` : crop.name;
     const pest =
       tile.pest?.type === "crow" ? "Crow" : tile.pest?.type === "aphids" ? "Aphids" : tile.pest ? "Slugs" : "";
     const extras = [tile.crop.nibbled ? "Nibbled" : "", pest].filter(Boolean);
     return withLandNotes(
       tile,
-      withFieldPlan(tile, [`${crop.name} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "))
+      withFieldPlan(tile, [`${title} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "))
     );
   }
 
@@ -432,6 +436,20 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
       return `${name} · ${state.farmers.some((farmer) => farmer.ridingTractor) ? "In the field" : "Parked"} · Auto-used by farmers for open fields (stays outside fences)`;
     case "lantern":
       return `${name} · ${active ? "Lit" : "Unlit"} · Click to operate`;
+    case "beehive": {
+      const fill = Math.round(Math.max(0, Math.min(1, structure.honeyProgress ?? 0)) * 100);
+      if ((structure.honeyProgress ?? 0) >= 1) return `${name} · Honey ready to collect!`;
+      const variety =
+        structure.honeyVariety === "sunflower" ? "Sunflower" : structure.honeyVariety === "blossom" ? "Blossom" : "Meadow";
+      return `${name} · ${variety} Honey · ${fill}% full`;
+    }
+    case "greenhouse":
+      return `${name} · 2×2 · Frost-free warmth (+20%)`;
+    case "compost_bin": {
+      const cured = Math.round(Math.max(0, Math.min(1, structure.compostCharge ?? 0)) * 100);
+      const ready = (structure.compostCharge ?? 0) >= 0.5;
+      return `${name} · ${cured}% cured · ${ready ? "Ready to enrich soil" : "Still curing"}`;
+    }
     default:
       return `${name} · ${active ? "Tended" : "Needs a farmer"} · Click to operate`;
   }

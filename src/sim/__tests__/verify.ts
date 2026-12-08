@@ -4270,6 +4270,497 @@ test("pumping the Cedar Water Tower refills its cistern and lifts ditch water +0
   assertSane(s);
 });
 
+/* ---------------------------------------------------------------- */
+console.log("\nCozy ecology & world life");
+
+/** A clean, flower-free lab corner of the homestead (west/south of the pond). */
+function ecoLab(): FarmState {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  for (let z = 16; z <= 27; z++) for (let x = 8; x <= 17; x++) bare(s, x, z);
+  sunnyNoon(s);
+  s.clock.gustyFrost = false;
+  s.clock.drySpell = false;
+  return s;
+}
+function plantCrop(t: Tile, id: import("../../lib/types").CropId, growth = 0.2, fertility = 0.75): void {
+  t.ground = "soil";
+  t.moisture = 0.9;
+  t.fertility = fertility;
+  t.crop = { id, plantedAt: T0, growth, regrowHarvests: 0, variantSeed: 0.5, nibbled: false };
+  t.pest = null;
+}
+const clone = (s: FarmState): FarmState => JSON.parse(JSON.stringify(s));
+
+test("Cedar Apiary: bees pollinate beds within 4 tiles & lift Fine/Heirloom luck", () => {
+  const s = ecoLab();
+  const bed = getTile(s, 12, 24)!;
+  plantCrop(bed, "turnip");
+  assert.ok(!computeCropEnvironment(s, bed, T0).factors.includes("Pollinators"), "no pollinators on the bare lab bed");
+  const placed = act(s, { type: "place_machinery", x: 10, z: 20, machineryId: "beehive" });
+  assert.ok(placed.ok, placed.message);
+  const hive = getTile(s, 10, 20)!.structure!;
+  assert.equal(hive.honeyProgress, 0);
+  assert.ok(enclosureMod.SOLID_BUILDING_TYPES.has("beehive") && enclosureMod.SOLID_BUILDING_TYPES.has("greenhouse") && enclosureMod.SOLID_BUILDING_TYPES.has("compost_bin"));
+  assert.ok(computeCropEnvironment(s, bed, T0).factors.includes("Pollinators"), "beehive pollinates within 4");
+  assert.ok(engine.isNearBeehive(s, 12, 24) && !engine.isNearBeehive(s, 16, 26));
+  const lucky = { plain: 0, bees: 0 };
+  for (let i = 0; i < 400; i++) {
+    const r = (i + 0.5) / 400;
+    if (cropsMod.rollCropQuality(s, 1.2, r, false) !== "common") lucky.plain++;
+    if (cropsMod.rollCropQuality(s, 1.2, r, false, { beePollinated: true }) !== "common") lucky.bees++;
+  }
+  assert.ok(lucky.bees - lucky.plain >= 0.1 * 400, `bees lift quality ${lucky.plain} → ${lucky.bees}`);
+  // Ripening beside the hive marks the crop as pollinated.
+  bed.crop!.growth = 1;
+  cropsMod.finalizeRipeCrop(s, bed, bed.crop!, 1.2, T0);
+  assert.equal(bed.crop!.pollinated, true);
+});
+
+test("Cedar Apiary: honey fills over ~140s, detects its floral variety & is collected as cargo or stock", () => {
+  const s = ecoLab();
+  assert.ok(act(s, { type: "place_machinery", x: 10, z: 20, machineryId: "beehive" }).ok);
+  const hive = getTile(s, 10, 20)!.structure!;
+  assert.equal(act(s, { type: "collect_honey", x: 10, z: 20 }).ok, false, "not ready yet");
+  cropsMod.tickCropsAndFlora(s, 40, T0 + 40_000);
+  assert.ok(hive.honeyProgress! > 0.2 && hive.honeyProgress! < 1, `filling ${hive.honeyProgress}`);
+  assert.equal(hive.honeyVariety, "meadow");
+  plantCrop(getTile(s, 11, 21)!, "sunflower", 1);
+  cropsMod.tickCropsAndFlora(s, 120, T0 + 160_000);
+  assert.equal(hive.honeyProgress, 1);
+  assert.equal(hive.honeyVariety, "sunflower");
+  const f = s.farmers[0];
+  f.carrying = null;
+  const res = act(s, { type: "collect_honey", x: 10, z: 20, farmerId: f.id }, T0 + 160_000);
+  assert.ok(res.ok, res.message);
+  assert.match(res.message!, /^Collected (Heirloom |Fine )?Sunflower Honey!/);
+  assert.equal(hive.honeyProgress, 0);
+  const cargo = s.farmers[0].carrying;
+  assert.equal(cargo?.kind, "harvest");
+  assert.equal(cargo?.itemId, "honey");
+  assert.equal(cargo?.quantity, 1);
+  // Without a farmer the jar goes straight into the Warehouse.
+  hive.honeyProgress = 1;
+  const before = s.inventory.harvest.honey;
+  assert.ok(act(s, { type: "collect_honey", x: 10, z: 20 }, T0 + 170_000).ok);
+  assert.equal(s.inventory.harvest.honey, before + 1);
+  // Fruit-tree blossoms make Blossom honey; operating a ready hive collects it.
+  getTile(s, 11, 21)!.crop = null;
+  plantCrop(getTile(s, 12, 21)!, "apple_tree", 1);
+  hive.honeyProgress = 1;
+  const op = act(s, { type: "operate_machine", x: 10, z: 20 }, T0 + 180_000);
+  assert.match(op.message!, /Blossom Honey!/);
+  // Rich blooms + the songbird sketch favor Heirloom jars.
+  const scan = cropsMod.scanHiveBlooms(s, 10, 20);
+  const rich = { ...scan, blooms: 12 };
+  progressionMod.unlockScrapbook(s, "sketch_songbird", T0);
+  let heir = 0;
+  for (let i = 0; i < 100; i++) if (cropsMod.rollHoneyQuality(s, rich, (i + 0.5) / 100, T0) === "heirloom") heir++;
+  assert.ok(heir >= 45, `heirloom jars ${heir}`);
+});
+
+test("Glass Conservatory: frost-free, year-round Best Season warmth & vented Conservatory Warmth", () => {
+  const s = ecoLab();
+  const offSeason = catalog.CROP_IDS.find((id) => !catalog.CROP_CATALOG[id].isTree && !(catalog.CROP_CATALOG[id].bestSeasons ?? []).includes("winter"))!;
+  assert.ok(offSeason, "found a crop that dislikes winter");
+  const placed = act(s, { type: "place_machinery", x: 10, z: 18, machineryId: "greenhouse" });
+  assert.ok(placed.ok, placed.message);
+  assert.equal(getTile(s, 11, 19)!.structure?.isPart, true, "2×2 footprint");
+  const near = getTile(s, 14, 22)!;
+  const far = getTile(s, 16, 26)!;
+  plantCrop(near, offSeason);
+  plantCrop(far, offSeason);
+  assert.ok(engine.isGreenhouseWarmed(s, 14, 22) && !engine.isGreenhouseWarmed(s, 16, 26));
+  s.clock.season = "winter";
+  s.clock.gustyFrost = true;
+  const warm = computeCropEnvironment(s, near, T0).factors;
+  const cold = computeCropEnvironment(s, far, T0).factors;
+  assert.ok(warm.includes("Greenhouse Warmth") && warm.includes("Greenhouse Shelter"), warm.join(","));
+  assert.ok(!warm.includes("Winter Frost") && !warm.includes("Gusty Frost"), warm.join(","));
+  assert.ok(cold.includes("Winter Frost") && cold.includes("Gusty Frost"), cold.join(","));
+  const before = computeCropEnvironment(s, near, T0 + 1000).multiplier;
+  const op = act(s, { type: "operate_machine", x: 11, z: 19 }, T0 + 1000);
+  assert.ok(op.ok, op.message);
+  assert.equal(getTile(s, 10, 18)!.structure!.activeUntil, T0 + 1000 + 300_000);
+  const vented = computeCropEnvironment(s, near, T0 + 2000);
+  assert.ok(vented.factors.includes("Conservatory Warmth"));
+  assert.ok(Math.abs(vented.multiplier / before - 1.15) < 1e-9, `×${vented.multiplier / before}`);
+  assert.ok(!computeCropEnvironment(s, near, T0 + 400_000).factors.includes("Conservatory Warmth"), "venting wears off");
+});
+
+test("Compost Tumbler: cures over ~180s, hedge trims add +0.25, and compost enriches soil by +0.30", () => {
+  const s = ecoLab();
+  assert.ok(act(s, { type: "place_machinery", x: 12, z: 25, machineryId: "compost_bin" }).ok);
+  const bin = getTile(s, 12, 25)!.structure!;
+  assert.equal(bin.compostCharge, 0);
+  cropsMod.tickCropsAndFlora(s, 60, T0 + 60_000);
+  assert.ok(Math.abs(bin.compostCharge! - 60 / 180) < 1e-6, `curing ${bin.compostCharge}`);
+  const target = bare(s, 13, 23, "soil");
+  target.fertility = 0.4;
+  assert.equal(act(s, { type: "apply_compost", binX: 12, binZ: 25, targetX: 13, targetZ: 23 }, T0 + 60_000).ok, false, "not cured enough");
+  // Hedge clippings feed the nearest tumbler.
+  const hedge = getTile(s, 9, 26)!;
+  hedge.structure = { type: "hedgerow", placedAt: T0, variantSeed: 0.3, overgrown: true };
+  const trim = act(s, { type: "trim_hedgerow", x: 9, z: 26 }, T0 + 60_000);
+  assert.ok(trim.ok && /Compost Tumbler/.test(trim.message!), trim.message);
+  assert.ok(Math.abs(bin.compostCharge! - (60 / 180 + 0.25)) < 1e-6);
+  const res = act(s, { type: "apply_compost", binX: 12, binZ: 25, targetX: 13, targetZ: 23, farmerId: s.farmers[0].id }, T0 + 60_000);
+  assert.ok(res.ok, res.message);
+  assert.equal(res.message, "Spread Black Gold Compost onto the soil bed!");
+  assert.equal(res.sound, "plant");
+  assert.ok(Math.abs(target.fertility! - 0.7) < 1e-9, `fertility ${target.fertility}`);
+  assert.ok(Math.abs(bin.compostCharge! - (60 / 180 + 0.25 - 0.5)) < 1e-6);
+  cropsMod.tickCropsAndFlora(s, 400, T0 + 460_000);
+  assert.equal(bin.compostCharge, 1, "fully cured & clamped");
+  target.fertility = 0.85;
+  assert.ok(act(s, { type: "apply_compost", binX: 12, binZ: 25, targetX: 13, targetZ: 23 }, T0 + 460_000).ok);
+  assert.equal(target.fertility, 1, "fertility clamps at 1");
+});
+
+test("Seasonal celebrations: Day-3 signature parties & their +25% / frost-shield effects", () => {
+  // Day 3 favors each season's signature celebration.
+  for (const season of ["spring", "summer", "autumn", "winter"] as const) {
+    const sig = eventsMod.SEASON_CELEBRATIONS[season];
+    let hits = 0;
+    for (let i = 0; i < 30; i++) {
+      const n = createInitialFarmState(T0);
+      n.clock.season = season;
+      n.clock.dayInSeason = 3;
+      n.clock.timeOfDay = 0.95;
+      n.nextEventAt = T0;
+      eventsMod.tickWorldEvents(n, "sunny", 0.1, T0 + 1000 + i * 104_729);
+      if (n.activeEvent?.type === sig) hits++;
+    }
+    assert.ok(hits >= 12, `${season} → ${sig} rolled ${hits}/30`);
+  }
+  const s = ecoLab();
+  const bed = getTile(s, 12, 24)!;
+  plantCrop(bed, "turnip");
+  const base = computeCropEnvironment(s, bed, T0 + 1).multiplier;
+  eventsMod.triggerWorldEvent(s, "blossom_picnic", T0);
+  const picnic = computeCropEnvironment(s, bed, T0 + 1);
+  assert.ok(picnic.factors.includes("Blossom Picnic") && Math.abs(picnic.multiplier / base - 1.25) < 1e-9);
+  // Picnic animals beam with joy.
+  const calm = createInitialFarmState(T0);
+  for (const a of calm.animals) a.happiness = 40;
+  const party = clone(calm);
+  eventsMod.triggerWorldEvent(party, "blossom_picnic", T0);
+  runFor(calm, 5, T0, 0.5);
+  runFor(party, 5, T0, 0.5);
+  const joy = (st: FarmState) => st.animals.reduce((n, a) => n + a.happiness, 0);
+  assert.ok(joy(party) > joy(calm), `picnic happiness ${joy(party)} > ${joy(calm)}`);
+  // Firefly Concert: +25% crew XP & a mood lift.
+  const f = s.farmers[0];
+  f.leaning = "balanced";
+  f.xp = { crops: 0, herd: 0, pond: 0, artisan: 0 };
+  eventsMod.triggerWorldEvent(s, "firefly_concert", T0);
+  progressionMod.refreshCrewBuffs(s, T0 + 1);
+  progressionMod.awardXp(f, "crops", 4);
+  assert.ok(Math.abs(f.xp!.crops - 5) < 1e-9, `concert xp ${f.xp!.crops}`);
+  f.mood = 50;
+  progressionMod.tickProgression(s, 10, T0 + 10_000, 0);
+  assert.ok(f.mood! > 50.5, `concert mood ${f.mood}`);
+  // Harvest Bonfire: workshops simmer +25% faster.
+  const w = ecoLab();
+  assert.ok(act(w, { type: "place_machinery", x: 10, z: 18, machineryId: "preserves_kitchen" }).ok);
+  const kitchen = getTile(w, 10, 18)!.structure!;
+  kitchen.batchState = "processing";
+  kitchen.batchProgress = 0;
+  const lit = clone(w);
+  eventsMod.triggerWorldEvent(lit, "harvest_bonfire", T0);
+  progressionMod.tickWorkshops(w, 5, T0 + 1);
+  progressionMod.tickWorkshops(lit, 5, T0 + 1);
+  const litProgress = getTile(lit, 10, 18)!.structure!.batchProgress!;
+  assert.ok(Math.abs(litProgress / kitchen.batchProgress! - 1.25) < 1e-9, `bonfire ×${litProgress / kitchen.batchProgress!}`);
+  // Solstice Lanterns shield every field from winter & gusty frost.
+  const cold = ecoLab();
+  const far = getTile(cold, 16, 26)!;
+  plantCrop(far, "turnip");
+  cold.clock.season = "winter";
+  cold.clock.gustyFrost = true;
+  assert.ok(computeCropEnvironment(cold, far, T0 + 1).factors.includes("Winter Frost"));
+  eventsMod.triggerWorldEvent(cold, "solstice_lanterns", T0);
+  const shielded = computeCropEnvironment(cold, far, T0 + 1).factors;
+  assert.ok(shielded.includes("Solstice Lanterns") && !shielded.includes("Winter Frost") && !shielded.includes("Gusty Frost"), shielded.join(","));
+});
+
+test("Meadow wildlife: gentle spawning near habitat, Field Sketches, playful fox & slug-snacking hedgehog", () => {
+  const s = createInitialFarmState(T0);
+  sunnyNoon(s);
+  // Natural arrivals: never more than 4 critters, and first sightings unlock sketches.
+  let now = T0;
+  for (let i = 0; i < 900; i++) {
+    now += 1000;
+    engine.tickWildlife(s, 1, now);
+    assert.ok(s.wildlife!.length <= engine.MAX_WILDLIFE, "at most 4 critters");
+    for (const w of s.wildlife!) assert.ok(Number.isFinite(w.x) && Number.isFinite(w.z), "finite critter");
+  }
+  assert.ok(unlocked(s, "sketch_frog"), "frog sketched near the pond");
+  assert.ok(unlocked(s, "sketch_hedgehog"), "hedgehog sketched by the beds");
+  assert.ok(!unlocked(s, "sketch_fox"), "no fox without hedgerows");
+
+  const rng = weatherMod.createRng(7);
+  const lab = ecoLab();
+  lab.wildlife = [];
+  const frog = engine.spawnWildlife(lab, "frog", T0, rng)!;
+  assert.ok(frog, "frog spawned");
+  const ft = getTile(lab, Math.floor(frog.x), Math.floor(frog.z))!;
+  assert.ok([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => getTile(lab, ft.x + dx, ft.z + dz)?.ground === "water"), "frog on the pond bank");
+  assert.ok(unlocked(lab, "sketch_frog"));
+  assert.ok(lab.recentEvents.some((e) => /spotted a Lilypad Frog/.test(e.text)), "joyful sighting toast");
+  assert.equal(engine.spawnWildlife(lab, "fox", T0, rng), null, "fox needs hedgerows");
+  for (const t of lab.tiles) if (t.crop && catalog.CROP_CATALOG[t.crop.id].isTree) t.crop = null;
+  assert.equal(engine.spawnWildlife(lab, "songbird", T0, rng), null, "songbird needs mature fruit trees");
+  plantCrop(getTile(lab, 12, 22)!, "peach_tree", 1);
+  assert.ok(engine.spawnWildlife(lab, "songbird", T0, rng), "songbird nests in the mature peach tree");
+  // Fox by the hedgerow flees when Scout trots over.
+  getTile(lab, 12, 25)!.structure = { type: "hedgerow", placedAt: T0, variantSeed: 0.4 };
+  const fox = engine.spawnWildlife(lab, "fox", T0, rng)!;
+  assert.ok(fox && unlocked(lab, "sketch_fox"));
+  const scout = companion(lab, "Scout");
+  scout.x = fox.x + 1;
+  scout.z = fox.z;
+  engine.tickWildlife(lab, 0.1, T0 + 100);
+  assert.equal(fox.state, "flee");
+  assert.equal(fox.facing, -1, "runs away from the dog");
+  for (let i = 1; i <= 60; i++) engine.tickWildlife(lab, 0.1, T0 + 100 + i * 100);
+  assert.ok(!lab.wildlife!.includes(fox), "the fox scampered off");
+  // Hedgehog snacks on a slug while foraging.
+  lab.wildlife = [];
+  plantCrop(getTile(lab, 14, 20)!, "cabbage");
+  const hog = engine.spawnWildlife(lab, "hedgehog", T0, rng)!;
+  const bed = getTile(lab, Math.floor(hog.x), Math.floor(hog.z))!;
+  bed.pest = { type: "slugs", spawnedAt: T0, severity: 0.4 };
+  hog.state = "forage";
+  hog.stateTimer = 5;
+  const cleared = lab.stats.pestsCleared;
+  engine.tickWildlife(lab, 0.1, T0 + 200);
+  assert.equal(bed.pest, null, "slug eaten");
+  assert.equal(lab.stats.pestsCleared, cleared + 1);
+  // Field Sketch passives.
+  lab.clock.weather = "rain";
+  const fishBefore = eventsMod.eventFishGrowthMultiplier(clone(createInitialFarmState(T0)), T0);
+  assert.equal(fishBefore, 1);
+  assert.ok(Math.abs(eventsMod.eventFishGrowthMultiplier(lab, T0) - 1.05) < 1e-9, "frog sketch: +5% rain fish growth");
+});
+
+test("Hearth Kitchen: cooking consumes Warehouse ingredients, feeds the crew & buffs speed / XP / Heirloom luck", () => {
+  const s = createInitialFarmState(T0);
+  assert.deepEqual({ ...s.hearthKitchen, activeBuff: s.hearthKitchen!.activeBuff ?? null }, { standingMeal: null, activeBuff: null, mealsCooked: 0 });
+  for (const id of ["flour", "milk", "egg"] as const) {
+    s.inventory.harvest[id] = 0;
+    delete s.inventory.quality?.[id];
+  }
+  assert.equal(act(s, { type: "cook_hearth_meal", mealId: "pancakes" }).ok, false, "missing ingredients");
+  progressionMod.addToWarehouse(s, "flour", 1, "fine");
+  progressionMod.addToWarehouse(s, "flour", 1);
+  progressionMod.addToWarehouse(s, "milk", 2);
+  progressionMod.addToWarehouse(s, "egg", 2);
+  const f = s.farmers[0];
+  f.mood = 50;
+  const baseSpeed = engine.farmerWorkSpeedMultiplier(f, "crops");
+  const res = act(s, { type: "cook_hearth_meal", mealId: "pancakes" }, T0);
+  assert.ok(res.ok, res.message);
+  assert.equal(s.inventory.harvest.flour, 1);
+  assert.equal(s.inventory.quality?.flour?.fine, 1, "keeps the Fine flour, uses the common one");
+  assert.equal(s.inventory.harvest.milk, 1);
+  assert.equal(s.inventory.harvest.egg, 1);
+  assert.deepEqual(s.hearthKitchen!.activeBuff, { mealId: "pancakes", expiresAt: T0 + catalog.HEARTH_MEALS.pancakes.buffDurationMs });
+  assert.equal(s.hearthKitchen!.mealsCooked, 1);
+  assert.equal(f.mood, 66);
+  assert.equal(f.chatter, catalog.HEARTH_MEALS.pancakes.chatter);
+  assert.equal(engine.activeHearthMeal(s, T0 + 1000)?.id, "pancakes");
+  assert.equal(engine.activeHearthMeal(s, T0 + 720_001), null);
+  const buffed = engine.farmerWorkSpeedMultiplier(f, "crops");
+  assert.ok(buffed / engine.farmerWorkSpeedMultiplier(f, "crops", s, T0 + 720_001) > 1.17, `speed ${baseSpeed} → ${buffed}`);
+  assert.ok(Math.abs(engine.farmerWorkSpeedMultiplier(f, "crops", s, T0 + 1000) / engine.farmerWorkSpeedMultiplier(f, "crops", s, T0 + 720_001) - 1.18) < 1e-9);
+  f.xp = { crops: 0, herd: 0, pond: 0, artisan: 0 };
+  f.leaning = "balanced";
+  progressionMod.awardXp(f, "herd", 10);
+  assert.ok(Math.abs(f.xp!.herd - 11) < 1e-9, `meal xp ${f.xp!.herd}`);
+  // Orchard Honey Tart: +18% Heirloom luck on ripening crops.
+  progressionMod.addToWarehouse(s, "strawberry", 1);
+  progressionMod.addToWarehouse(s, "honey", 1);
+  assert.ok(act(s, { type: "cook_hearth_meal", mealId: "berry_tart" }, T0 + 2000).ok);
+  let plain = 0;
+  let tart = 0;
+  for (let i = 0; i < 200; i++) {
+    const r = (i + 0.5) / 200;
+    if (cropsMod.rollCropQuality(s, 1.2, r, false) === "heirloom") plain++;
+    if (cropsMod.rollCropQuality(s, 1.2, r, false, { nowMs: T0 + 3000 }) === "heirloom") tart++;
+  }
+  assert.ok(tart - plain >= 30, `tart heirloom ${plain} → ${tart}`);
+});
+
+test("Hearth Kitchen: the standing meal is auto-cooked once at dawn each new day", () => {
+  const s = createInitialFarmState(T0);
+  assert.equal(act(s, { type: "set_standing_meal", mealId: "pond_stew" }).ok, true);
+  assert.equal(s.hearthKitchen!.standingMeal, "pond_stew");
+  s.inventory.harvest.carp = 0;
+  s.inventory.harvest.carrot = 0;
+  s.clock.dayCount = 5;
+  s.clock.timeOfDay = 0.3;
+  progressionMod.tickHearthKitchen(s, T0);
+  assert.equal(s.hearthKitchen!.mealsCooked, 0, "no ingredients, no stew");
+  progressionMod.addToWarehouse(s, "carp", 2);
+  progressionMod.addToWarehouse(s, "carrot", 2);
+  s.clock.timeOfDay = 0.1;
+  progressionMod.tickHearthKitchen(s, T0);
+  assert.equal(s.hearthKitchen!.mealsCooked, 0, "waits for dawn");
+  s.clock.timeOfDay = 0.3;
+  progressionMod.tickHearthKitchen(s, T0 + 1000);
+  assert.equal(s.hearthKitchen!.mealsCooked, 1);
+  assert.equal(s.hearthKitchen!.lastCookedDay, 5);
+  assert.equal(s.inventory.harvest.carp, 1);
+  progressionMod.tickHearthKitchen(s, T0 + 2000);
+  assert.equal(s.hearthKitchen!.mealsCooked, 1, "once per day");
+  // The live simulation cooks it on the next morning too.
+  s.clock.dayCount = 6;
+  s.clock.timeOfDay = 0.3;
+  runFor(s, 1, T0 + 3000, 0.5);
+  assert.equal(s.hearthKitchen!.mealsCooked, 2);
+  assert.equal(s.hearthKitchen!.activeBuff?.mealId, "pond_stew");
+  assert.equal(act(s, { type: "set_standing_meal", mealId: null }).ok, true);
+  assert.equal(s.hearthKitchen!.standingMeal, null);
+});
+
+test("Rare cultivars: rich bee-pollinated beds beside a companion cross-pollinate & harvest as Heirloom", () => {
+  const s = ecoLab();
+  assert.deepEqual(s.discoveredCultivars, []);
+  assert.ok(act(s, { type: "place_machinery", x: 10, z: 20, machineryId: "beehive" }).ok);
+  const bed = getTile(s, 12, 22)!;
+  plantCrop(getTile(s, 13, 22)!, "sunflower", 1);
+  // Tired soil never cross-pollinates.
+  for (let k = 0; k < 40; k++) {
+    plantCrop(bed, "pumpkin", 1, 0.6);
+    bed.crop!.plantedAt = T0 + k * 1000;
+    cropsMod.finalizeRipeCrop(s, bed, bed.crop!, 1.2, T0);
+    assert.equal(bed.crop!.cultivar, undefined);
+  }
+  let found = false;
+  for (let k = 0; k < 60 && !found; k++) {
+    plantCrop(bed, "pumpkin", 1, 0.9);
+    bed.crop!.plantedAt = T0 + k * 1000;
+    cropsMod.finalizeRipeCrop(s, bed, bed.crop!, 1.2, T0);
+    found = bed.crop!.cultivar === "moonlit_pumpkin";
+  }
+  assert.ok(found, "a Moonlit White Pumpkin cross-pollinated");
+  assert.equal(bed.crop!.quality, "heirloom");
+  const before = s.inventory.quality?.pumpkin?.heirloom ?? 0;
+  const res = act(s, { type: "harvest", x: 12, z: 22 }, T0 + 5000);
+  assert.ok(res.ok, res.message);
+  assert.match(res.message!, /Harvested rare Moonlit White Pumpkin!/);
+  assert.deepEqual(s.discoveredCultivars, ["moonlit_pumpkin"]);
+  assert.ok(unlocked(s, "rare_cultivar"));
+  const def = catalog.CROP_CATALOG.pumpkin;
+  const gained = (s.inventory.quality?.pumpkin?.heirloom ?? 0) - before;
+  assert.ok(gained >= def.yieldMin + 1 && gained <= def.yieldMax + 1, `heirloom pumpkins +${gained}`);
+  // Chance tracks the bees & the keepsake.
+  assert.ok(Math.abs(cropsMod.CULTIVAR_BASE_CHANCE + cropsMod.CULTIVAR_BEE_BONUS + cropsMod.CULTIVAR_KEEPSAKE_BONUS - 0.38) < 1e-9);
+});
+
+test("Duck Creek Barge & Golden Valley Train: restore, arrive, fulfill bulk shipments & depart", () => {
+  const s = createInitialFarmState(T0);
+  assert.deepEqual({ ...s.transit }, { wharfRestored: false, railRestored: false, activeOrder: null, nextArrivalAt: T0 + 240_000, completedCount: 0 });
+  s.coins = 2000;
+  assert.equal(act(s, { type: "restore_transit", kind: "barge" }).ok, false, "Duck Creek still locked");
+  engine.tickSimulation(s, 0.1, T0 + 250_000);
+  assert.equal(s.transit!.activeOrder, null, "nothing arrives before restoration");
+  s.unlockedParcels.push("duck_creek");
+  const now = T0 + 300_000;
+  const res = act(s, { type: "restore_transit", kind: "barge" }, now);
+  assert.ok(res.ok, res.message);
+  assert.equal(res.sound, "expand");
+  assert.equal(s.coins, 2000 - catalog.TRANSIT_RESTORE_COST.barge.cost);
+  assert.equal(s.transit!.wharfRestored, true);
+  assert.equal(s.transit!.nextArrivalAt, now + 15_000);
+  assert.equal(act(s, { type: "restore_transit", kind: "barge" }, now).ok, false, "already restored");
+  progressionMod.tickTransit(s, now + 15_000);
+  const order = s.transit!.activeOrder!;
+  assert.ok(order, "inaugural barge arrived");
+  assert.equal(order.kind, "barge");
+  assert.deepEqual([order.x, order.z], [29, 18]);
+  assert.equal(order.departsAt, now + 15_000 + 210_000);
+  assert.ok(order.items.length >= 2 && order.items.length <= 3, `items ${order.items.length}`);
+  assert.ok(order.rewardCoins >= 240 && order.rewardCoins <= 420, `reward ${order.rewardCoins}`);
+  assert.equal(order.rewardReputation, 5);
+  assert.ok(order.rewardSeed && order.rewardSeedQty! > 0, "rare seeds aboard");
+  for (const it of order.items) s.inventory.harvest[it.itemId] = 0;
+  assert.equal(act(s, { type: "fulfill_transit_order" }, now + 20_000).ok, false, "Warehouse short");
+  for (const it of order.items) progressionMod.addToWarehouse(s, it.itemId, it.qty);
+  const coins = s.coins;
+  const rep = s.reputation ?? 0;
+  const seeds = s.inventory.seeds[order.rewardSeed!];
+  const ordersIncome = s.ledger!.seasonIncome.orders;
+  const done = act(s, { type: "fulfill_transit_order" }, now + 20_000);
+  assert.ok(done.ok, done.message);
+  assert.equal(done.sound, "coin");
+  assert.equal(s.coins, coins + order.rewardCoins);
+  assert.equal(s.reputation, rep + 5);
+  assert.equal(s.inventory.seeds[order.rewardSeed!], seeds + order.rewardSeedQty!);
+  assert.equal(s.ledger!.seasonIncome.orders, ordersIncome + order.rewardCoins);
+  for (const it of order.items) assert.equal(s.inventory.harvest[it.itemId], 0);
+  assert.equal(s.transit!.completedCount, 1);
+  assert.equal(s.transit!.activeOrder, null);
+  assert.equal(s.transit!.nextArrivalAt, now + 20_000 + 240_000);
+  assert.ok(unlocked(s, "transit_captain"));
+  // The Wharf & Rail Charter keepsake pays +10% on later shipments.
+  const dbg = act(s, { type: "spawn_transit_debug", kind: "train" }, now + 30_000);
+  assert.ok(dbg.ok, dbg.message);
+  const train = s.transit!.activeOrder!;
+  assert.deepEqual([train.kind, train.x, train.z], ["train", 20, 33]);
+  for (const it of train.items) progressionMod.addToWarehouse(s, it.itemId, it.qty);
+  const c2 = s.coins;
+  assert.ok(act(s, { type: "fulfill_transit_order" }, now + 31_000).ok);
+  assert.equal(s.coins, c2 + Math.round(train.rewardCoins * 1.1));
+  assert.equal(s.transit!.completedCount, 2);
+  // Unloaded shipments depart on schedule; the organic tick brings the next one.
+  progressionMod.spawnTransitOrder(s, "barge", now + 40_000);
+  progressionMod.tickTransit(s, now + 40_000 + 210_000);
+  assert.equal(s.transit!.activeOrder, null, "departed unloaded");
+  assert.equal(act(s, { type: "fulfill_transit_order" }, now + 260_000).ok, false);
+  const next = s.transit!.nextArrivalAt;
+  engine.tickSimulation(s, 0.1, next + 100);
+  const transitNow = (st: FarmState) => st.transit!;
+  assert.equal(transitNow(s).activeOrder?.kind, "barge", "the restored wharf welcomes the next barge");
+  assertSane(s);
+});
+
+test("ecology state upgrades older saves and round-trips through JSON", () => {
+  const s = createInitialFarmState(T0);
+  const legacy = JSON.parse(JSON.stringify(s)) as FarmState;
+  delete legacy.wildlife;
+  delete legacy.hearthKitchen;
+  delete legacy.discoveredCultivars;
+  delete legacy.transit;
+  delete (legacy.inventory.harvest as Partial<Record<string, number>>).honey;
+  delete (legacy.inventory.machinery as Partial<Record<string, number>>).beehive;
+  delete (legacy.inventory.machinery as Partial<Record<string, number>>).greenhouse;
+  delete (legacy.inventory.machinery as Partial<Record<string, number>>).compost_bin;
+  ensureFarmStateUpgraded(legacy);
+  assert.deepEqual(legacy.wildlife, []);
+  assert.equal(legacy.hearthKitchen!.standingMeal, null);
+  assert.equal(legacy.hearthKitchen!.mealsCooked, 0);
+  assert.deepEqual(legacy.discoveredCultivars, []);
+  assert.equal(legacy.transit!.wharfRestored, false);
+  assert.ok(Number.isFinite(legacy.transit!.nextArrivalAt));
+  assert.equal(legacy.inventory.harvest.honey, 0);
+  assert.equal(legacy.inventory.machinery.beehive, 0);
+  assert.equal(legacy.inventory.machinery.greenhouse, 0);
+  assert.equal(legacy.inventory.machinery.compost_bin, 0);
+  // A living ecology farm survives a JSON round-trip and keeps ticking.
+  const live = ecoLab();
+  assert.ok(act(live, { type: "place_machinery", x: 10, z: 20, machineryId: "beehive" }).ok);
+  assert.ok(act(live, { type: "place_machinery", x: 12, z: 25, machineryId: "compost_bin" }).ok);
+  assert.ok(act(live, { type: "place_machinery", x: 14, z: 18, machineryId: "greenhouse" }).ok);
+  const end = runFor(live, 20, T0, 0.5);
+  const copy = JSON.parse(JSON.stringify(live)) as FarmState;
+  assert.equal(JSON.stringify(copy), JSON.stringify(live));
+  runFor(copy, 20, end, 0.5);
+  assert.ok(getTile(copy, 10, 20)!.structure!.honeyProgress! > getTile(live, 10, 20)!.structure!.honeyProgress!);
+  assertSane(copy);
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} check(s) failed (${passed} passed):\n  - ${failures.join("\n  - ")}\n`);
   process.exit(1);
