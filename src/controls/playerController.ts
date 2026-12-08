@@ -1057,12 +1057,12 @@ function planAvailable(plan: FarmPlan, claimed: Set<string>): boolean {
   return true;
 }
 
-/** Skip blueprints the crew cannot finish yet, so a broke fence plan does not stall the farm. */
+/** Skip blueprints the crew cannot finish yet, so a broke fence or building plan does not stall the farm. */
 function planIsFunded(state: FarmState, plan: FarmPlan): boolean {
   let coinHold = 0;
   let seedHold = 0;
-  let machineHold = 0;
   let fryHold = 0;
+  const machineHoldById = new Map<MachineryId, number>();
   for (const farmer of state.farmers) {
     const task = farmer.activeTask;
     if (!task) continue;
@@ -1072,17 +1072,14 @@ function planIsFunded(state: FarmState, plan: FarmPlan): boolean {
       else if (task.kind === "ditch") coinHold += DITCH_COST;
       else if (task.kind === "hedgerow") coinHold += HEDGEROW_COST;
       else if (task.kind === "spray") coinHold += SPRAY_COST;
+      else if (task.kind === "place_machinery" && task.machineryId) {
+        const used = machineHoldById.get(task.machineryId) ?? 0;
+        const owned = state.inventory.machinery[task.machineryId] ?? 0;
+        if (used < owned) machineHoldById.set(task.machineryId, used + 1);
+        else coinHold += MACHINERY_CATALOG[task.machineryId]?.cost ?? 0;
+      }
     }
     if (plan.kind === "plant" && plan.cropId && task.kind === "plant" && task.cropId === plan.cropId) seedHold += 1;
-    if (
-      plan.kind === "place_machinery" &&
-      plan.machineryId &&
-      task.planId &&
-      task.kind === "place_machinery" &&
-      task.machineryId === plan.machineryId
-    ) {
-      machineHold += 1;
-    }
     if (plan.kind === "stock_fish" && plan.fishSpecies && task.kind === "stock_fish" && task.fishSpecies === plan.fishSpecies) {
       fryHold += 1;
     }
@@ -1098,7 +1095,11 @@ function planIsFunded(state: FarmState, plan: FarmPlan): boolean {
   }
   if (plan.kind === "place_machinery") {
     if (!plan.machineryId) return false;
-    return (state.inventory.machinery[plan.machineryId] ?? 0) > machineHold;
+    const owned = state.inventory.machinery[plan.machineryId] ?? 0;
+    const used = machineHoldById.get(plan.machineryId) ?? 0;
+    if (owned > used) return true;
+    const cost = MACHINERY_CATALOG[plan.machineryId]?.cost ?? 0;
+    return state.coins >= cost + coinHold;
   }
   if (plan.kind === "stock_fish") {
     if (!plan.fishSpecies) return false;

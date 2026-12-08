@@ -439,7 +439,7 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
 
 function ownedOrCost(state: FarmState, id: MachineryId): string {
   const owned = state.inventory.machinery[id] ?? 0;
-  if (owned > 0) return String(owned);
+  if (owned > 0) return `${owned} stored`;
   return `${MACHINERY_CATALOG[id].cost}c`;
 }
 
@@ -705,8 +705,6 @@ export function Hotbar({
   const selectedSeed = CROP_CATALOG[selectedCrop];
   const selectedFry = FISH_CATALOG[selectedFish];
   const openSupply = onOpenSupply ?? onOpenShop;
-  const openBuildings = onOpenBuildings ?? onOpenShop;
-  const openMachinery = onOpenMachinery ?? onOpenShop;
   const planCount = state.plans.length;
   const crewCount = state.farmers.length;
   const activeTool = (isVisiting ? VISITOR_TOOLS : HOME_TOOLS).find((tool) => tool.mode === toolMode);
@@ -716,10 +714,15 @@ export function Hotbar({
   const placingFootprint = placingItem
     ? (placingItem.footprint ?? getStructureFootprint(selectedMachinery))
     : null;
-  const placingTiles = placingFootprint ? placingFootprint.w * placingFootprint.h : 0;
+  const placingOwned = placingItem ? (state.inventory.machinery[placingItem.id] ?? 0) : 0;
+  const placingCostLabel = placingItem
+    ? placingOwned > 0
+      ? `${placingOwned} stored · free`
+      : `${placingItem.cost}c on build`
+    : "";
   const placingCopy =
     placingItem && placingFootprint
-      ? `${placingItem.name} · ${placingFootprint.w}×${placingFootprint.h} clear ${placingTiles === 1 ? "tile" : "tiles"}`
+      ? `${placingItem.name} · ${placingFootprint.w}×${placingFootprint.h} · ${placingCostLabel}`
       : null;
 
   return (
@@ -910,11 +913,11 @@ export function Hotbar({
       {!isVisiting && toolMode === "building" && (
         <PaletteRow>
           <PaletteLabel>Buildings</PaletteLabel>
-          <ShopChip title="Buy buildings in the Shop" onClick={openBuildings} />
           {BUILDING_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const fp = item.footprint ?? getStructureFootprint(id);
             const active = selectedMachinery === id;
+            const affordable = (state.inventory.machinery[id] ?? 0) > 0 || state.coins >= item.cost;
             return (
               <button
                 key={id}
@@ -924,7 +927,9 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "building") onToolModeChange("building");
                 }}
-                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                className={`ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium ${
+                  !affordable && !active ? "opacity-65" : ""
+                }`}
                 style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
                 <GearThumb id={id} />
@@ -940,10 +945,10 @@ export function Hotbar({
       {!isVisiting && toolMode === "machinery" && (
         <PaletteRow>
           <PaletteLabel>Machinery</PaletteLabel>
-          <ShopChip title="Buy machinery in the Shop" onClick={openMachinery} />
           {EQUIPMENT_IDS.map((id) => {
             const item = MACHINERY_CATALOG[id];
             const active = selectedMachinery === id;
+            const affordable = (state.inventory.machinery[id] ?? 0) > 0 || state.coins >= item.cost;
             return (
               <button
                 key={id}
@@ -953,7 +958,9 @@ export function Hotbar({
                   onSelectedMachineryChange(id);
                   if (toolMode !== "machinery") onToolModeChange("machinery");
                 }}
-                className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
+                className={`ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium ${
+                  !affordable && !active ? "opacity-65" : ""
+                }`}
                 style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
                 <GearThumb id={id} />

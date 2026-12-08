@@ -4,12 +4,10 @@ import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
   BABY_LABELS,
-  BUILDING_IDS,
   COMPANION_CATALOG,
   COMPANION_SPECIES_LIST,
   CROP_CATALOG,
   CROP_IDS,
-  EQUIPMENT_IDS,
   FARMER_ROSTER,
   FEED_BUNDLE_COST,
   FEED_BUNDLE_SIZE,
@@ -17,10 +15,8 @@ import {
   FISH_SPECIES_LIST,
   getNextFarmerHireCost,
   getSeasonalPriceTrend,
-  getStructureFootprint,
   HARVEST_ITEMS,
   HARVEST_ITEM_IDS,
-  MACHINERY_CATALOG,
   QUALITY_MULTIPLIER,
   MAX_FARMERS,
   PARCEL_CATALOG,
@@ -35,13 +31,11 @@ import {
   type FarmState,
   type FishSpecies,
   type HarvestItemId,
-  type MachineryId,
   type QualityTier,
   type ParcelId,
   type PlayerAction,
   type Season,
 } from "@/lib/types";
-import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
 import {
   Check,
@@ -54,7 +48,6 @@ import {
   Store,
   Tractor,
   Users,
-  Warehouse,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -66,8 +59,7 @@ const TABS: Array<{ id: ShopTab; label: string; short: string; icon: LucideIcon 
   { id: "market", label: "Market / Sell", short: "Market", icon: Store },
   { id: "seeds", label: "Seeds", short: "Seeds", icon: Sprout },
   { id: "animals", label: "Animals", short: "Animals", icon: PawPrint },
-  { id: "buildings", label: "Buildings", short: "Buildings", icon: Warehouse },
-  { id: "machinery", label: "Machinery & Pest Control", short: "Machinery", icon: Tractor },
+  { id: "machinery", label: "Tractor Gear", short: "Tractor", icon: Tractor },
   { id: "expand", label: "Expand Farm", short: "Expand", icon: MapIcon },
   { id: "farmers", label: "Farmhands", short: "Farmhands", icon: Users },
 ];
@@ -264,7 +256,7 @@ function Notice({ children }: { children: ReactNode }) {
 const grid = "grid grid-cols-1 gap-2.5 sm:grid-cols-2";
 
 export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopModalProps) {
-  const requested = initialTab ?? "market";
+  const requested: ShopTab = initialTab === "buildings" ? "machinery" : (initialTab ?? "market");
   const [tab, setTab] = useState<ShopTab>(requested);
   const [syncedRequest, setSyncedRequest] = useState(requested);
   if (requested !== syncedRequest) {
@@ -687,17 +679,12 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
             </div>
           )}
 
-          {tab === "buildings" && (
+          {(tab === "machinery" || tab === "buildings") && (
             <div className="flex flex-col gap-3">
-              <Notice>You can also build directly from the Build group in the bottom bar!</Notice>
-              <GearList ids={BUILDING_IDS} state={state} onAction={onAction} />
-            </div>
-          )}
-
-          {tab === "machinery" && (
-            <div className="flex flex-col gap-3">
+              <Notice>
+                Buildings and field machinery are placed directly from the bottom toolbar — coins are deducted when placed!
+              </Notice>
               <HitchRack state={state} onAction={onAction} />
-              <GearList ids={EQUIPMENT_IDS} state={state} onAction={onAction} />
             </div>
           )}
 
@@ -888,65 +875,6 @@ function PriceSparkline({ points }: { points: Array<{ season: Season; mult: numb
       </svg>
       <span className="text-[10px] font-semibold">{hint}</span>
     </span>
-  );
-}
-
-function GearList({
-  ids,
-  state,
-  onAction,
-}: {
-  ids: readonly MachineryId[];
-  state: FarmState;
-  onAction: (action: PlayerAction) => void;
-}) {
-  return (
-    <ul className={grid}>
-      {ids.map((id) => {
-        const item = MACHINERY_CATALOG[id];
-        const owned = state.inventory.machinery[id] ?? 0;
-        return (
-          <ShopCard
-            key={id}
-            picture={<ItemPicture preview={{ kind: "machinery", id }} alt={item.name} />}
-            title={item.name}
-            badges={
-              <>
-                {item.category === "building" && (
-                  <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ink)]">
-                    <FootprintStamp
-                      w={item.footprint?.w ?? getStructureFootprint(id).w}
-                      h={item.footprint?.h ?? getStructureFootprint(id).h}
-                      compact
-                    />
-                  </span>
-                )}
-                {id === "warehouse" ? (
-                  <span className={`${tag} ink-pill bg-[var(--wheat)] text-[var(--ink)]`}>Harvest drop-off &amp; feed hub</span>
-                ) : null}
-              </>
-            }
-            description={item.description}
-            pills={
-              <>
-                <PricePill cost={item.cost} coins={state.coins} />
-                <StatPill tone={owned > 0 ? "jade" : "neutral"}>owned {owned}</StatPill>
-              </>
-            }
-            actions={
-              <button
-                type="button"
-                className={btnWheat}
-                disabled={state.coins < item.cost}
-                onClick={() => onAction({ type: "buy_machinery", machineryId: id })}
-              >
-                Buy
-              </button>
-            }
-          />
-        );
-      })}
-    </ul>
   );
 }
 

@@ -1987,6 +1987,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
     case "add_plans": {
       let added = 0;
       let cancelled = 0;
+      let pendingCostHint: string | null = null;
       for (const raw of action.plans ?? []) {
         let x = Math.floor(raw.x);
         let z = Math.floor(raw.z);
@@ -2024,6 +2025,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           // Every footprint tile must be free now, and no other queued building may overlap it.
           if (!canPlaceStructureAt(state, x, z, raw.machineryId)) continue;
           if (plannedBuildingOverlaps(state, x, z, raw.machineryId)) continue;
+          const def = MACHINERY_CATALOG[raw.machineryId];
+          if ((state.inventory.machinery[raw.machineryId] ?? 0) <= 0 && state.coins < def.cost) {
+            pendingCostHint = `Planned ${def.name} — farmers will build it once you have ${def.cost} coins.`;
+          }
         }
         removePlansAt(state, x, z);
         const plan: FarmPlan = {
@@ -2041,6 +2046,9 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         added++;
       }
       if (added === 0 && cancelled === 0) return fail("No valid spots for those plans.");
+      if (pendingCostHint && added === 1 && cancelled === 0) {
+        return { ok: true, message: pendingCostHint, sound: "plant" };
+      }
       const parts: string[] = [];
       if (added > 0) parts.push(`Added ${added} plan${added === 1 ? "" : "s"} for your farm crew.`);
       if (cancelled > 0) parts.push(`Cancelled ${cancelled} unbuilt plan${cancelled === 1 ? "" : "s"}.`);
