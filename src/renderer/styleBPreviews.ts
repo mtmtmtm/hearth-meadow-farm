@@ -29,6 +29,9 @@ function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
     case "wool":
     case "egg":
     case "duck_egg":
+    case "goat_milk":
+    case "truffle":
+    case "goose_egg":
       return atlas.status(id);
     case "flour":
     case "jam":
@@ -36,6 +39,13 @@ function harvestSprite(atlas: StyleBAtlas, id: HarvestItemId): StyleBSprite {
     case "smoked_fish":
     case "honey":
       return atlas.artisan(id);
+    case "sweet_corn":
+    case "lavender":
+    case "blueberry":
+    case "potato":
+    case "honeydew":
+    case "cherry_tree":
+      return atlas.cropHarvest(id);
     default:
       return atlas.crop(id, 3, 0);
   }
@@ -45,7 +55,7 @@ function previewSprite(atlas: StyleBAtlas, key: ShopPreviewKey): StyleBSprite {
   let sprite: StyleBSprite;
   switch (key.kind) {
     case "crop":
-      sprite = atlas.crop(key.id, 3, 0);
+      sprite = atlas.crop(key.id, 3, 0, key.id === "blueberry" ? "autumn" : "spring");
       break;
     case "animal":
       sprite = atlas.animal(key.species, "idle", 0);

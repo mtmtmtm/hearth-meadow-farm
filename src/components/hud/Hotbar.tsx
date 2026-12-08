@@ -2,6 +2,7 @@
 
 import {
   ANIMAL_CATALOG,
+  ANIMAL_SPECIES_LIST,
   BABY_LABELS,
   BUILDING_IDS,
   CROP_CATALOG,
@@ -26,6 +27,7 @@ import {
   resolveStructureAnchor,
   WORLD_SIZE,
   type AnimalSpecies,
+  type HoneyVariety,
   type CropId,
   type FarmPlan,
   type FarmState,
@@ -66,6 +68,20 @@ const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   sheep: "Sheep",
   chicken: "Hen",
   duck: "Duck",
+  pig: "Pig",
+  goat: "Goat",
+  horse: "Horse",
+  goose: "Goose",
+};
+
+const PRODUCT_READY: Partial<Record<AnimalSpecies, string>> = {
+  sheep: "Wool Ready!",
+  cow: "Milk Ready!",
+  chicken: "Egg Ready!",
+  duck: "Duck Egg Ready!",
+  pig: "Truffle Ready!",
+  goat: "Goat Milk Ready!",
+  goose: "Goose Egg Ready!",
 };
 
 interface ToolButton {
@@ -170,7 +186,7 @@ function moistureWord(moisture: number): string {
   return "Dry";
 }
 
-const POLLINATOR_CROPS = new Set<CropId>(["sunflower", "apple_tree", "peach_tree"]);
+const POLLINATOR_CROPS = new Set<CropId>(["sunflower", "apple_tree", "peach_tree", "lavender", "cherry_tree"]);
 
 /** Lightweight crop-environment badges from the tile and its neighborhood. */
 function cropClimateBadges(state: FarmState, tile: FarmTile): string[] {
@@ -261,10 +277,47 @@ function rotationPhrase(tile: FarmTile): string | null {
   return `Rotation · Step ${index + 1} of ${length} · ${name}`;
 }
 
+function hazardPhrase(tile: FarmTile): string | null {
+  if (tile.onFire && tile.flooded) return "On Fire · Flooded";
+  if (tile.onFire) return "On Fire";
+  if (tile.flooded) return "Flooded";
+  return null;
+}
+
 function withLandNotes(tile: FarmTile, text: string): string {
-  const notes = [ditchPhrase(tile), rotationPhrase(tile)].filter((note): note is string => !!note);
+  const notes = [hazardPhrase(tile), ditchPhrase(tile), rotationPhrase(tile)].filter((note): note is string => !!note);
   if (notes.length === 0) return text;
   return `${text} · ${notes.join(" · ")}`;
+}
+
+function honeyVarietyWord(variety: HoneyVariety | undefined): string {
+  switch (variety) {
+    case "sunflower":
+      return "Sunflower";
+    case "blossom":
+      return "Blossom";
+    case "lavender":
+      return "Lavender";
+    default:
+      return "Meadow";
+  }
+}
+
+function meadowHazardLine(state: FarmState): string | null {
+  let fires = 0;
+  let floods = 0;
+  for (const tile of state.tiles) {
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (tile.onFire) fires += 1;
+    if (tile.flooded) floods += 1;
+  }
+  if (fires === 0 && floods === 0 && !state.clock.brushfire && !state.clock.flooding) return null;
+  const parts: string[] = [];
+  if (fires > 0) parts.push(fires === 1 ? "1 ember on the meadow" : `${fires} embers on the meadow`);
+  else if (state.clock.brushfire) parts.push("Brushfire weather");
+  if (floods > 0) parts.push(floods === 1 ? "1 flooded tile" : `${floods} flooded tiles`);
+  else if (state.clock.flooding) parts.push("Flood weather");
+  return parts.join(" · ");
 }
 
 function withFootprint(structure: StructureInstance, text: string): string {
@@ -300,11 +353,8 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   if (animal) {
     const pen = animal.enclosed ? "Enclosed" : animal.escaped ? "Escaped" : "Roaming";
     let status = "Content";
-    if (animal.productReady) {
-      if (animal.species === "sheep") status = "Wool Ready!";
-      else if (animal.species === "cow") status = "Milk Ready!";
-      else if (animal.species === "chicken") status = "Egg Ready!";
-      else status = `${ANIMAL_CATALOG[animal.species].productName} Ready!`;
+    if (animal.productReady && ANIMAL_CATALOG[animal.species].productId) {
+      status = PRODUCT_READY[animal.species] ?? `${ANIMAL_CATALOG[animal.species].productName ?? "Goods"} Ready!`;
     } else if (animal.escaped) status = "Slipped the pen";
     else if (animal.hunger < 28) status = "Hungry";
     return `${animal.name} (${SPECIES_SHORT[animal.species]}) · ${pen} · ${status}`;
@@ -353,7 +403,7 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
     const species =
       assigned && assigned.length > 0
         ? assigned.map((id) => SPECIES_SHORT[id]).join(", ")
-        : "Cow, Sheep, Hen, Duck";
+        : "All meadow animals";
     return withFootprint(structure, `Animal House · ${species}`);
   }
   if (structure?.type === "wild_tree") return withFootprint(structure, "Wild Tree");
@@ -439,9 +489,7 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
     case "beehive": {
       const fill = Math.round(Math.max(0, Math.min(1, structure.honeyProgress ?? 0)) * 100);
       if ((structure.honeyProgress ?? 0) >= 1) return `${name} · Honey ready to collect!`;
-      const variety =
-        structure.honeyVariety === "sunflower" ? "Sunflower" : structure.honeyVariety === "blossom" ? "Blossom" : "Meadow";
-      return `${name} · ${variety} Honey · ${fill}% full`;
+      return `${name} · ${honeyVarietyWord(structure.honeyVariety)} Honey · ${fill}% full`;
     }
     case "greenhouse":
       return `${name} · 2×2 · Frost-free warmth (+20%)`;
@@ -503,6 +551,27 @@ function CropThumb({ id }: { id: CropId }) {
         <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
       ) : (
         <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: crop.accentColor }} />
+      )}
+    </span>
+  );
+}
+
+function AnimalThumb({ species }: { species: AnimalSpecies }) {
+  const animal = ANIMAL_CATALOG[species];
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      setUrl(getStyleBPreviewUrl({ kind: "animal", species }));
+    } catch {
+      setUrl(null);
+    }
+  }, [species]);
+  return (
+    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--ink)]/20 bg-[var(--parchment)]">
+      {url ? (
+        <img src={url} alt="" width={26} height={26} draggable={false} className="h-[26px] w-[26px] object-contain" />
+      ) : (
+        <span className="h-2.5 w-2.5 rounded-full border border-[var(--ink)]" style={{ background: animal.accentColor }} />
       )}
     </span>
   );
@@ -720,6 +789,7 @@ export function Hotbar({
   }, [crewOpen]);
 
   const hoverText = hoveredTile ? describeHover(state, hoveredTile) : null;
+  const hazardLine = meadowHazardLine(state);
   const selectedSeed = CROP_CATALOG[selectedCrop];
   const selectedFry = FISH_CATALOG[selectedFish];
   const openSupply = onOpenSupply ?? onOpenShop;
@@ -802,6 +872,12 @@ export function Hotbar({
         </div>
       )}
 
+      {hazardLine && (
+        <p className="ink-panel max-w-[min(32rem,calc(100vw-1.5rem))] rounded-2xl px-3 py-1 text-center text-[11px] font-semibold text-[#8a3b32]">
+          {hazardLine}
+        </p>
+      )}
+
       {!layout.isTouch && hoverText && (
         <div className="ink-panel line-clamp-2 max-w-[min(32rem,calc(100vw-1.5rem))] rounded-2xl px-3 py-1 text-center text-[11px] leading-snug">
           {hoverText}
@@ -843,7 +919,7 @@ export function Hotbar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectedFieldCropChange?.(id)}
-                title={`${crop.description} · hold and drag a range`}
+                title={`${crop.description} · best in ${crop.bestSeasons.join(" & ")} · hold and drag a range`}
                 className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
                 style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
@@ -877,7 +953,7 @@ export function Hotbar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectedCropChange(id)}
-                title={crop.description}
+                title={`${crop.description} · best in ${crop.bestSeasons.join(" & ")}`}
                 className="ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-1.5 text-[11px] font-medium"
                 style={active ? { background: "var(--forest)", color: "var(--cream)" } : { background: "var(--cream)" }}
               >
@@ -921,6 +997,44 @@ export function Hotbar({
                 <span className="whitespace-nowrap">{fish.name}</span>
                 <CountBadge active={active}>
                   {owned} · {fish.fryCost}c
+                </CountBadge>
+              </button>
+            );
+          })}
+        </PaletteRow>
+      )}
+
+      {!isVisiting && toolMode === "herd" && (
+        <PaletteRow>
+          <PaletteLabel>Animals</PaletteLabel>
+          <ShopChip title="Buy livestock in the Shop" onClick={onOpenShop} />
+          {ANIMAL_SPECIES_LIST.map((species) => {
+            const animal = ANIMAL_CATALOG[species];
+            const owned = state.animals.filter((candidate) => candidate.species === species).length;
+            const affordable = state.coins >= animal.buyPrice;
+            const goods = animal.productName ?? "Fair landmark";
+            return (
+              <button
+                key={species}
+                type="button"
+                title={`${animal.description} · ${goods}`}
+                disabled={!affordable}
+                onClick={() =>
+                  onAction({
+                    type: "buy_animal",
+                    species,
+                    x: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.x))),
+                    z: Math.min(WORLD_SIZE - 1, Math.max(0, Math.floor(state.player.z))),
+                  })
+                }
+                className={`ink-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cream)] px-1.5 text-[11px] font-medium ${
+                  affordable ? "" : "opacity-65"
+                }`}
+              >
+                <AnimalThumb species={species} />
+                <span className="whitespace-nowrap">{animal.name}</span>
+                <CountBadge active={false}>
+                  {owned} · {animal.buyPrice}c
                 </CountBadge>
               </button>
             );

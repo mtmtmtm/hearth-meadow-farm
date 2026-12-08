@@ -2,13 +2,14 @@ import * as THREE from "three";
 import { ANIMAL_CATALOG, CROP_CATALOG, CULTIVAR_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, TRANSIT_RESTORE_COST, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
 import {
   WORLD_SIZE, getTile, resolveStructureAnchor, tileIndex,
-  type AnimalInstance, type CompanionInstance, type CropId, type FarmerWorkKind, type FarmPlan, type FarmState, type FarmTile, type FishSpecies,
+  type AnimalInstance, type AnimalSpecies, type CompanionInstance, type CropId, type FarmerWorkKind, type FarmPlan, type FarmState, type FarmTile, type FishSpecies,
   type MachineryId, type MapLensMode, type PondFishInstance, type Season, type SelectedTarget, type StructureInstance, type StructureType, type ToolMode, type TransitKind,
+  type WeatherType,
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
 import {
   FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES, WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
-  type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
+  type AnimalPose, type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
 } from "./styleBAtlas";
 
 type TilePoint = { x: number; z: number };
@@ -69,6 +70,10 @@ const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
   barn: .0145, warehouse: .020, coop: .015, fishing_booth: .0155, windmill: .025, water_tower: .027,
   greenhouse: .021, preserves_kitchen: .022, creamery: .022, smokehouse: .019, farm_stand: .016,
 };
+const ANIMAL_SCALE: Record<AnimalSpecies, number> = {
+  cow: .023, sheep: .022, chicken: .021, duck: .021, pig: .020, goat: .019, horse: .022, goose: .017,
+};
+const WIND_VECTOR = { N: [0, -1], E: [1, 0], S: [0, 1], W: [-1, 0] } as const;
 const STRUCTURE_SCALE: Partial<Record<StructureType, number>> = {
   ...BUILDING_SCALE, wild_tree: .019, rock: .018, tractor: .021, bench: .018, water_pump: .018, hedgerow: HEDGE_SCALE,
 };
@@ -91,16 +96,44 @@ const P = STYLE_B;
 function ditchSource(tile: FarmTile | null) {
   return tile?.ground === "water" || tile?.structure?.type === "water_tower";
 }
+
+function floodedBank(state: FarmState, tile: FarmTile) {
+  return DIRECTIONS.findIndex(([dx, dz]) => getTile(state, tile.x + dx, tile.z + dz)?.ground === "water");
+}
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
 const CELEBRATIONS = ["blossom_picnic", "firefly_concert", "harvest_bonfire", "solstice_lanterns"] as const;
-const VISUAL_EVENTS = ["rainbow_bloom", "butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
+const VISUAL_EVENTS = ["rainbow_bloom", "double_rainbow", "butterfly_swarm", "firefly_night", "morning_dew", ...CELEBRATIONS] as const;
 type Celebration = typeof CELEBRATIONS[number];
 const MAX_DEW_PATCHES = 72;
 const MAX_BEES = 16;
 const clamp = THREE.MathUtils.clamp;
 const lerp = THREE.MathUtils.lerp;
 const damp = THREE.MathUtils.damp;
+
+interface WeatherArt {
+  rain?: number;
+  storm?: boolean;
+  fog?: number;
+  snow?: boolean;
+  flood?: boolean;
+  warmHaze?: boolean;
+  rainbow?: boolean;
+}
+
+function weatherArt(weather: WeatherType): WeatherArt {
+  switch (weather) {
+    case "sunny":
+    case "breezy": return {};
+    case "rain": return { rain: .29 };
+    case "storm": return { rain: .29, storm: true };
+    case "fog": return { fog: 1 };
+    case "blizzard": return { snow: true, fog: .6 };
+    case "flood": return { rain: .18, flood: true, fog: .19 };
+    case "brushfire": return { warmHaze: true };
+    case "rainbow": return { rainbow: true };
+  }
+}
 
 const MEADOW_PIGMENTS: Record<Season, readonly [base: string, sun: string, hollow: string]> = {
   spring: ["#9da571", "#b9bf86", "#718456"],
@@ -169,9 +202,10 @@ function paintChatter(text: string) {
   return canvasTexture(canvas);
 }
 
-function paintRainbow() {
+function paintRainbow(secondary = false) {
   const { canvas, context: g } = makeCanvas(768, 384);
   const pigments = [P.red, P.brightRed, P.wheat, P.shoot, P.pond, "#8995a8", "#a88aa2"];
+  if (secondary) pigments.reverse();
   const rand = seededInk(851);
   for (const [i, pigment] of pigments.entries()) {
     const inset = i * 6.4;
@@ -774,16 +808,20 @@ class Terrain {
     geometry.setIndex(index);
     this.surface = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
       uniforms: {
+        ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
         uGround: { value: this.ground.texture }, uTint: { value: new THREE.Color(0xffffff) },
         uSun: { value: new THREE.Vector3(0, 1, 0) }, uRelief: { value: 0 },
       },
       vertexShader: /* glsl */`
         varying vec2 vUv;
         varying vec3 vNormal;
+        #include <fog_pars_vertex>
         void main() {
           vUv = uv;
           vNormal = normal;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
         }
       `,
       fragmentShader: /* glsl */`
@@ -793,6 +831,7 @@ class Terrain {
         uniform float uRelief;
         varying vec2 vUv;
         varying vec3 vNormal;
+        #include <fog_pars_fragment>
         void main() {
           float slope = dot(normalize(vNormal), uSun) - uSun.y;
           float highlight = max(slope, 0.0) * uRelief;
@@ -800,8 +839,10 @@ class Terrain {
           vec3 relief = 1.0 + highlight * vec3(1.17, 0.96, 0.57) - shade * vec3(1.14, 0.99, 0.82);
           gl_FragColor = vec4(texture2D(uGround, vUv).rgb * uTint * relief, 1.0);
           #include <colorspace_fragment>
+          #include <fog_fragment>
         }
       `,
+      fog: true,
     }));
     this.side = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
       map: this.paintEdges(), vertexColors: true, side: THREE.DoubleSide,
@@ -1115,15 +1156,23 @@ interface TileArt {
   pad?: FoundationArt;
   materials: THREE.Material[];
   pond?: PondArt;
+  weather?: {
+    x: number;
+    z: number;
+    phase: number;
+    flood?: { pool: ArtMesh; shimmer: ArtMesh; bank: boolean; heading: number };
+    fire?: { flame: ArtMesh; smoke: ArtMesh; embers: ArtMesh };
+  };
 }
 
 interface AnimalArt {
   figure: Figure;
-  product: ArtMesh;
+  product?: ArtMesh;
   alert: ArtMesh;
   heart: ArtMesh;
   sleep: ArtMesh;
   ripple: ArtMesh;
+  splash?: ArtMesh;
 }
 
 interface FarmerArt {
@@ -1309,6 +1358,10 @@ export class FarmScene {
   private readonly winterTint = new THREE.Color("#e3e8d4");
   private readonly tintedWeather = new THREE.Color("#8695a0");
   private readonly skyWeather = new THREE.Color("#58697a");
+  private readonly pearlHaze = new THREE.Color("#d4d6ce");
+  private readonly emberHaze = new THREE.Color("#deb58b");
+  private readonly snowTint = new THREE.Color("#b7c6cb");
+  private readonly fog = new THREE.Fog("#d4d6ce", 180, 220);
   private readonly flashColor = new THREE.Color("#f6e5ff");
   private readonly rain: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
   private readonly rainSeeds: { x: number; z: number; age: number; speed: number }[] = [];
@@ -1323,7 +1376,7 @@ export class FarmScene {
   private readonly soilTiles: TilePoint[] = [];
   private readonly waterTiles: TilePoint[] = [];
   private readonly eventAmount: Record<typeof VISUAL_EVENTS[number], number> = {
-    rainbow_bloom: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0,
+    rainbow_bloom: 0, double_rainbow: 0, butterfly_swarm: 0, firefly_night: 0, morning_dew: 0,
     blossom_picnic: 0, firefly_concert: 0, harvest_bonfire: 0, solstice_lanterns: 0,
   };
   private readonly wildlifeArt = new Map<string, { figure: Figure; x: number; z: number }>();
@@ -1384,6 +1437,11 @@ export class FarmScene {
   private targetSpan = 18;
   private rainAmount = 0;
   private stormAmount = 0;
+  private fogAmount = 0;
+  private blizzardAmount = 0;
+  private floodAmount = 0;
+  private warmHazeAmount = 0;
+  private rainbowAmount = 0;
   private nightAmount = 0;
   private elapsed = 0;
   private worldKey = "";
@@ -1404,6 +1462,7 @@ export class FarmScene {
     canvas.setAttribute("aria-hidden", "true");
     container.appendChild(canvas);
 
+    this.scene.fog = this.fog;
     this.sky = this.createSky();
     this.rainbow = this.createRainbow();
     this.terrain = new Terrain(this.scene);
@@ -1443,7 +1502,7 @@ export class FarmScene {
       if (i % 8 === 0) this.rainSplashes.push(this.effect(this.atlas.decoration("ripple"), this.overlayRoot));
     }
     const snow = this.atlas.decoration("snow");
-    for (let i = 0; i < 68; i++) {
+    for (let i = 0; i < 128; i++) {
       this.falling.push({ mesh: this.effect(snow, this.figureRoot), x: rand(), z: rand(), phase: rand(), size: .75 + rand() * .60 });
     }
     this.seedFlights("butterfly", 11, 32, 12, rand);
@@ -1564,7 +1623,10 @@ export class FarmScene {
 
   private createRainbow() {
     const material = new THREE.ShaderMaterial({
-      uniforms: { rainbow: { value: paintRainbow() }, opacity: { value: 0 }, clipDepth: { value: 0 } },
+      uniforms: {
+        rainbow: { value: paintRainbow() }, secondary: { value: paintRainbow(true) },
+        opacity: { value: 0 }, secondaryOpacity: { value: 0 }, clipDepth: { value: 0 },
+      },
       vertexShader: /* glsl */`
         uniform float clipDepth;
         varying vec2 arcUv;
@@ -1572,12 +1634,18 @@ export class FarmScene {
       `,
       fragmentShader: /* glsl */`
         uniform sampler2D rainbow;
+        uniform sampler2D secondary;
         uniform float opacity;
+        uniform float secondaryOpacity;
         varying vec2 arcUv;
         void main() {
           vec4 paint = texture2D(rainbow, vec2(arcUv.x, (arcUv.y - .50) / .50));
-          float fade = smoothstep(.52, .75, arcUv.y);
-          gl_FragColor = vec4(paint.rgb, paint.a * opacity * fade);
+          vec4 outer = texture2D(secondary, vec2(.5 + (arcUv.x - .5) / 1.15, (arcUv.y - .56) / .50));
+          float alpha = paint.a * opacity * smoothstep(.52, .75, arcUv.y);
+          float outerAlpha = outer.a * secondaryOpacity * smoothstep(.57, .78, arcUv.y);
+          outerAlpha *= smoothstep(0.0, .15, arcUv.x) * (1.0 - smoothstep(.85, 1.0, arcUv.x));
+          gl_FragColor = vec4(mix(paint.rgb, outer.rgb, outerAlpha / max(alpha + outerAlpha, .001)),
+            alpha + outerAlpha * (1.0 - alpha));
           #include <colorspace_fragment>
         }
       `,
@@ -1972,7 +2040,8 @@ export class FarmScene {
       if (!isFence(neighbor)) return "-";
       return neighbor?.structure?.type === "gate" ? "g" + gateAxis(state, x + dx, z + dz) : "f";
     }).join("") : "";
-    const seasonal = structure?.type === "wild_tree" || Boolean(crop && CROP_CATALOG[crop.id].isTree && growthStage(crop.growth) >= 2)
+    const seasonal = structure?.type === "wild_tree" || crop?.id === "blueberry" || crop?.id === "cherry_tree"
+      || Boolean(crop && CROP_CATALOG[crop.id].isTree && growthStage(crop.growth) >= 2)
       || (!crop && !structure && (tile.ground === "grass" || tile.ground === "meadow_flower"));
     return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52, seasonal && (state.clock.season ?? "spring"),
       crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed, crop?.isGiant,
@@ -1980,7 +2049,8 @@ export class FarmScene {
       structure?.type === "trough" && (structure.feedLevel ?? .5) < .25,
       structure?.type === "barn" && state.farmhouseTier, structure?.type === "farm_stand" && fairStand(state),
       structure?.type === "hedgerow" && this.hedgeLinks(state, x, z), structure?.overgrown,
-      tile.ground === "water" && Boolean(tile.fish), connections, pest?.type].join("/");
+      tile.ground === "water" && Boolean(tile.fish), connections, pest?.type,
+      tile.onFire === true, tile.flooded === true ? floodedBank(state, tile) : ""].join("/");
   }
 
   private makeRail(parent: THREE.Group, x: number, z: number, dx: number, dz: number, broken: boolean) {
@@ -2127,7 +2197,6 @@ export class FarmScene {
     const group = new THREE.Group(), animated: AnimatedFigure[] = [], figures: Figure[] = [];
     const materials: THREE.Material[] = [];
     const { crop, fish, structure, pest } = tile;
-    if (structure?.isPart === true) return { key, group, animated, figures, materials };
     const season = state.clock.season ?? "spring";
     const x = tile.x + .5, z = tile.z + .5;
     const rand = seededInk(state.seed + tileIndex(tile.x, tile.z) * 8819);
@@ -2147,6 +2216,30 @@ export class FarmScene {
       }
       return mesh;
     };
+    let weather: TileArt["weather"];
+    if (tile.flooded || tile.onFire) {
+      weather = { x, z, phase };
+      if (tile.flooded && tile.ground !== "water") {
+        const bank = floodedBank(state, tile);
+        const [dx, dz] = DIRECTIONS[bank] ?? [0, 0];
+        const pool = addEffect(this.atlas.decoration("flood_pool", bank < 0 ? Math.floor(phase) % 4 : 0), -2);
+        const shimmer = addEffect(this.atlas.decoration("fish_shimmer"), -1, true);
+        weather.flood = { pool, shimmer, bank: bank >= 0, heading: bank >= 0 ? Math.atan2(dz, dx) : 0 };
+        const width = bank >= 0 ? 1.31 : 1.06;
+        this.layFlat(pool, x + dx * .12, z + dz * .12, width, .94, .04, -weather.flood.heading);
+      }
+      if (tile.onFire) {
+        weather.fire = {
+          flame: addEffect(this.atlas.decoration("brush_flame", Math.floor(phase) % 2), 1, true),
+          smoke: addEffect(this.atlas.decoration("brush_smoke"), 2, true),
+          embers: addEffect(this.atlas.decoration("brush_embers"), 2, true),
+        };
+      }
+    }
+    if (structure?.isPart === true) {
+      if (group.children.length) this.figureRoot.add(group);
+      return { key, group, animated, figures, materials, weather };
+    }
     let pond: PondArt | undefined;
     let gate: GateArt | undefined;
     let pad: FoundationArt | undefined;
@@ -2162,9 +2255,9 @@ export class FarmScene {
       const stage = giant ? 3 : growthStage(crop.growth);
       const tree = CROP_CATALOG[crop.id].isTree === true;
       const cultivar = crop.growth >= 1 ? crop.cultivar : undefined;
-      const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed), season, cultivar);
+      const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed), season, cultivar, giant);
       const scale = (tree ? (stage === 2 ? .0165 : .020) : crop.id === "wheat" ? .0192 : .021)
-        * (giant ? 1.72 : crop.nibbled ? .87 : 1);
+        * (giant ? (crop.id === "honeydew" ? 1.23 : 1.72) : crop.nibbled ? .87 : 1);
       const figure = add(art, scale, stage >= 2 || (tree && stage === 1), x, z, 0, giant ? "giant" : "base");
       const detail = giant ? addEffect(this.atlas.decoration("machine_sparkle"), 2, true) : undefined;
       animated.push({ figure, type: giant ? "giant" : "foliage", x, z, phase, detail });
@@ -2315,7 +2408,7 @@ export class FarmScene {
     }
     if (group.children.length) this.figureRoot.add(group);
     for (const { shadow } of figures) if (shadow) materials.push(shadow.material);
-    return { key, group, animated, figures, materials, pond, gate, pad };
+    return { key, group, animated, figures, materials, pond, gate, pad, weather };
   }
 
   private removeTile({ group, materials }: TileArt) {
@@ -2347,6 +2440,8 @@ export class FarmScene {
       this.beeKey = "";
       this.clearEcologyActors();
       for (const type of VISUAL_EVENTS) this.eventAmount[type] = 0;
+      this.rainAmount = this.stormAmount = this.fogAmount = this.blizzardAmount = 0;
+      this.floodAmount = this.warmHazeAmount = this.rainbowAmount = 0;
       this.previousTiles.clear();
       this.penKey = "";
     }
@@ -2422,7 +2517,9 @@ export class FarmScene {
     for (const tile of state.tiles) {
       if (!unlocked.has(tile.parcelId)) continue;
       const { crop } = tile;
-      if (crop?.id === "sunflower" && growthStage(crop.growth) >= 2) blooms.push({ tile, height: .93 });
+      if (crop && (crop.id === "sunflower" || crop.id === "lavender") && growthStage(crop.growth) >= 2) {
+        blooms.push({ tile, height: crop.id === "lavender" ? .75 : .93 });
+      }
       else if (!crop && !tile.structure && (tile.wildflower > .49 || tile.ground === "meadow_flower") && tile.grazed <= .52) {
         wildflowers.push({ tile, height: .28 });
       }
@@ -2491,14 +2588,45 @@ export class FarmScene {
     this.penTint.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   }
 
+  private animateTileWeather(weather: NonNullable<TileArt["weather"]>, t: number, wind: number, [dx, dz]: readonly [number, number]) {
+    const { x, z, phase, flood, fire } = weather;
+    if (flood) {
+      const wave = .5 + .5 * Math.sin(t * 2.1 + phase);
+      const width = (flood.bank ? .66 : .43) + wave * .12;
+      const edge = flood.bank ? .15 : 0;
+      this.layFlat(flood.shimmer, x + Math.cos(flood.heading) * edge, z + Math.sin(flood.heading) * edge,
+        width, width * .58, .054, -flood.heading + phase * .14);
+      flood.shimmer.material.opacity = (.22 + wave * .28) * (1 - this.nightAmount * .37);
+    }
+    if (fire) {
+      const y = this.terrain.height(x, z);
+      const flicker = this.reducedMotion ? .5 : .5 + .5 * Math.sin(t * 9.8 + phase) * Math.cos(t * 4.8 + phase);
+      const age = this.reducedMotion ? .45 : (t * .56 + phase / TAU) % 1;
+      const drift = age * (.22 + wind * .53);
+      this.placeBillboard(fire.flame, x, y + .25, z, .70 + flicker * .045, .65 + flicker * .11, flicker * .12 - .06);
+      fire.flame.material.opacity = .77 + flicker * .18;
+      this.placeBillboard(fire.smoke, x + dx * drift, y + .42 + age * .78, z + dz * drift,
+        .59 + age * .86, .45 + age * .46, -.13 + age * .29);
+      fire.smoke.material.opacity = Math.sin(age * Math.PI) * (.52 - this.nightAmount * .13);
+      fire.embers.visible = !this.reducedMotion;
+      if (fire.embers.visible) {
+        this.placeBillboard(fire.embers, x + dx * drift * .35, y + .28 + age * .41,
+          z + dz * drift * .35, .58 + age * .17, .56);
+        fire.embers.material.opacity = .61 * Math.sin(age * Math.PI);
+      }
+    }
+  }
+
   private animateTiles(state: FarmState, t: number, dt: number) {
     const wind = clamp(state.clock.windStrength, 0, 1);
+    const windVector = WIND_VECTOR[state.clock.windDirection ?? "E"];
     const winter = state.clock.season === "winter";
     const now = Date.now();
     const motion = this.reducedMotion ? .35 : 1;
     const crew = state.farmers?.length ? state.farmers : [state.player];
-    for (const [index, { animated, figures, pond, gate }] of this.tileArt) {
+    for (const [index, { animated, figures, pond, gate, weather }] of this.tileArt) {
       const tile = state.tiles[index];
+      if (weather) this.animateTileWeather(weather, t, wind, windVector);
       const structure = tile?.structure;
       const active = (structure?.activeUntil ?? 0) > now;
       const gateIsCurrent = gate && structure?.type === "gate" && structure.placedAt === gate.placedAt;
@@ -2588,7 +2716,8 @@ export class FarmScene {
         } else if ((type === "lantern" || type === "warehouse") && detail && spill) {
           const warehouse = type === "warehouse";
           const pulse = Math.sin(t * 5.5 + phase);
-          const light = this.nightAmount * ((active ? 1.15 : .67) + (winter ? .32 : 0)) + (active ? .15 : 0);
+          const light = this.nightAmount * ((active ? 1.15 : .67) + (winter ? .32 : 0)) + (active ? .15 : 0)
+            + this.blizzardAmount * (warehouse ? .21 : .40);
           detail.visible = spill.visible = light > .055;
           if (detail.visible) {
             const radius = (warehouse ? .74 : active ? 1.18 : .82) + .05 * pulse;
@@ -2676,7 +2805,7 @@ export class FarmScene {
             }
           }
         } else if (type === "greenhouse" && detail && spill) {
-          const light = THREE.MathUtils.smoothstep(this.nightAmount + (winter ? .25 : 0), .035, .66);
+          const light = THREE.MathUtils.smoothstep(this.nightAmount + Math.max(winter ? .25 : 0, this.blizzardAmount * .56), .035, .66);
           this.alignBuildingLight(figure, detail);
           detail.visible = spill.visible = light > .008;
           detail.material.opacity = light * .76;
@@ -2785,16 +2914,18 @@ export class FarmScene {
 
   private makeAnimal(animal: AnimalInstance): AnimalArt {
     const art = this.atlas.animal(animal.species, "idle", tileVariant(animal.variantSeed), animal.isBaby);
-    const figure = this.makeFigure(art, animal.species === "cow" ? .023 : animal.species === "sheep" ? .022 : .021, this.figureRoot, true);
+    const figure = this.makeFigure(art, ANIMAL_SCALE[animal.species], this.figureRoot, true);
     figure.mesh.userData.animalId = animal.id;
-    const product = this.effect(this.atlas.status(ANIMAL_CATALOG[animal.species].productId), this.figureRoot);
+    const { productId, lovesWater } = ANIMAL_CATALOG[animal.species];
+    const product = productId ? this.effect(this.atlas.status(productId), this.figureRoot) : undefined;
     const alert = this.effect(this.atlas.status("alert"), this.figureRoot);
     const heart = this.effect(this.atlas.status("heart"), this.figureRoot);
     const sleep = this.effect(this.atlas.status("zzz"), this.figureRoot);
     sleep.material = sleep.material.clone();
     const ripple = this.effect(this.atlas.decoration("ripple"), this.overlayRoot);
-    for (const icon of [product, alert, heart, sleep]) icon.renderOrder = 4;
-    return { figure, product, alert, heart, sleep, ripple };
+    const splash = lovesWater ? this.effect(this.atlas.decoration("splash"), this.overlayRoot) : undefined;
+    for (const icon of [product, alert, heart, sleep]) if (icon) icon.renderOrder = 4;
+    return { figure, product, alert, heart, sleep, ripple, splash };
   }
 
   private animateAnimals(state: FarmState, t: number, carriedId: string | null) {
@@ -2808,41 +2939,54 @@ export class FarmScene {
         this.animalArt.set(animal.id, art);
       }
       const { x, z } = animal;
+      const species = animal.species;
       const y = this.terrain.height(x, z);
       const baby = animal.isBaby;
       const size = baby ? lerp(.56, .76, clamp(animal.maturity ?? 0, 0, 1)) : 1;
       const phase = t * (baby ? 11 : 8) + animal.variantSeed * TAU;
       const napping = animal.state === "napping";
       const moving = !napping && Math.hypot(animal.vx, animal.vz) > .10;
-      const swimming = animal.species === "duck" && getTile(state, clamp(Math.floor(x), 0, WORLD_SIZE - 1), clamp(Math.floor(z), 0, WORLD_SIZE - 1))?.ground === "water";
-      const pose = napping ? "nap" : moving && !swimming ? (Math.sin(phase) > 0 ? "walk1" : "walk2") : "idle";
-      this.setArt(art.figure, this.atlas.animal(animal.species, pose, tileVariant(animal.variantSeed), baby));
+      const swimming = (species === "duck" || species === "goose") && getTile(state,
+        clamp(Math.floor(x), 0, WORLD_SIZE - 1), clamp(Math.floor(z), 0, WORLD_SIZE - 1))?.ground === "water";
+      const splashing = animal.state === "splashing";
+      const prancing = animal.state === "prancing" && (species === "horse" || species === "goat");
+      const stride = Math.sin(phase);
+      let pose: AnimalPose = "idle";
+      if (napping) pose = "nap";
+      else if (species === "pig" && animal.state === "rooting" && (this.reducedMotion || stride > -.59)) pose = "rooting";
+      else if (species === "goose" && animal.state === "honking" && (this.reducedMotion || Math.sin(phase * .43) > -.34)) pose = "honking";
+      else if (splashing && (species === "goose" || species === "pig" || species === "duck")) pose = "splashing";
+      else if (prancing && (this.reducedMotion || stride > -.45)) pose = "prancing";
+      else if (moving && !swimming) pose = stride > 0 ? "walk1" : "walk2";
+      this.setArt(art.figure, this.atlas.animal(species, pose, tileVariant(animal.variantSeed), baby));
       const breath = 1 + Math.sin(t * (napping ? 2 : 3.7) + animal.variantSeed * 6) * .025;
-      const bob = moving ? Math.abs(Math.sin(phase)) * (baby ? .14 : .09) : .008 * Math.sin(phase * .4);
+      const bob = prancing ? Math.max(0, stride) ** 1.5 * (baby ? .18 : .26)
+        : moving || splashing ? Math.abs(stride) * (baby ? .14 : .09) : .008 * Math.sin(phase * .4);
       const screenDirection = animal.vx - animal.vz;
       const facing = Math.abs(screenDirection) > .045 ? Math.sign(screenDirection) : animal.facing;
       const rise = swimming ? -.074 * size + bob * .43 : bob;
-      this.placeFigure(art.figure, x, z, rise, moving ? Math.sin(phase) * .035 : 0, facing, breath, size);
+      this.placeFigure(art.figure, x, z, rise, pose === "rooting" ? -.055 : prancing ? -stride * .077
+        : moving || splashing ? stride * .035 : 0, facing, breath, size);
       art.figure.mesh.visible = animal.id !== carriedId;
       if (!art.figure.mesh.visible) {
         if (art.figure.shadow) art.figure.shadow.visible = false;
-        for (const mesh of [art.product, art.alert, art.heart, art.sleep, art.ripple]) mesh.visible = false;
+        for (const mesh of [art.product, art.alert, art.heart, art.sleep, art.ripple, art.splash]) if (mesh) mesh.visible = false;
         continue;
       }
       if (!swimming) this.updateShadow(art.figure);
       else if (art.figure.shadow) art.figure.shadow.visible = false;
       const iconY = y + art.figure.mesh.scale.y * (napping ? .55 : .76) + .18 + rise;
       const idleBob = .07 * Math.sin(t * 3.3 + animal.variantSeed * 9);
-      art.product.visible = animal.productReady;
+      if (art.product) art.product.visible = animal.productReady;
       art.alert.visible = animal.escaped;
       art.sleep.visible = napping && !art.alert.visible;
       const recentPet = animal.lastPetAt > 0 && now - animal.lastPetAt < 4500;
       const happy = animal.happiness >= 95 && (t + animal.variantSeed * 20) % 12 < 2.5;
       art.heart.visible = recentPet || happy;
-      art.ripple.visible = swimming;
-      if (art.product.visible) this.placeBillboard(art.product, x, iconY + idleBob, z, .38, .35);
-      if (art.alert.visible) this.placeBillboard(art.alert, x + (animal.productReady ? .34 : 0), iconY + .11 + idleBob, z - .07, .46, .42);
-      if (art.heart.visible) this.placeBillboard(art.heart, x - .16, iconY + (animal.productReady ? .32 : .13) + idleBob, z + .08, .33, .32, -.12);
+      art.ripple.visible = swimming || splashing;
+      if (art.product?.visible) this.placeBillboard(art.product, x, iconY + idleBob, z, .38, .35);
+      if (art.alert.visible) this.placeBillboard(art.alert, x + (art.product?.visible ? .34 : 0), iconY + .11 + idleBob, z - .07, .46, .42);
+      if (art.heart.visible) this.placeBillboard(art.heart, x - .16, iconY + (art.product?.visible ? .32 : .13) + idleBob, z + .08, .33, .32, -.12);
       if (art.sleep.visible) {
         const drift = this.reducedMotion ? .32 : (t * .29 + animal.variantSeed) % 1;
         const headOffset = art.figure.mesh.scale.x * (animal.species === "cow" || animal.species === "sheep" ? .30 : .21);
@@ -2854,15 +2998,23 @@ export class FarmScene {
         art.sleep.material.opacity = .94 * THREE.MathUtils.smoothstep(drift, 0, .16)
           * (1 - THREE.MathUtils.smoothstep(drift, .58, 1));
       }
-      if (swimming) {
+      if (art.ripple.visible) {
         const radius = size * (.8 + .14 * Math.sin(t * 4 + animal.variantSeed));
         this.layFlat(art.ripple, x, z, radius, radius, .045, t * .65);
+      }
+      if (art.splash) {
+        art.splash.visible = splashing && (this.reducedMotion || stride > -.34);
+        if (art.splash.visible) {
+          const spread = .8 + Math.max(0, stride) * .25;
+          this.placeBillboard(art.splash, x, y + .095 + bob * .45, z, size * spread, size * .62, stride * .11);
+          art.splash.position.addScaledVector(this.cameraToward, .17);
+        }
       }
     }
     for (const [id, art] of this.animalArt) {
       if (present.has(id)) continue;
       this.removeFigure(art.figure);
-      for (const mesh of [art.product, art.alert, art.heart, art.sleep, art.ripple]) mesh.removeFromParent();
+      for (const mesh of [art.product, art.alert, art.heart, art.sleep, art.ripple, art.splash]) mesh?.removeFromParent();
       art.sleep.material.dispose();
       this.animalArt.delete(id);
     }
@@ -3168,30 +3320,43 @@ export class FarmScene {
     const index = LIGHT.findIndex(frame => frame.at > time);
     const first = LIGHT[index - 1], next = LIGHT[index];
     const fraction = THREE.MathUtils.smoothstep(time, first.at, next.at);
-    const rain = clock.weather === "rain" || clock.weather === "storm";
+    const weather = weatherArt(clock.weather);
     const blendTime = this.elapsed === 0 ? 1 : dt;
-    this.rainAmount = damp(this.rainAmount, rain ? Math.max(.29, clock.rainIntensity) : 0, 2.9, blendTime);
-    this.stormAmount = damp(this.stormAmount, clock.weather === "storm" ? 1 : 0, 2.7, blendTime);
+    this.rainAmount = damp(this.rainAmount, weather.rain ? Math.max(weather.rain, clock.rainIntensity) : 0, 2.9, blendTime);
+    this.stormAmount = damp(this.stormAmount, Number(Boolean(weather.storm)), 2.7, blendTime);
+    this.fogAmount = damp(this.fogAmount, weather.fog ?? 0, 1.65, blendTime);
+    this.blizzardAmount = damp(this.blizzardAmount, Number(Boolean(weather.snow)), 2.1, blendTime);
+    this.floodAmount = damp(this.floodAmount, Number(Boolean(weather.flood || clock.flooding)), 1.45, blendTime);
+    this.warmHazeAmount = damp(this.warmHazeAmount, Number(Boolean(weather.warmHaze || clock.brushfire)), 1.65, blendTime);
+    this.rainbowAmount = damp(this.rainbowAmount, Number(Boolean(weather.rainbow)), 1.45, blendTime);
     const strength = clamp(this.rainAmount * .53 + this.stormAmount * .17, 0, 1);
     this.nightAmount = damp(this.nightAmount, lerp(first.night, next.night, fraction), 3.8, blendTime);
     const simulatedFlash = ((t + state.seed * .17) % 19 + 19) % 19;
-    const pulse = !this.reducedMotion && clock.weather === "storm"
+    const pulse = !this.reducedMotion && weather.storm
       ? Math.max(clock.lightningFlash || 0, .24 * Math.exp(-17 * simulatedFlash)) * .46 : 0;
 
     const uniforms = this.sky.material.uniforms;
     uniforms.top.value.copy(first.sky).lerp(next.sky, fraction).lerp(this.skyWeather, strength).lerp(this.flashColor, pulse);
     uniforms.horizon.value.copy(first.horizon).lerp(next.horizon, fraction).lerp(this.skyWeather, strength * .8).lerp(this.flashColor, pulse);
-    uniforms.stars.value = this.nightAmount * (1 - Math.min(1, this.rainAmount + this.stormAmount));
+    uniforms.top.value.lerp(this.snowTint, this.blizzardAmount * .39).lerp(this.emberHaze, this.warmHazeAmount * .13);
+    uniforms.horizon.value.lerp(this.pearlHaze, this.fogAmount * (.72 - .28 * this.nightAmount))
+      .lerp(this.emberHaze, this.warmHazeAmount * .23);
+    uniforms.stars.value = this.nightAmount * (1 - Math.min(1, this.rainAmount + this.stormAmount + this.fogAmount));
     uniforms.aspect.value = this.width / this.height;
+    this.fog.color.copy(uniforms.horizon.value);
+    this.fog.near = DIAGONAL.length() + this.span * lerp(3.8, -.13, this.fogAmount);
+    this.fog.far = this.fog.near + this.span * lerp(2.6, .72, this.fogAmount);
     this.tint.copy(first.tint).lerp(next.tint, fraction);
     if (clock.season === "winter") this.tint.lerp(this.winterTint, .28 * (1 - this.nightAmount));
-    this.tint.lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse);
+    this.tint.lerp(this.tintedWeather, strength).lerp(this.flashColor, pulse)
+      .lerp(this.snowTint, this.blizzardAmount * .27).lerp(this.emberHaze, this.warmHazeAmount * .10);
     for (const material of this.solidMaterials.values()) material.color.copy(this.tint);
     for (const { pad } of this.tileArt.values()) pad?.material.color.copy(this.tint);
     const arcIndex = SUN_ARC.findIndex(frame => frame.at > time);
     const before = SUN_ARC[arcIndex - 1], after = SUN_ARC[arcIndex];
     const arc = THREE.MathUtils.smoothstep(time, before.at, after.at);
-    const cloud = clamp(Math.sqrt(this.rainAmount) * 1.03 + this.stormAmount * .50, 0, 1);
+    const cloud = clamp(Math.sqrt(this.rainAmount) * 1.03 + this.stormAmount * .50 + this.fogAmount * .65
+      + this.blizzardAmount * .32, 0, 1);
     const bearing = lerp(before.bearing, after.bearing, arc);
     const length = lerp(before.length, after.length, arc);
     this.projection.set(Math.cos(bearing) * length, Math.sin(bearing) * length);
@@ -3472,13 +3637,15 @@ export class FarmScene {
       this.eventAmount[type] = damp(this.eventAmount[type], Number(active), active ? 1.8 : 1.35, dt);
     }
     this.animateCelebrations(state, t);
-    const { rainbow_bloom, morning_dew } = this.eventAmount;
-    this.rainbow.visible = rainbow_bloom > .008;
+    const { rainbow_bloom, double_rainbow, morning_dew } = this.eventAmount;
+    const rainbow = Math.max(rainbow_bloom, double_rainbow, this.rainbowAmount);
+    this.rainbow.visible = rainbow > .008;
     if (this.rainbow.visible) {
       const { near, far } = this.camera;
       const distance = DIAGONAL.length() + this.span * .39;
       this.rainbow.material.uniforms.clipDepth.value = 2 * (distance - near) / (far - near) - 1;
-      this.rainbow.material.uniforms.opacity.value = rainbow_bloom * (.83 - .20 * this.nightAmount);
+      this.rainbow.material.uniforms.opacity.value = rainbow * (.83 - .20 * this.nightAmount);
+      this.rainbow.material.uniforms.secondaryOpacity.value = double_rainbow * (.48 - .13 * this.nightAmount);
     }
 
     const count = morning_dew > .008 ? Math.min(this.soilTiles.length, MAX_DEW_PATCHES) : 0;
@@ -3542,7 +3709,8 @@ export class FarmScene {
     ripple.opacity = .56 + .2 * this.rainAmount - this.nightAmount * .19;
     for (const { mesh, x, z, phase, narrow } of this.pondRipples) {
       const wave = .5 + .5 * Math.sin(t * 1.8 + phase);
-      const size = narrow ? .10 + wave * .064 : .32 + wave * .36;
+      const swell = narrow ? 0 : this.floodAmount * (.18 + wave * .12);
+      const size = narrow ? .10 + wave * .064 : .32 + wave * .36 + swell;
       this.layFlat(mesh, x + (narrow ? .011 : .035) * Math.sin(t + phase), z, size, .58 * size,
         narrow ? .018 : .036, .25 * Math.sin(phase));
     }
@@ -3589,35 +3757,43 @@ export class FarmScene {
 
   private animateSeason(state: FarmState, t: number) {
     const season = state.clock.season ?? "spring";
-    const winter = season === "winter";
+    const blowingSnow = this.blizzardAmount > .035;
+    const winter = season === "winter" || blowingSnow;
     const wind = clamp(state.clock.windStrength, 0, 1);
+    const [windX, windZ] = WIND_VECTOR[state.clock.windDirection ?? "E"];
     const time = state.clock.timeOfDay;
-    const count = season === "summer" || this.reducedMotion ? 0
-      : winter ? Math.round(48 + this.rainAmount * 20) : this.rainAmount > .5 ? 0 : season === "spring" ? 30 : 42;
-    if (count && season !== "summer") {
-      const art = SEASONAL_FLAKES[season];
+    const count = this.reducedMotion ? 0 : winter
+      ? Math.round(48 + Math.max(this.rainAmount * 20, this.blizzardAmount * 80))
+      : season === "summer" || this.rainAmount > .5 ? 0 : season === "spring" ? 30 : 42;
+    if (count) {
+      const art = winter ? "snow" : SEASONAL_FLAKES[season === "summer" ? "spring" : season];
       const span = clamp(this.span * 1.42, 14, WORLD_SIZE + 4);
       const spanX = this.center.x - span / 2, spanZ = this.center.z - span / 2;
       for (const [i, { mesh, x, z, phase, size }] of this.falling.entries()) {
         mesh.visible = i < count;
         if (!mesh.visible) continue;
-        const rate = (winter ? .20 : season === "spring" ? .105 : .17) * size;
+        const wisp = blowingSnow && i >= 18 && i % 6 === 0;
+        const rate = (winter ? .20 + this.blizzardAmount * (wisp ? .35 : .24) : season === "spring" ? .105 : .17) * size;
         const age = (phase + t * rate) % 1;
-        const sway = Math.sin(t * 1.32 + phase * TAU) * (winter ? .32 : .57);
+        const curl = t * (1.32 + this.blizzardAmount * 2.3) + phase * TAU + age * this.blizzardAmount * 3;
+        const sway = Math.sin(curl) * (winter ? .32 : .57);
         const drift = (1.14 + wind * 2.7) * age;
-        const px = spanX + x * span + drift + sway;
-        const pz = spanZ + z * span - drift * .32 + sway * .27;
+        const gust = age * this.blizzardAmount * (4.4 + wind * 3.4);
+        const swirl = Math.cos(curl) * this.blizzardAmount * .72;
+        const px = spanX + x * span + drift + sway + gust * windX - swirl * windZ;
+        const pz = spanZ + z * span - drift * .32 + sway * .27 + gust * windZ + swirl * windX;
         if (px < 0 || pz < 0 || px >= WORLD_SIZE || pz >= WORLD_SIZE) {
           mesh.visible = false;
           continue;
         }
-        const sprite = this.atlas.decoration(art, season === "autumn" ? i % 2 : 0);
+        const sprite = this.atlas.decoration(wisp ? "snow_wisp" : art, !winter && season === "autumn" ? i % 2 : 0);
         mesh.material = this.effectMaterial(sprite);
-        mesh.material.opacity = winter ? .84 - this.nightAmount * .20 : (.82 - this.rainAmount * .47) * (1 - this.nightAmount * .44);
-        const height = (1 - age) * (winter ? 5.6 : 3.5);
-        const width = size * (winter ? .19 : season === "spring" ? .23 : .28);
-        this.placeBillboard(mesh, px, this.terrain.height(px, pz) + .12 + height, pz, width, width,
-          phase * TAU + t * (winter ? .28 : .8));
+        mesh.material.opacity = wisp ? this.blizzardAmount * (.76 - this.nightAmount * .18)
+          : winter ? .84 - this.nightAmount * .20 : (.82 - this.rainAmount * .47) * (1 - this.nightAmount * .44);
+        const height = (1 - age) * (winter ? 5.6 + this.blizzardAmount * 1.2 : 3.5);
+        const width = size * (wisp ? 2.05 : winter ? .19 + this.blizzardAmount * .07 : season === "spring" ? .23 : .28);
+        this.placeBillboard(mesh, px, this.terrain.height(px, pz) + .12 + height, pz, width, wisp ? width * .65 : width,
+          wisp ? (windX - windZ) * -.19 + sway * .31 : phase * TAU + t * (winter ? .28 : .8));
       }
     } else {
       for (const { mesh } of this.falling) mesh.visible = false;
@@ -3625,21 +3801,26 @@ export class FarmScene {
 
     const dawn = season === "spring" && time < .34
       ? THREE.MathUtils.smoothstep(time, .185, .244) * (1 - THREE.MathUtils.smoothstep(time, .274, .34)) : 0;
-    const mist = dawn * (1 - .54 * this.rainAmount);
+    const fog = this.fogAmount;
+    const mist = Math.max(fog, dawn * (1 - .54 * this.rainAmount));
+    const haze = this.atlas.decoration(fog > .06 ? "fog_haze" : "frost_haze");
     for (const { mesh, tile } of this.frostPatches) {
       mesh.visible = mist > .008;
       if (!mesh.visible) continue;
       const phase = tile.x * .57 + tile.z * 1.69;
-      const drift = .27 * Math.sin(t * .47 + phase);
+      const drift = (.27 + fog * .39) * Math.sin(t * .47 + phase);
       const x = tile.x + .5 + drift, z = tile.z + .5 - drift * .32;
-      mesh.material.opacity = mist * .66;
-      this.placeBillboard(mesh, x, this.terrain.height(x, z) + .21, z, 3.9 + Math.sin(phase) * .85, 1.18);
+      mesh.material = this.effectMaterial(haze);
+      mesh.material.opacity = mist * (.66 - this.blizzardAmount * .13);
+      this.placeBillboard(mesh, x, this.terrain.height(x, z) + .21 + fog * .17, z,
+        3.9 + fog * 2.3 + Math.sin(phase) * .85, 1.18 + fog * .76);
     }
   }
 
   private animateBees(state: FarmState, t: number) {
     const time = state.clock.timeOfDay;
     const count = !this.reducedMotion && time >= .32 && time < .74 && this.rainAmount < .18 && this.nightAmount < .22
+      && this.blizzardAmount < .15 && this.fogAmount < .65
       ? this.beeRoutes.length : 0;
     for (let i = 0; i < count; i++) {
       const { bloom, target, phase, bloomHeight, targetHeight } = this.beeRoutes[i];
@@ -4459,6 +4640,7 @@ export class FarmScene {
     this.sky.geometry.dispose();
     this.sky.material.dispose();
     this.rainbow.material.uniforms.rainbow.value.dispose();
+    this.rainbow.material.uniforms.secondary.value.dispose();
     this.rainbow.geometry.dispose();
     this.rainbow.material.dispose();
     this.penTint.geometry.dispose();

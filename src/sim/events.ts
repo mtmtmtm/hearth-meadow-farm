@@ -19,6 +19,20 @@ export const NATURAL_EVENT_MAX_DT = 10;
 export const RAINBOW_CROP_GROWTH = 1.4;
 /** Sunbreak Rainbow: +40% pond-fish growth. */
 export const RAINBOW_FISH_GROWTH = 1.4;
+/** Double Rainbow (brighter than the Sunbreak Rainbow): +60% crop & pond-fish growth. */
+export const DOUBLE_RAINBOW_CROP_GROWTH = 1.6;
+export const DOUBLE_RAINBOW_FISH_GROWTH = 1.6;
+/** Rainbow sky (weather) gently boosts pond fish too. */
+export const RAINBOW_SKY_FISH_GROWTH = 1.2;
+/** Chance a fresh rainbow sky doubles into a Double Rainbow (always after a flood). */
+export const DOUBLE_RAINBOW_CHANCE = 0.35;
+/** Chance the last receding flood puddle is crowned by a Double Rainbow. */
+export const FLOOD_RECEDE_DOUBLE_RAINBOW_CHANCE = 0.5;
+
+/** Is any rainbow (Sunbreak or Double) brightening the meadow? */
+export function isRainbowEventActive(state: FarmState, nowMs?: number): boolean {
+  return isWorldEventActive(state, "rainbow_bloom", nowMs) || isWorldEventActive(state, "double_rainbow", nowMs);
+}
 /** Golden Butterfly Drift: +30% pollinated crop growth. */
 export const BUTTERFLY_CROP_GROWTH = 1.3;
 /** Harvest Market Festival: +35% sell price. */
@@ -60,7 +74,8 @@ export function eventSellMultiplier(state: FarmState, nowMs?: number): number {
 
 /** Pond-fish growth multiplier from world events (Sunbreak Rainbow = +40%). */
 export function eventFishGrowthMultiplier(state: FarmState, nowMs?: number): number {
-  let m = isWorldEventActive(state, "rainbow_bloom", nowMs) ? RAINBOW_FISH_GROWTH : 1;
+  let m = isWorldEventActive(state, "rainbow_bloom", nowMs) ? RAINBOW_FISH_GROWTH : isWorldEventActive(state, "double_rainbow", nowMs) ? DOUBLE_RAINBOW_FISH_GROWTH : 1;
+  if (state.clock?.weather === "rainbow") m *= RAINBOW_SKY_FISH_GROWTH;
   if (state.clock && isRainy(state.clock.weather) && hasScrapbook(state, "sketch_frog")) m *= FROG_SKETCH_RAIN_FISH;
   return m;
 }
@@ -164,7 +179,13 @@ function pickContextualEvent(state: FarmState, rng: () => number): FarmEventType
  * Expire finished events, paint rainbows when the rain breaks, and roll a
  * fitting cozy event once the quiet gap has passed.
  */
-export function tickWorldEvents(state: FarmState, prevWeather: WeatherType, dtSeconds: number, nowMs: number): void {
+export function tickWorldEvents(
+  state: FarmState,
+  prevWeather: WeatherType,
+  dtSeconds: number,
+  nowMs: number,
+  hazards?: { floodReceded?: boolean }
+): void {
   const rng = createRng(hash32(state.seed ?? 0, Math.floor(nowMs), 0xe7e7));
 
   if (state.activeEvent && nowMs >= state.activeEvent.endsAt) {
@@ -176,10 +197,22 @@ export function tickWorldEvents(state: FarmState, prevWeather: WeatherType, dtSe
     state.nextEventAt = nowMs + rollGap(rng);
   }
 
-  // Sunbreak Rainbow right as the rain clears.
   const weather = state.clock.weather;
-  const rainBroke = (prevWeather === "rain" || prevWeather === "storm") && weather === "sunny";
-  if (rainBroke && state.activeEvent?.type !== "rainbow_bloom") {
+  const rainbowActive = isRainbowEventActive(state, nowMs);
+  // A rainbow sky arrives: sometimes (always after a flood) it doubles up.
+  if (weather === "rainbow" && prevWeather !== "rainbow" && state.activeEvent?.type !== "double_rainbow") {
+    const doubled = prevWeather === "flood" || rng() < DOUBLE_RAINBOW_CHANCE;
+    triggerWorldEvent(state, doubled ? "double_rainbow" : "rainbow_bloom", nowMs);
+    return;
+  }
+  // The last flood puddle soaks away under a shimmering Double Rainbow.
+  if (hazards?.floodReceded && !rainbowActive && rng() < FLOOD_RECEDE_DOUBLE_RAINBOW_CHANCE) {
+    triggerWorldEvent(state, "double_rainbow", nowMs);
+    return;
+  }
+  // Sunbreak Rainbow right as the rain clears.
+  const rainBroke = (prevWeather === "rain" || prevWeather === "storm" || prevWeather === "flood") && weather === "sunny";
+  if (rainBroke && !rainbowActive) {
     if (rng() < RAINBOW_CHANCE) {
       triggerWorldEvent(state, "rainbow_bloom", nowMs);
       return;

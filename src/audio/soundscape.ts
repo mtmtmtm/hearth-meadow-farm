@@ -60,6 +60,7 @@ export class FarmSoundscape {
   private nextCricket = 0;
   private nextThunder = 0;
   private nextDrip = 0;
+  private nextHazard = 0;
   private festiveUntil = 0;
   private nextFestiveChime = 0;
   private lastWeather: WeatherType | null = null;
@@ -150,6 +151,26 @@ export class FarmSoundscape {
       case "duck":
         this.tone(520, 0.12, "triangle", 0.03, 0, 300);
         this.tone(480, 0.1, "sine", 0.02, 0.13, 280);
+        break;
+      case "pig":
+        this.tone(146, 0.18, "triangle", 0.04, 0, 98);
+        this.tone(118, 0.22, "sine", 0.028, 0.12, 80);
+        this.noiseBurst(0.08, 220, 0.02, "lowpass", 0.06);
+        break;
+      case "goat":
+        this.tone(392, 0.1, "triangle", 0.032, 0, 520);
+        this.tone(466, 0.14, "sine", 0.022, 0.09, 340);
+        this.tone(330, 0.12, "triangle", 0.018, 0.2, 240);
+        break;
+      case "horse":
+        this.tone(196, 0.16, "sine", 0.03, 0, 150);
+        this.tone(247, 0.2, "triangle", 0.02, 0.14, 180);
+        this.noiseBurst(0.06, 480, 0.012, "bandpass", 0.08);
+        break;
+      case "goose":
+        this.tone(523, 0.12, "triangle", 0.036, 0, 360);
+        this.tone(392, 0.16, "sine", 0.024, 0.1, 280);
+        this.tone(494, 0.08, "triangle", 0.016, 0.22);
         break;
       case "dog":
         this.tone(310, 0.11, "triangle", 0.04, 0, 148);
@@ -302,9 +323,23 @@ export class FarmSoundscape {
     const day = dayAmount(timeOfDay);
     const storm = weather === "storm";
     const raining = weather === "rain" || storm;
-    const breeze =
-      0.012 + wind * 0.038 + (storm ? 0.018 : weather === "breezy" ? 0.012 : 0);
-    const rain = storm ? 0.04 : weather === "rain" ? 0.026 : 0;
+    const fog = weather === "fog";
+    const blizzard = weather === "blizzard";
+    const flood = weather === "flood";
+    const brushfire = weather === "brushfire";
+    const rainbow = weather === "rainbow";
+    const breeze = fog
+      ? 0.01
+      : blizzard
+        ? 0.062
+        : brushfire
+          ? 0.02
+          : flood
+            ? 0.016
+            : rainbow
+              ? 0.014
+              : 0.012 + wind * 0.038 + (storm ? 0.018 : weather === "breezy" ? 0.012 : 0);
+    const rain = storm ? 0.04 : weather === "rain" ? 0.026 : flood ? 0.032 : blizzard ? 0.014 : 0;
     const now = ctx.currentTime;
     breezeGain.gain.setTargetAtTime(this.muted ? 0 : Math.min(0.07, breeze), now, 0.45);
     rainGain.gain.setTargetAtTime(this.muted ? 0 : rain, now, 0.4);
@@ -317,22 +352,43 @@ export class FarmSoundscape {
       this.scheduled = true;
     }
     if (storm && this.lastWeather !== "storm") this.nextThunder = Math.min(this.nextThunder, now + 2.2);
+    if (this.lastWeather !== weather) this.nextHazard = Math.min(this.nextHazard, now + 0.35);
     this.lastWeather = weather;
 
     if (!this.canPlay()) return;
 
-    if (day > 0.35 && now >= this.nextBird) {
+    const hushBirds = fog || blizzard || brushfire;
+    if (!hushBirds && day > 0.35 && now >= this.nextBird) {
       this.chirp(0.02 + day * 0.012);
-      const gap = storm ? 10 : weather === "rain" ? 6.5 : 3.4;
+      const gap = storm ? 10 : weather === "rain" ? 6.5 : rainbow ? 4.2 : 3.4;
       this.nextBird = now + gap + Math.random() * 5;
     }
     if (day < 0.55 && now >= this.nextCricket) {
       this.cricket((1 - day) * 0.012);
       this.nextCricket = now + 1.1 + Math.random() * 2.4;
     }
-    if (raining && now >= this.nextDrip) {
-      this.tone(860 + Math.random() * 520, 0.035, "sine", storm ? 0.012 : 0.008);
-      this.nextDrip = now + (storm ? 0.08 : 0.16) + Math.random() * 0.22;
+    const wet = raining || flood || blizzard;
+    if (wet && now >= this.nextDrip) {
+      this.tone(860 + Math.random() * 520, 0.035, "sine", storm || blizzard ? 0.012 : 0.008);
+      this.nextDrip = now + (storm ? 0.08 : flood ? 0.22 : 0.16) + Math.random() * 0.22;
+    }
+    if ((fog || blizzard || flood || brushfire || rainbow) && now >= this.nextHazard) {
+      if (fog) this.tone(210, 0.9, "sine", 0.006, 0, 140);
+      if (blizzard) {
+        this.tone(1480, 0.16, "sine", 0.008, 0, 980);
+        this.noiseBurst(0.35, 2600, 0.01, "highpass");
+      }
+      if (flood) this.tone(168, 0.55, "sine", 0.012, 0, 90);
+      if (brushfire) {
+        this.noiseBurst(0.16, 880, 0.018, "bandpass");
+        this.tone(92, 0.12, "triangle", 0.014);
+      }
+      if (rainbow) {
+        this.tone(523.25, 0.36, "sine", 0.008);
+        this.tone(659.25, 0.28, "triangle", 0.006, 0.12);
+      }
+      const gap = brushfire ? 0.85 : blizzard ? 2.4 : rainbow ? 5.5 : fog ? 7 : 3.2;
+      this.nextHazard = now + gap + Math.random() * 2.4;
     }
     if (storm && now >= this.nextThunder) {
       this.tone(54, 1.5, "sine", 0.03, 0, 34);

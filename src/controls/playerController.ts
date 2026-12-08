@@ -3,6 +3,7 @@ import { farmerWorkSpeedMultiplier } from "@/sim/engine";
 import {
   ARTISAN_RECIPES,
   BUILDING_IDS,
+  ANIMAL_CATALOG,
   CROP_CATALOG,
   CROP_IDS,
   DITCH_COST,
@@ -299,6 +300,208 @@ function targetsWater(state: FarmState, task: QueuedTask): boolean {
   return false;
 }
 
+interface DouseSource {
+  kind: "pond" | "ditch" | "tower";
+  x: number;
+  z: number;
+}
+
+/** Water the bucket brigade is drawing from, keyed by chore id. Not a tile claim. */
+const douseSourceByTask = new Map<string, DouseSource>();
+const douseBucketReady = new Set<string>();
+
+function forgetDouse(farmerId: string, taskId: string): void {
+  douseSourceByTask.delete(taskId);
+  douseBucketReady.delete(`${farmerId}:${taskId}`);
+}
+
+function hasDouseBucket(farmerId: string, taskId: string): boolean {
+  return douseBucketReady.has(`${farmerId}:${taskId}`);
+}
+
+function waterSourceLive(state: FarmState, source: DouseSource): boolean {
+  const tile = getTile(state, source.x, source.z);
+  if (!tile || !state.unlockedParcels.includes(tile.parcelId)) return false;
+  if (source.kind === "pond") return tile.ground === "water";
+  if (source.kind === "ditch") return tile.hasDitch === true && tile.ditchWet === true && tile.ditchClogged !== true;
+  const anchor = resolveStructureAnchor(state, source.x, source.z);
+  return anchor?.structure?.type === "water_tower" && anchor.structure.isPart !== true;
+}
+
+function besideDouseWater(state: FarmState, farmer: FarmerAgent, task: QueuedTask): boolean {
+  const source = douseSourceByTask.get(task.id);
+  if (!source || !waterSourceLive(state, source)) return false;
+  if (source.kind === "pond") return besidePond(state, farmer.x, farmer.z, source.x, source.z);
+  if (source.kind === "tower") {
+    const anchor = resolveStructureAnchor(state, source.x, source.z);
+    if (!anchor?.structure) return false;
+    const fp = getStructureFootprint(anchor.structure.type, anchor.structure);
+    return footprintEdgeDistance(farmer.x, farmer.z, anchor.x, anchor.z, fp.w, fp.h) <= WORK_REACH;
+  }
+  return Math.hypot(farmer.x - (source.x + 0.5), farmer.z - (source.z + 0.5)) <= WORK_REACH;
+}
+
+function routeToDouseWater(
+  state: FarmState,
+  farmer: FarmerAgent,
+  task: QueuedTask
+): Array<{ x: number; z: number }> | null {
+  const source = douseSourceByTask.get(task.id);
+  if (!source || !waterSourceLive(state, source)) return null;
+  if (source.kind === "pond") {
+    if (besidePond(state, farmer.x, farmer.z, source.x, source.z)) return [];
+    const riding = farmer.ridingTractor;
+    let path = findPondShorePath(state, farmer.x, farmer.z, source.x, source.z, riding);
+    if (path.length === 0 && riding) {
+      path = findPondShorePath(state, farmer.x, farmer.z, source.x, source.z, false);
+      if (path.length > 0) dismountTractor(state, farmer);
+    }
+    if (path.length > 0) return path;
+    return besidePond(state, farmer.x, farmer.z, source.x, source.z) ? [] : null;
+  }
+  if (source.kind === "tower") {
+    const anchor = resolveStructureAnchor(state, source.x, source.z);
+    if (!anchor) return null;
+    return approachStructure(state, farmer, anchor);
+  }
+  return approachPath(state, farmer, source.x + 0.5, source.z + 0.5, true);
+}
+
+/** "ready" once the bucket is full, "walking" toward water, "stuck" if no source can be reached. */
+function ensureDouseBucket(
+  state: FarmState,
+  farmer: FarmerAgent,
+  task: QueuedTask
+): "ready" | "walking" | "stuck" {
+  if (task.kind !== "douse_fire") return "ready";
+  if (hasDouseBucket(farmer.id, task.id)) return "ready";
+  if (besideDouseWater(state, farmer, task)) {
+    douseBucketReady.add(`${farmer.id}:${task.id}`);
+    farmer.path = [];
+    farmer.status = "Dousing brushfire";
+    abandonChoreMotion(farmer);
+    return "ready";
+  }
+  if (farmer.path.length === 0) {
+    const path = routeToDouseWater(state, farmer, task);
+    if (path === null) return "stuck";
+    if (path.length === 0) {
+      douseBucketReady.add(`${farmer.id}:${task.id}`);
+      farmer.status = "Dousing brushfire";
+      return "ready";
+    }
+    farmer.path = path;
+  }
+  farmer.status = "Drawing water for the brushfire";
+  return "walking";
+}
+
+function markPondBody(state: FarmState, seen: Uint8Array, x: number, z: number): void {
+  const stack: Array<{ x: number; z: number }> = [{ x, z }];
+  while (stack.length > 0) {
+    const cell = stack.pop();
+    if (!cell) break;
+    const key = cell.z * WORLD_SIZE + cell.x;
+    if (seen[key]) continue;
+    const tile = getTile(state, cell.x, cell.z);
+    if (!tile || tile.ground !== "water" || !state.unlockedParcels.includes(tile.parcelId)) continue;
+    seen[key] = 1;
+    stack.push({ x: cell.x + 1, z: cell.z }, { x: cell.x - 1, z: cell.z }, { x: cell.x, z: cell.z + 1 }, { x: cell.x, z: cell.z - 1 });
+  }
+}
+
+function douseWaterCandidates(state: FarmState): DouseSource[] {
+  const sources: DouseSource[] = [];
+  const seenPond = new Uint8Array(WORLD_SIZE * WORLD_SIZE);
+  for (const tile of state.tiles) {
+    if (!state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (tile.ground === "water") {
+      const key = tile.z * WORLD_SIZE + tile.x;
+      if (seenPond[key]) continue;
+      markPondBody(state, seenPond, tile.x, tile.z);
+      sources.push({ kind: "pond", x: tile.x, z: tile.z });
+      continue;
+    }
+    if (tile.hasDitch === true && tile.ditchWet === true && tile.ditchClogged !== true) {
+      sources.push({ kind: "ditch", x: tile.x, z: tile.z });
+    }
+    if (tile.structure?.type === "water_tower" && tile.structure.isPart !== true) {
+      sources.push({ kind: "tower", x: tile.x, z: tile.z });
+    }
+  }
+  return sources;
+}
+
+function waterApproachDistance(state: FarmState, farmer: FarmerAgent, source: DouseSource): number {
+  if (source.kind === "pond") {
+    const shores = pondShoreTiles(state, source.x, source.z, false);
+    let best = Math.hypot(farmer.x - (source.x + 0.5), farmer.z - (source.z + 0.5));
+    for (const shore of shores) {
+      const dist = Math.hypot(farmer.x - (shore.x + 0.5), farmer.z - (shore.z + 0.5));
+      if (dist < best) best = dist;
+    }
+    return best;
+  }
+  if (source.kind === "tower") {
+    const anchor = resolveStructureAnchor(state, source.x, source.z) ?? getTile(state, source.x, source.z);
+    if (!anchor?.structure) return Number.POSITIVE_INFINITY;
+    const fp = getStructureFootprint(anchor.structure.type, anchor.structure);
+    return footprintEdgeDistance(farmer.x, farmer.z, anchor.x, anchor.z, fp.w, fp.h);
+  }
+  return Math.hypot(farmer.x - (source.x + 0.5), farmer.z - (source.z + 0.5));
+}
+
+/** Path preview that does not dismount a tractor while several sources are ranked. */
+function previewDouseWaterPath(
+  state: FarmState,
+  farmer: FarmerAgent,
+  source: DouseSource
+): Array<{ x: number; z: number }> | null {
+  const riding = farmer.ridingTractor;
+  if (source.kind === "pond") {
+    if (besidePond(state, farmer.x, farmer.z, source.x, source.z)) return [];
+    const path = findPondShorePath(state, farmer.x, farmer.z, source.x, source.z, riding);
+    if (path.length > 0) return path;
+    if (!riding) return null;
+    const onFoot = findPondShorePath(state, farmer.x, farmer.z, source.x, source.z, false);
+    return onFoot.length > 0 ? onFoot : null;
+  }
+  if (source.kind === "tower") {
+    const anchor = resolveStructureAnchor(state, source.x, source.z);
+    if (!anchor?.structure) return null;
+    const fp = getStructureFootprint(anchor.structure.type, anchor.structure);
+    if (footprintEdgeDistance(farmer.x, farmer.z, anchor.x, anchor.z, fp.w, fp.h) <= WORK_REACH) return [];
+    const path = findFootprintApproachPath(state, farmer.x, farmer.z, anchor.x, anchor.z, fp.w, fp.h, riding);
+    if (path.length > 0) return path;
+    if (!riding) return null;
+    const onFoot = findFootprintApproachPath(state, farmer.x, farmer.z, anchor.x, anchor.z, fp.w, fp.h, false);
+    return onFoot.length > 0 ? onFoot : null;
+  }
+  return approachPath(state, farmer, source.x + 0.5, source.z + 0.5, true);
+}
+
+function nearestDouseWater(
+  state: FarmState,
+  farmer: FarmerAgent,
+  ember: FarmTile
+): { source: DouseSource; path: Array<{ x: number; z: number }> } | null {
+  const ranked = douseWaterCandidates(state)
+    .map((source) => {
+      const fromFarmer = waterApproachDistance(state, farmer, source);
+      const fromEmber = Math.hypot(ember.x - source.x, ember.z - source.z);
+      return { source, score: fromFarmer + fromEmber * 0.15 };
+    })
+    .sort((a, b) => a.score - b.score);
+  const limit = Math.min(ranked.length, PATH_ATTEMPTS);
+  for (let i = 0; i < limit; i += 1) {
+    const spot = ranked[i];
+    if (!spot) continue;
+    const path = previewDouseWaterPath(state, farmer, spot.source);
+    if (path) return { source: spot.source, path };
+  }
+  return null;
+}
+
 /** Active hearth-meal work bonus, or 0 when the buffet has cooled. */
 function hearthWorkBonus(state: FarmState, nowMs: number): number {
   const buff = state.hearthKitchen?.activeBuff;
@@ -307,9 +510,22 @@ function hearthWorkBonus(state: FarmState, nowMs: number): number {
   return bonus > 0 ? bonus : 0;
 }
 
+/** Subtle pace lift from a nearby horse, or a happy horse resting in a closed pen. */
+function horseMoraleBoost(state: FarmState, farmer: FarmerAgent): number {
+  for (const animal of state.animals) {
+    if (animal.species !== "horse" || animal.isBaby) continue;
+    const dist = Math.hypot(animal.x - farmer.x, animal.z - farmer.z);
+    const pennedHappy = animal.enclosed && !animal.escaped && animal.happiness >= 68 && dist <= 8;
+    const nearbyHappy = dist <= 6 && animal.happiness >= 55;
+    if (pennedHappy || nearbyHappy) return 0.06;
+  }
+  return 0;
+}
+
 function speedOf(state: FarmState, farmer: FarmerAgent, nowMs: number): number {
   if (farmer.ridingTractor) return TRACTOR_SPEED;
-  return WALK_SPEED * (1 + hearthWorkBonus(state, nowMs) * 0.6);
+  const horse = farmer.activeTask ? horseMoraleBoost(state, farmer) : 0;
+  return WALK_SPEED * (1 + hearthWorkBonus(state, nowMs) * 0.6 + horse);
 }
 
 function faceFromDelta(farmer: FarmerAgent, dx: number, dz: number): void {
@@ -420,6 +636,7 @@ function dropTask(state: FarmState, farmer: FarmerAgent, claimed: Set<string>): 
   if (typeof task.sourceX === "number" && typeof task.sourceZ === "number") {
     claimed.delete(tileKey(task.sourceX, task.sourceZ));
   }
+  if (task.kind === "douse_fire") forgetDouse(farmer.id, task.id);
 }
 
 function releaseStalePlanClaims(state: FarmState): void {
@@ -518,6 +735,7 @@ function workKindForTask(task: QueuedTask): FarmerWorkKind {
     case "till":
       return "till";
     case "water":
+    case "douse_fire":
       return "water";
     case "plant":
       return "plant";
@@ -614,6 +832,8 @@ function baseChoreSeconds(state: FarmState, task: QueuedTask): number {
       return 0.85;
     case "water":
       return 0.95;
+    case "douse_fire":
+      return 1.15;
     case "herd":
       return 1;
     case "feed_animal":
@@ -681,6 +901,8 @@ function scaledChoreDuration(state: FarmState, farmer: FarmerAgent, task: Queued
   let duration = baseChoreSeconds(state, task) / Math.max(0.25, speed);
   const mealBonus = hearthWorkBonus(state, nowMs);
   if (mealBonus > 0) duration /= 1 + mealBonus;
+  const horse = horseMoraleBoost(state, farmer);
+  if (horse > 0) duration /= 1 + horse;
   if (farmer.ridingTractor && isOpenFieldTask(state, task)) duration *= TRACTOR_FIELD_SPEEDUP;
   if (farmer.hitchedImplement && implementForKind(task.kind) === farmer.hitchedImplement) {
     duration *= IMPLEMENT_CHORE_SPEEDUP;
@@ -791,6 +1013,14 @@ function carrierOf(state: FarmState, task: QueuedTask): FarmerAgent | undefined 
 }
 
 function taskStillValid(state: FarmState, task: QueuedTask): boolean {
+  if (task.kind === "douse_fire") {
+    const ember = getTile(state, task.tx, task.tz);
+    if (!ember || !state.unlockedParcels.includes(ember.parcelId) || !ember.onFire || ember.ground === "water") {
+      return false;
+    }
+    const source = douseSourceByTask.get(task.id);
+    return !!source && waterSourceLive(state, source);
+  }
   if (task.kind === "water") {
     const bed = getTile(state, task.tx, task.tz);
     if (!bed || !cropWorthWatering(state, bed)) return false;
@@ -992,6 +1222,28 @@ function pursue(
     return "dropped";
   }
 
+  if (task.kind === "douse_fire") {
+    const bucket = ensureDouseBucket(state, farmer, task);
+    if (bucket === "stuck") return failChore(state, farmer, task, claimed, nowMs);
+    if (bucket === "walking") {
+      parkBeforeFence(state, farmer, task, farmer.path);
+      if ((farmer.workElapsed ?? 0) > 0) abandonChoreMotion(farmer);
+      if (dt <= 0) {
+        farmer.moving = true;
+        return "walking";
+      }
+      let walked = followPath(state, farmer, dt, nowMs);
+      if (!walked) {
+        const next = routeToDouseWater(state, farmer, task);
+        farmer.path = next ?? [];
+        walked = farmer.path.length > 0 && followPath(state, farmer, dt, nowMs);
+        if (!walked) return failChore(state, farmer, task, claimed, nowMs);
+      }
+      farmer.moving = true;
+      return "walking";
+    }
+  }
+
   const target = taskTarget(state, task);
   if (!target) {
     dropTask(state, farmer, claimed);
@@ -1020,6 +1272,7 @@ function pursue(
     farmer.activeTask = null;
     farmer.path = [];
     farmer.restTimer = workRest();
+    if (task.kind === "douse_fire") forgetDouse(farmer.id, task.id);
     const executed = onExecuteTask(farmer, task);
     if (task.kind === "herd" || executed === false) rememberCooldown(farmer.id, task, nowMs);
     return "done";
@@ -1966,13 +2219,24 @@ function fishingBoothByWater(state: FarmState, x: number, z: number): boolean {
 }
 
 function collectStatus(animal: AnimalInstance): string {
-  const label: Record<AnimalInstance["species"], string> = {
-    sheep: "Collecting Wool",
-    cow: "Collecting Milk",
-    chicken: "Collecting Eggs",
-    duck: "Collecting Duck Eggs",
-  };
-  return label[animal.species];
+  switch (animal.species) {
+    case "sheep":
+      return "Collecting Wool";
+    case "cow":
+      return "Collecting Milk";
+    case "chicken":
+      return "Collecting Eggs";
+    case "duck":
+      return "Collecting Duck Eggs";
+    case "pig":
+      return "Collecting Truffles";
+    case "goat":
+      return "Collecting Goat Milk";
+    case "goose":
+      return "Collecting Goose Eggs";
+    case "horse":
+      return `Visiting ${animal.name}`;
+  }
 }
 
 function pickWindmillHaul(state: FarmState, farmer: FarmerAgent, nowMs: number): CrewChoice | null {
@@ -2498,6 +2762,7 @@ function pickChore(
       claimed,
       (animal) =>
         !isBaby(animal) &&
+        !!ANIMAL_CATALOG[animal.species].productId &&
         animal.productReady &&
         !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
     );
@@ -2511,6 +2776,24 @@ function pickChore(
         tz: product.stand.tz,
         animalId: product.animal.id,
       }),
+    };
+  };
+  const tryDouse = (): CrewChoice | null => {
+    const ember = nearestTile(state, farmer, claimed, (tile) => {
+      if (tile.onFire !== true || tile.ground === "water") return false;
+      return !coolingDown(farmer.id, "douse_fire", tile.x, tile.z, nowMs);
+    });
+    if (!ember) return null;
+    const water = nearestDouseWater(state, farmer, ember.tile);
+    if (!water) return null;
+    const task = makeTask(nowMs, { kind: "douse_fire", tx: ember.tile.x, tz: ember.tile.z });
+    douseSourceByTask.set(task.id, water.source);
+    const alreadyThere = besideDouseWater(state, farmer, task);
+    if (alreadyThere) douseBucketReady.add(`${farmer.id}:${task.id}`);
+    return {
+      path: alreadyThere ? ember.path : water.path,
+      status: alreadyThere ? "Dousing brushfire" : "Drawing water for the brushfire",
+      task,
     };
   };
   const tryClearDitch = (): CrewChoice | null => {
@@ -2603,6 +2886,9 @@ function pickChore(
   };
 
   if (!isVisiting) {
+    const douse = tryDouse();
+    if (douse) return douse;
+
     const trade = pickMerchantTrade(state, farmer, nowMs);
     if (trade) return trade;
 
@@ -2659,6 +2945,7 @@ function pickChore(
   }
 
   return firstChoice([
+    tryDouse,
     trySpray,
     tryFence,
     tryClearDitch,

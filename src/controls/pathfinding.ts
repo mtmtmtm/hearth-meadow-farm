@@ -40,6 +40,12 @@ const BLOCKING_STRUCTURES: ReadonlySet<string> = new Set([
 /** Diagonal neighbors sit ~1.41 tiles away, inside the farmer's 1.45 work reach. */
 const ADJACENT_REACH = 1.45;
 
+/**
+ * Extra cost for stepping onto an ember. A short detour stays cheaper;
+ * a long way around still crosses fire when it is the only easy route.
+ */
+const FIRE_AVOID_COST = 4;
+
 const SQRT2 = Math.SQRT2;
 
 const NEIGHBORS: ReadonlyArray<readonly [number, number, number]> = [
@@ -240,6 +246,8 @@ function segmentClear(
       z += sz;
     }
     if (!isTileWalkableForPlayer(state, x, z, ridingTractor)) return false;
+    // Don't shortcut across embers; the search already paid to walk around them.
+    if (!(x === x1 && z === z1) && getTile(state, x, z)?.onFire) return false;
     if (stepX && stepZ) {
       if (!isTileWalkableForPlayer(state, x - sx, z, ridingTractor)) return false;
       if (!isTileWalkableForPlayer(state, x, z - sz, ridingTractor)) return false;
@@ -400,7 +408,8 @@ function searchGoals(
       if (!canStep(state, x, z, nx, nz, ridingTractor)) continue;
       const ni = tileKey(nx, nz);
       if (closed[ni]) continue;
-      const tentative = node.g + cost;
+      const firePenalty = getTile(state, nx, nz)?.onFire ? FIRE_AVOID_COST : 0;
+      const tentative = node.g + cost + firePenalty;
       if (tentative + 1e-6 >= gScore[ni]) continue;
       gScore[ni] = tentative;
       parent[ni] = node.i;

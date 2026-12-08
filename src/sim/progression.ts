@@ -163,9 +163,34 @@ export function farmerWorkSpeedMultiplier(farmer: FarmerAgent, skill: FarmerSkil
   const lean = farmer.leaning === skill ? 0.1 : 0;
   const mood = typeof farmer.mood === "number" ? farmer.mood : DEFAULT_FARMER_MOOD;
   const base = 1 + (xp / MAX_SKILL_XP) * 0.25 + lean + ((mood - 50) / 50) * 0.08;
-  // A warm Hearth Kitchen meal keeps boots lively.
-  const meal = state && typeof nowMs === "number" ? activeHearthMeal(state, nowMs)?.workSpeedBonus ?? 0 : crewBuffs.get(farmer)?.speed ?? 0;
-  return base * (1 + meal);
+  // A warm Hearth Kitchen meal keeps boots lively; a nearby Clydesdale lifts crew morale.
+  const meal = state && typeof nowMs === "number" ? activeHearthMeal(state, nowMs)?.workSpeedBonus ?? 0 : crewBuffs.get(farmer)?.meal ?? 0;
+  const horse = state ? horseMoraleBonus(state, farmer) : crewBuffs.get(farmer)?.horse ?? 0;
+  return base * (1 + meal) * (1 + horse);
+}
+
+/* Clydesdale morale ------------------------------------------------ */
+/** Farmhands within this many tiles of a content, grown Clydesdale work faster & happier. */
+export const HORSE_MORALE_RADIUS = 6;
+/** Work-speed bonus from a nearby Clydesdale (morale passive). */
+export const HORSE_MORALE_SPEED = 0.08;
+/** Crew mood target lift beside a Clydesdale. */
+export const HORSE_MORALE_MOOD = 10;
+export const HORSE_MORALE_MIN_HAPPINESS = 50;
+
+/** True when a content, grown morale animal (the Clydesdale) is near this farmhand. */
+export function isNearMoraleHorse(state: FarmState, farmer: FarmerAgent): boolean {
+  for (const a of state.animals ?? []) {
+    if (a.isBaby || a.happiness < HORSE_MORALE_MIN_HAPPINESS) continue;
+    if (ANIMAL_CATALOG[a.species]?.passiveBoost !== "morale") continue;
+    if (Math.abs(a.x - farmer.x) <= HORSE_MORALE_RADIUS && Math.abs(a.z - farmer.z) <= HORSE_MORALE_RADIUS) return true;
+  }
+  return false;
+}
+
+/** Work-speed bonus (0 or +8%) a farmhand enjoys from a nearby Clydesdale. */
+export function horseMoraleBonus(state: FarmState, farmer: FarmerAgent): number {
+  return isNearMoraleHorse(state, farmer) ? HORSE_MORALE_SPEED : 0;
 }
 
 /**
@@ -173,7 +198,7 @@ export function farmerWorkSpeedMultiplier(farmer: FarmerAgent, skill: FarmerSkil
  * `state` every simulation step and action so callers that only hold a farmer
  * (chore timers, XP awards) still feel them. Never serialized.
  */
-const crewBuffs = new WeakMap<FarmerAgent, { speed: number; xp: number }>();
+const crewBuffs = new WeakMap<FarmerAgent, { speed: number; xp: number; meal: number; horse: number }>();
 
 /** Firefly Concert: +25% crew XP. */
 export const FIREFLY_CONCERT_XP = 0.25;
@@ -182,11 +207,13 @@ export function refreshCrewBuffs(state: FarmState, nowMs: number): void {
   const meal = activeHearthMeal(state, nowMs);
   const e = state.activeEvent;
   const concert = !!e && e.type === "firefly_concert" && nowMs < e.endsAt;
-  const speed = meal?.workSpeedBonus ?? 0;
+  const mealSpeed = meal?.workSpeedBonus ?? 0;
   const xp = (meal?.xpBonus ?? 0) + (concert ? FIREFLY_CONCERT_XP : 0);
   for (const f of state.farmers ?? []) {
+    const horse = horseMoraleBonus(state, f);
+    const speed = (1 + mealSpeed) * (1 + horse) - 1;
     if (speed === 0 && xp === 0) crewBuffs.delete(f);
-    else crewBuffs.set(f, { speed, xp });
+    else crewBuffs.set(f, { speed, xp, meal: mealSpeed, horse });
   }
 }
 
@@ -588,7 +615,7 @@ const MERCHANT_REQUESTS: HarvestItemId[] = [
   "turnip", "carrot", "wheat", "tomato", "sunflower", "strawberry", "egg", "milk", "wool", "duck_egg", "carp", "trout",
   "flour", "jam", "cheese",
 ];
-const MERCHANT_SEEDS: CropId[] = ["pumpkin", "strawberry", "cabbage", "peach_tree", "apple_tree", "sunflower"];
+const MERCHANT_SEEDS: CropId[] = ["pumpkin", "strawberry", "cabbage", "peach_tree", "apple_tree", "sunflower", "lavender", "blueberry", "honeydew"];
 
 export function isMerchantActive(state: FarmState, nowMs: number): boolean {
   const c = state.merchantCart;
@@ -1121,12 +1148,13 @@ export function tickProgression(state: FarmState, dt: number, nowMs: number, bab
   const standCoins = tickVisitors(state, dt, prevMs, nowMs);
 
   // Crew mood drifts gently toward content; rainbows lift everyone's spirits.
-  const rainbow = state.activeEvent?.type === "rainbow_bloom" && nowMs < state.activeEvent.endsAt;
+  const rainbow = (state.activeEvent?.type === "rainbow_bloom" || state.activeEvent?.type === "double_rainbow") && nowMs < state.activeEvent.endsAt;
   // Firefly Concert: a gentle mood lift for the whole crew.
   const concert = state.activeEvent?.type === "firefly_concert" && nowMs < state.activeEvent.endsAt;
   for (const f of state.farmers ?? []) {
     const mood = typeof f.mood === "number" ? f.mood : DEFAULT_FARMER_MOOD;
-    const target = rainbow ? 100 : concert ? 85 : isNightTime(state.clock.timeOfDay) ? 55 : 62;
+    const horse = isNearMoraleHorse(state, f) ? HORSE_MORALE_MOOD : 0;
+    const target = rainbow ? 100 : concert ? 85 : (isNightTime(state.clock.timeOfDay) ? 55 : 62) + horse;
     const rate = rainbow ? 0.3 : concert ? 0.08 : 0.02;
     f.mood = clamp(mood + clamp(target - mood, -rate * dt, rate * dt), 0, 100);
     if (f.chatter && typeof f.chatterUntil === "number" && nowMs >= f.chatterUntil) {
@@ -1371,7 +1399,8 @@ function fairState(state: FarmState): CountyFairState {
   return state.countyFair!;
 }
 
-function animalProductItem(a: AnimalInstance): HarvestItemId {
+/** The product a show animal's Blue-Ribbon bonus applies to (undefined for the product-less Clydesdale). */
+function animalProductItem(a: AnimalInstance): HarvestItemId | undefined {
   return ANIMAL_CATALOG[a.species].productId;
 }
 
@@ -1429,10 +1458,15 @@ export function scoreHarvestEntry(state: FarmState, id: HarvestItemId, jitter: n
 }
 
 /** Judges' score for an animal (happiness, lineage traits & generation). */
+/** Livestock Show bonus for a grown Clydesdale. */
+export const HORSE_SHOW_BONUS = 10;
+
 export function scoreAnimalEntry(a: AnimalInstance, jitter: number): number {
   if (a.isBaby) return 20 + jitter * 10;
   const traits = (a.traits ?? []).filter((t) => ANIMAL_TRAIT_CATALOG[t]).length;
-  return a.happiness * 0.6 + traits * 8 + Math.min(4, (a.generation ?? 1) - 1) * 3 + jitter * 10;
+  // The regal Clydesdale is a natural show-stopper at the County Fair.
+  const showy = a.species === "horse" ? HORSE_SHOW_BONUS : 0;
+  return a.happiness * 0.6 + traits * 8 + Math.min(4, (a.generation ?? 1) - 1) * 3 + showy + jitter * 10;
 }
 
 export function ribbonTierFor(score: number): FairRibbon["tier"] {
@@ -1713,7 +1747,7 @@ const TRANSIT_MANIFESTS: Record<TransitKind, Array<{ title: string; items: Harve
     { title: "Woolen Mills Steam Freight", items: ["wool", "duck_egg", "tomato"] },
   ],
 };
-const TRANSIT_RARE_SEEDS: CropId[] = ["peach_tree", "apple_tree", "pumpkin", "sunflower", "strawberry"];
+const TRANSIT_RARE_SEEDS: CropId[] = ["peach_tree", "apple_tree", "pumpkin", "sunflower", "strawberry", "cherry_tree", "honeydew", "lavender"];
 
 /** A themed bulk shipment moors at the wharf (barge) or pulls into the siding (train). */
 export function spawnTransitOrder(state: FarmState, kind: TransitKind, nowMs: number): TransitOrderState {

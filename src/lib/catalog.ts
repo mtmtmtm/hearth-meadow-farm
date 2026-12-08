@@ -65,13 +65,16 @@ export interface AnimalDefinition {
   name: string;
   buyPrice: number;
   sellPrice: number;
-  productId: AnimalProductId;
-  productName: string;
-  productSellPrice: number;
-  /** Seconds to produce one product when fed and reasonably happy */
+  /** Market product; omit for landmark animals like the Clydesdale Horse */
+  productId?: AnimalProductId;
+  productName?: string;
+  productSellPrice?: number;
+  /** Seconds to produce one product when fed and reasonably happy (ignored if no productId) */
   produceSeconds: number;
   speed: number;
   lovesWater: boolean;
+  /** Soft passive: compost nearby soil, calm livestock, boost crew morale, or guard pests */
+  passiveBoost?: "soil" | "calm" | "morale" | "pest_guard";
   accentColor: string;
   description: string;
 }
@@ -114,7 +117,7 @@ export interface ArtisanRecipe {
 export const ARTISAN_RECIPES: Record<"preserves_kitchen" | "creamery" | "smokehouse", ArtisanRecipe> = {
   preserves_kitchen: {
     building: "preserves_kitchen",
-    inputs: ["strawberry", "apple_tree", "peach_tree", "tomato"],
+    inputs: ["strawberry", "apple_tree", "peach_tree", "tomato", "blueberry", "cherry_tree"],
     output: "jam",
     outputQty: 2,
     processSeconds: 45,
@@ -122,7 +125,7 @@ export const ARTISAN_RECIPES: Record<"preserves_kitchen" | "creamery" | "smokeho
   },
   creamery: {
     building: "creamery",
-    inputs: ["milk"],
+    inputs: ["milk", "goat_milk"],
     output: "cheese",
     outputQty: 2,
     processSeconds: 50,
@@ -312,6 +315,102 @@ export const CROP_CATALOG: Record<CropId, CropDefinition> = {
     accentColor: "#E88B6A",
     description: "Pink-blossomed orchard tree prized for velvet summer peaches and preserves.",
   },
+  sweet_corn: {
+    id: "sweet_corn",
+    name: "Golden Sweet Corn",
+    category: "grain",
+    seedCost: 26,
+    sellPrice: 58,
+    growSeconds: 1680,
+    regrows: true,
+    regrowSeconds: 780,
+    bestSeasons: ["summer"],
+    soilDelta: -0.12,
+    yieldMin: 2,
+    yieldMax: 4,
+    accentColor: "#E8C04A",
+    description: "Tall summer stalks that regrow sweet ears for Warehouse feed & Windmill flour.",
+  },
+  lavender: {
+    id: "lavender",
+    name: "Meadow Lavender",
+    category: "fruit",
+    seedCost: 36,
+    sellPrice: 72,
+    growSeconds: 2100,
+    regrows: true,
+    regrowSeconds: 1100,
+    bestSeasons: ["spring", "summer"],
+    soilDelta: 0.06,
+    yieldMin: 1,
+    yieldMax: 3,
+    accentColor: "#8B7BB8",
+    description: "Fragrant purple perennial that supercharges Cedar Apiary honey and calms nearby livestock.",
+  },
+  blueberry: {
+    id: "blueberry",
+    name: "Crimson Blueberry Bush",
+    category: "fruit",
+    seedCost: 44,
+    sellPrice: 82,
+    growSeconds: 2400,
+    regrows: true,
+    regrowSeconds: 1050,
+    bestSeasons: ["summer", "autumn"],
+    soilDelta: -0.03,
+    yieldMin: 2,
+    yieldMax: 3,
+    accentColor: "#4A5FA8",
+    description: "Regrowing berry bush that blushes crimson in autumn and simmers into Orchard Jam.",
+  },
+  potato: {
+    id: "potato",
+    name: "Russet Potato",
+    category: "vegetable",
+    seedCost: 18,
+    sellPrice: 42,
+    growSeconds: 1320,
+    regrows: false,
+    bestSeasons: ["spring", "autumn"],
+    soilDelta: 0.08,
+    yieldMin: 2,
+    yieldMax: 4,
+    accentColor: "#C4A06A",
+    description: "Hardy cool-weather root that shrugs off light frost and rests tired beds.",
+  },
+  honeydew: {
+    id: "honeydew",
+    name: "Honeydew Melon",
+    category: "fruit",
+    seedCost: 48,
+    sellPrice: 128,
+    growSeconds: 3000,
+    regrows: false,
+    bestSeasons: ["summer"],
+    soilDelta: -0.14,
+    canGrowGiant: true,
+    yieldMin: 1,
+    yieldMax: 2,
+    accentColor: "#A8D47A",
+    description: "Sun-loving vine capable of swelling into a Giant Prize Melon for the County Fair!",
+  },
+  cherry_tree: {
+    id: "cherry_tree",
+    name: "Blush Cherry Tree",
+    category: "fruit",
+    seedCost: 130,
+    sellPrice: 126,
+    growSeconds: 6600,
+    regrows: true,
+    regrowSeconds: 2700,
+    isTree: true,
+    bestSeasons: ["spring", "summer"],
+    soilDelta: 0.04,
+    yieldMin: 2,
+    yieldMax: 4,
+    accentColor: "#D45A78",
+    description: "Orchard landmark bursting with pink spring blossoms and ruby cherries for jam.",
+  },
 };
 
 export const CROP_IDS = Object.keys(CROP_CATALOG) as CropId[];
@@ -411,6 +510,63 @@ export const ANIMAL_CATALOG: Record<AnimalSpecies, AnimalDefinition> = {
     accentColor: "#5C473C",
     description: "Gentle spotted grazer producing fresh milk for the Creamery or Market.",
   },
+  pig: {
+    species: "pig",
+    name: "Pasture Pig",
+    buyPrice: 165,
+    sellPrice: 130,
+    productId: "truffle",
+    productName: "Black Truffle",
+    productSellPrice: 168,
+    produceSeconds: 520,
+    speed: 1.05,
+    lovesWater: true,
+    passiveBoost: "soil",
+    accentColor: "#D4A08A",
+    description: "Loves mud puddles, roots prized Black Truffles, and naturally composts nearby soil!",
+  },
+  goat: {
+    species: "goat",
+    name: "Meadow Goat",
+    buyPrice: 155,
+    sellPrice: 120,
+    productId: "goat_milk",
+    productName: "Goat Milk",
+    productSellPrice: 74,
+    produceSeconds: 380,
+    speed: 1.35,
+    lovesWater: false,
+    passiveBoost: "calm",
+    accentColor: "#C9B8A0",
+    description: "Spry pasture tidier producing rich Goat Milk for the Stone Creamery.",
+  },
+  horse: {
+    species: "horse",
+    name: "Clydesdale Horse",
+    buyPrice: 380,
+    sellPrice: 290,
+    produceSeconds: 9999,
+    speed: 1.6,
+    lovesWater: false,
+    passiveBoost: "morale",
+    accentColor: "#8B5A3C",
+    description: "Regal pasture landmark that lifts nearby crew morale & speed and shines at the County Fair.",
+  },
+  goose: {
+    species: "goose",
+    name: "Guard Goose",
+    buyPrice: 110,
+    sellPrice: 85,
+    productId: "goose_egg",
+    productName: "Large Goose Egg",
+    productSellPrice: 48,
+    produceSeconds: 280,
+    speed: 1.45,
+    lovesWater: true,
+    passiveBoost: "pest_guard",
+    accentColor: "#E8E2D4",
+    description: "Patrols pens beside ducks, honks away crows & curious foxes, and lays Large Goose Eggs.",
+  },
 };
 
 export const ANIMAL_SPECIES_LIST = Object.keys(ANIMAL_CATALOG) as AnimalSpecies[];
@@ -423,6 +579,9 @@ export const ANIMAL_PRODUCTS: Record<
   duck_egg: { id: "duck_egg", name: "Blue Duck Egg", sellPrice: 34, accentColor: "#A8D2CC" },
   wool: { id: "wool", name: "Soft Wool", sellPrice: 58, accentColor: "#F7F1E3" },
   milk: { id: "milk", name: "Fresh Milk", sellPrice: 82, accentColor: "#FFF9ED" },
+  goat_milk: { id: "goat_milk", name: "Goat Milk", sellPrice: 74, accentColor: "#F4F0E4" },
+  truffle: { id: "truffle", name: "Black Truffle", sellPrice: 168, accentColor: "#4A3A32" },
+  goose_egg: { id: "goose_egg", name: "Large Goose Egg", sellPrice: 48, accentColor: "#F0E8D4" },
 };
 
 export const HARVEST_ITEMS: Record<
@@ -445,6 +604,9 @@ export const HARVEST_ITEMS: Record<
   duck_egg: { id: "duck_egg", name: "Blue Duck Egg", basePrice: 34, accentColor: "#A8D2CC", kind: "animal" },
   wool: { id: "wool", name: "Soft Wool", basePrice: 58, accentColor: "#F7F1E3", kind: "animal" },
   milk: { id: "milk", name: "Fresh Milk", basePrice: 82, accentColor: "#FFF9ED", kind: "animal" },
+  goat_milk: { id: "goat_milk", name: "Goat Milk", basePrice: 74, accentColor: "#F4F0E4", kind: "animal" },
+  truffle: { id: "truffle", name: "Black Truffle", basePrice: 168, accentColor: "#4A3A32", kind: "animal" },
+  goose_egg: { id: "goose_egg", name: "Large Goose Egg", basePrice: 48, accentColor: "#F0E8D4", kind: "animal" },
   carp: { id: "carp", name: "Golden Carp", basePrice: 64, accentColor: "#E39B3B", kind: "fish" },
   trout: { id: "trout", name: "Brook Trout", basePrice: 112, accentColor: "#5E9FA3", kind: "fish" },
   koi: { id: "koi", name: "Sunburst Koi", basePrice: 198, accentColor: "#D95F43", kind: "fish" },
@@ -828,6 +990,10 @@ export const BABY_LABELS: Record<AnimalSpecies, string> = {
   sheep: "Lamb",
   chicken: "Chick",
   duck: "Duckling",
+  pig: "Piglet",
+  goat: "Kid",
+  horse: "Foal",
+  goose: "Gosling",
 };
 
 /** Real-time seconds for a newborn baby animal to grow into a mature adult */
@@ -836,6 +1002,10 @@ export const BABY_GROW_SECONDS: Record<AnimalSpecies, number> = {
   duck: 360,
   sheep: 480,
   cow: 600,
+  pig: 420,
+  goat: 400,
+  horse: 720,
+  goose: 340,
 };
 
 export const ANIMAL_NAMES: Record<AnimalSpecies, string[]> = {
@@ -843,6 +1013,10 @@ export const ANIMAL_NAMES: Record<AnimalSpecies, string[]> = {
   sheep: ["Woolly", "Pippin", "Cloud", "Nutmeg", "Floss", "Biscuit", "Thistle", "Tuft", "Linen", "Wisp"],
   chicken: ["Nugget", "Ginger", "Peep", "Saffron", "Tilly", "Pip", "Cinnamon", "Cluck", "Dot", "Sunny"],
   duck: ["Puddle", "Waddles", "Reed", "Quackers", "Willow", "Mallow", "Splash", "Ripple", "Breeze", "Dew"],
+  pig: ["Truffle", "Mudpie", "Porkchop", "Petunia", "Hamlet", "Rosie", "Spud", "Button", "Clover", "Peony"],
+  goat: ["Pepper", "Nibble", "Juniper", "Skip", "Bramble", "Miso", "Caper", "Thistle", "Pip", "Moss"],
+  horse: ["Chestnut", "Cinder", "Maple", "Storm", "Barley", "Amber", "River", "Scout", "Honey", "Oak"],
+  goose: ["Honk", "Gander", "Pearl", "Warden", "Sleet", "Quill", "Marsh", "Nettle", "Gale", "Frost"],
 };
 
 export interface CompanionDefinition {
@@ -956,6 +1130,13 @@ export const FARM_EVENTS_CATALOG: Record<
     description: "Floating paper lanterns drift across the pond — gentle warmth shields every field from frost!",
     durationMs: 160_000,
     accentColor: "#D3A66F",
+  },
+  double_rainbow: {
+    type: "double_rainbow",
+    title: "Double Meadow Rainbow",
+    description: "Twin watercolor arcs bloom after rain or flood — crops, fish & spirits lift even higher!",
+    durationMs: 170_000,
+    accentColor: "#7EC8B8",
   },
 };
 
@@ -1204,6 +1385,12 @@ export const ROTATION_RECIPES: RotationRecipeDefinition[] = [
     steps: ["sunflower", "strawberry", "turnip"],
     tagline: "Pollinator Bloom → Berries → Soil Rest",
   },
+  {
+    id: "lavender_lane",
+    name: "Lavender Lane",
+    steps: ["lavender", "sweet_corn", "potato"],
+    tagline: "Apiary Bloom → Tall Corn → Frosty Root Rest",
+  },
 ];
 
 export const FARMHOUSE_TIERS: Array<{ tier: 1 | 2 | 3; name: string; requirement: string }> = [
@@ -1238,6 +1425,9 @@ export function seasonalPriceMultiplier(itemId: HarvestItemId, season: Season): 
     wool: [0.92, 0.88, 1.18, 1.32],
     egg: [1.14, 0.96, 1.04, 1.16],
     duck_egg: [1.12, 1.02, 1.06, 1.18],
+    goat_milk: [1.02, 0.96, 1.1, 1.26],
+    truffle: [1.22, 1.08, 1.28, 1.4],
+    goose_egg: [1.1, 1.0, 1.08, 1.2],
     carp: [0.96, 0.92, 1.12, 1.26],
     trout: [1.04, 0.95, 1.15, 1.28],
     koi: [1.18, 1.08, 1.12, 1.22],

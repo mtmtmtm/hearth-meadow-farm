@@ -413,7 +413,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
               </section>
 
               <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} onAction={onAction} />
-              <SellGroup title="Milk, wool & eggs" rows={goodsRows} state={state} festival={festival} onAction={onAction} />
+              <SellGroup title="Milk, wool, eggs & truffles" rows={goodsRows} state={state} festival={festival} onAction={onAction} />
               <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} onAction={onAction} />
               <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} onAction={onAction} />
               {harvestRows.length === 0 && (
@@ -440,7 +440,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                           </StatPill>
                           {animal.isBaby ? (
                             <StatPill>still growing</StatPill>
-                          ) : animal.productReady ? (
+                          ) : animal.productReady && def.productName ? (
                             <StatPill tone="jade">{def.productName} ready</StatPill>
                           ) : null}
                         </>
@@ -507,6 +507,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <Notice>Build a closed fence pen before the herd arrives. An open gap and they will wander off.</Notice>
                 <Notice>Keep 2+ happy adults of the same species in a closed pen—they can give birth to baby animals!</Notice>
+                <Notice>Pigs root black truffles, goats fill the creamery, geese lay large eggs, and a happy horse quickens the crew.</Notice>
               </div>
               <ul className={grid}>
                 {ANIMAL_SPECIES_LIST.map((species: AnimalSpecies) => {
@@ -520,7 +521,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       pills={
                         <>
                           <PricePill cost={animal.buyPrice} coins={coins} />
-                          <StatPill>{animal.productName}</StatPill>
+                          <StatPill>{animal.productName ?? "County Fair landmark"}</StatPill>
                         </>
                       }
                       actions={

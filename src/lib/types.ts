@@ -25,9 +25,15 @@ export type CropId =
   | "strawberry"
   | "pumpkin"
   | "apple_tree"
-  | "peach_tree";
+  | "peach_tree"
+  | "sweet_corn"
+  | "lavender"
+  | "blueberry"
+  | "potato"
+  | "honeydew"
+  | "cherry_tree";
 
-export type AnimalSpecies = "cow" | "sheep" | "chicken" | "duck";
+export type AnimalSpecies = "cow" | "sheep" | "chicken" | "duck" | "pig" | "goat" | "horse" | "goose";
 
 export type CompanionSpecies = "dog" | "cat";
 
@@ -67,7 +73,8 @@ export type FarmEventType =
   | "blossom_picnic"
   | "firefly_concert"
   | "harvest_bonfire"
-  | "solstice_lanterns";
+  | "solstice_lanterns"
+  | "double_rainbow";
 
 export interface FarmWorldEvent {
   type: FarmEventType;
@@ -77,7 +84,14 @@ export interface FarmWorldEvent {
   endsAt: number;
 }
 
-export type AnimalProductId = "milk" | "wool" | "egg" | "duck_egg";
+export type AnimalProductId =
+  | "milk"
+  | "wool"
+  | "egg"
+  | "duck_egg"
+  | "goat_milk"
+  | "truffle"
+  | "goose_egg";
 
 export type FishSpecies = "carp" | "trout" | "koi";
 
@@ -122,7 +136,16 @@ export type StructureType =
 
 export type PestType = "crow" | "aphids" | "slugs";
 
-export type WeatherType = "sunny" | "breezy" | "rain" | "storm";
+export type WeatherType =
+  | "sunny"
+  | "breezy"
+  | "rain"
+  | "storm"
+  | "fog"
+  | "blizzard"
+  | "flood"
+  | "brushfire"
+  | "rainbow";
 
 export type WindDirection = "N" | "E" | "S" | "W";
 
@@ -132,7 +155,7 @@ export type TractorImplementId = "plow" | "seed_drill" | "reaper" | "duster";
 
 export type AnimalTraitId = "fluffy" | "rich_milk" | "hardy" | "calm" | "prolific" | "golden_egg";
 
-export type HoneyVariety = "meadow" | "sunflower" | "blossom";
+export type HoneyVariety = "meadow" | "sunflower" | "blossom" | "lavender";
 
 export type WildlifeSpecies = "frog" | "hedgehog" | "songbird" | "fox";
 
@@ -303,6 +326,10 @@ export interface FarmTile {
   ditchClogged?: boolean;
   /** 0..1 organic lane wear from repeated farmer & tractor foot traffic */
   footTraffic?: number;
+  /** Active meadow brushfire ember on dry grass (bucket-brigade / sprinkler extinguishes) */
+  onFire?: boolean;
+  /** Shallow storm flood puddle on low-elevation tiles (fertile silt when it recedes) */
+  flooded?: boolean;
   /** Pond fish growing on water tiles */
   fish?: PondFishInstance | null;
   structure: StructureInstance | null;
@@ -319,7 +346,10 @@ export type AnimalBehaviorState =
   | "nibbling"
   | "huddling"
   | "splashing"
-  | "following_farmer";
+  | "following_farmer"
+  | "rooting"
+  | "honking"
+  | "prancing";
 
 export interface AnimalInstance {
   id: string;
@@ -363,6 +393,10 @@ export interface ForecastDay {
   weather: WeatherType;
   drySpell?: boolean;
   gustyFrost?: boolean;
+  /** Brushfire risk (hot summer dry spell ember chance) */
+  brushfireRisk?: boolean;
+  /** Lowland flooding risk after heavy storms */
+  floodRisk?: boolean;
   note: string;
 }
 
@@ -387,6 +421,10 @@ export interface WorldClock {
   drySpell?: boolean;
   /** Gentle autumn/winter gusty frost (slowdown unless sheltered/lantern-lit) */
   gustyFrost?: boolean;
+  /** Active meadow brushfire hazard (embers on dry grass away from water) */
+  brushfire?: boolean;
+  /** Active lowland flooding from swollen storms / pond banks */
+  flooding?: boolean;
   /** Deterministic 5-day SimFarm Almanac weather forecast */
   weatherForecast?: ForecastDay[];
 }
@@ -419,6 +457,7 @@ export interface QueuedTask {
     | "hedgerow"
     | "clear_ditch"
     | "trim_hedgerow"
+    | "douse_fire"
     | "herd"
     | "spray"
     | "place_machinery"
@@ -850,6 +889,7 @@ export type PlayerAction =
   | { type: "clear_ditch"; x: number; z: number }
   | { type: "place_hedgerow"; x: number; z: number }
   | { type: "trim_hedgerow"; x: number; z: number }
+  | { type: "douse_fire"; x: number; z: number }
   | { type: "buy_implement"; implementId: TractorImplementId }
   | { type: "set_ledger_rules"; sellPriceThreshold?: number; pantryCushion?: number; autoSellEnabled?: boolean }
   | { type: "set_rotation_recipe"; tiles: Array<{ x: number; z: number }>; recipe: CropId[] | null }
@@ -936,6 +976,10 @@ export interface ActionResult {
     | "sheep"
     | "chicken"
     | "duck"
+    | "pig"
+    | "goat"
+    | "horse"
+    | "goose"
     | "dog"
     | "cat"
     | "event"

@@ -26,6 +26,7 @@ import {
   type AnimalBehaviorState,
   type AnimalInstance,
   type AnimalSpecies,
+  type HoneyVariety,
   type CompanionInstance,
   type CompanionSpecies,
   type CropId,
@@ -48,12 +49,28 @@ import { computeCropEnvironment } from "@/sim/crops";
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
-const SPECIES_PILLS: Array<{ id: AnimalSpecies; label: string }> = [
-  { id: "cow", label: "Cow" },
-  { id: "sheep", label: "Sheep" },
-  { id: "chicken", label: "Chicken" },
-  { id: "duck", label: "Duck" },
-];
+const SPECIES_PILL_LABEL: Record<AnimalSpecies, string> = {
+  cow: "Cow",
+  sheep: "Sheep",
+  chicken: "Chicken",
+  duck: "Duck",
+  pig: "Pig",
+  goat: "Goat",
+  horse: "Horse",
+  goose: "Goose",
+};
+
+const SPECIES_PILLS: Array<{ id: AnimalSpecies; label: string }> = ANIMAL_SPECIES_LIST.map((id) => ({
+  id,
+  label: SPECIES_PILL_LABEL[id],
+}));
+
+const PASSIVE_BOOST_COPY = {
+  soil: "Roots nearby beds and composts the soil.",
+  calm: "A calm presence that steadies the nearby herd.",
+  morale: "Lifts nearby crew morale and quickens their chores.",
+  pest_guard: "Honks crows and curious foxes away from the pen.",
+} as const;
 
 const OPERABLE_MACHINES: ReadonlySet<string> = new Set([
   "sprinkler",
@@ -78,6 +95,9 @@ const BEHAVIOR_LABEL: Record<AnimalBehaviorState, string> = {
   huddling: "Huddling",
   splashing: "Splashing",
   following_farmer: "Following Farmer",
+  rooting: "Rooting",
+  honking: "Honking",
+  prancing: "Prancing",
 };
 
 export interface InspectorPanelProps {
@@ -476,15 +496,16 @@ function AnimalCard({
       <CardSection>
         <Meter label="Happiness" value={animal.happiness} tone="#6ea45e" />
         <Meter label="Hunger / Fed" value={animal.hunger} tone="#e6a83a" />
-        {!animal.isBaby && (
+        {!animal.isBaby && def.productId && (
           <div>
             <Meter
-              label={animal.productReady ? "Ready to collect!" : `${def.productName}: ${productPct}%`}
+              label={animal.productReady ? "Ready to collect!" : `${def.productName ?? "Goods"}: ${productPct}%`}
               value={animal.productReady ? 100 : productPct}
               tone={def.accentColor}
             />
           </div>
         )}
+        {def.passiveBoost && <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{PASSIVE_BOOST_COPY[def.passiveBoost]}</p>}
       </CardSection>
 
       <p className="text-xs font-medium">{behaviorLabel(animal)}</p>
@@ -579,11 +600,12 @@ function auraNear(state: FarmState, x: number, z: number, type: "greenhouse" | "
   return false;
 }
 
-const HONEY_VARIETY_LABEL = {
+const HONEY_VARIETY_LABEL: Record<HoneyVariety, string> = {
   meadow: "Meadow",
   sunflower: "Sunflower",
   blossom: "Blossom",
-} as const;
+  lavender: "Lavender",
+};
 
 function mealIngredients(mealId: HearthMealId): string {
   return HEARTH_MEALS[mealId].ingredients
@@ -609,6 +631,10 @@ function tileIsWindbreakSheltered(state: FarmState, x: number, z: number): boole
 }
 
 function fieldCropStatus(tile: FarmTile): string {
+  if (tile.onFire && !tile.crop) return "On Fire";
+  if (!tile.crop && tile.flooded && tile.ground !== "soil") return "Flooded Ground";
+  if (!tile.crop && tile.ground === "grass") return "Meadow Grass";
+  if (!tile.crop && tile.ground === "meadow_flower") return "Wildflowers";
   if (!tile.crop) return "Empty Tilled Field";
   const name = CROP_CATALOG[tile.crop.id].name;
   const pct = Math.round(tile.crop.growth * 100);
@@ -639,6 +665,22 @@ function FieldCard({
   }
 
   if (!tile) return <p className="text-sm">That field has slipped out of the meadow.</p>;
+
+  if (tile.ground !== "soil") {
+    return (
+      <div className="flex flex-col gap-1">
+        <p className="font-serif-cozy text-base font-semibold">{fieldCropStatus(tile)}</p>
+        <p className="text-[11px] text-[var(--ink-soft)]">
+          Meadow tile · <span className="tabular-nums">{x}, {z}</span>
+        </p>
+        {tile.flooded && (
+          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+            Storm water is standing here. It should leave a little fertile silt when it soaks away.
+          </p>
+        )}
+      </div>
+    );
+  }
 
   const environment = computeCropEnvironment(state, tile, Date.now());
   const speed = Number.isFinite(environment.multiplier) ? environment.multiplier.toFixed(1) : "1.0";
@@ -675,6 +717,9 @@ function FieldCard({
         <p className="text-[11px] text-[var(--ink-soft)]">
           Field plot · <span className="tabular-nums">{x}, {z}</span>
         </p>
+        {tile.crop && (
+          <p className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{CROP_CATALOG[tile.crop.id].description}</p>
+        )}
         {fieldPills && (
           <div className="mt-1 flex flex-wrap gap-1">
             {cultivar && (
@@ -1492,6 +1537,56 @@ function MerchantCard({
   );
 }
 
+function TileHazardStrip({
+  state,
+  x,
+  z,
+  isVisiting,
+  onAction,
+}: {
+  state: FarmState;
+  x: number;
+  z: number;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const tile = getTile(state, x, z);
+  const anchor = resolveStructureAnchor(state, x, z);
+  const onFire = tile?.onFire === true || anchor?.onFire === true;
+  const flooded = tile?.flooded === true || anchor?.flooded === true;
+  if (!onFire && !flooded) return null;
+  const ember = tile?.onFire ? tile : anchor?.onFire ? anchor : null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap gap-1">
+        {onFire && (
+          <span className={`${statusPill} bg-[#b84b3d] text-[var(--cream)]`}>On Fire</span>
+        )}
+        {flooded && <span className={`${statusPill} bg-[#6faaa0] text-[var(--ink)]`}>Flooded</span>}
+      </div>
+      {onFire && (
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          A meadow ember is licking this tile. A bucket from the pond, a wet ditch, or the water tower will put it out.
+        </p>
+      )}
+      {flooded && !onFire && (
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          Storm water is standing here. It should leave a little fertile silt when it soaks away.
+        </p>
+      )}
+      {ember && !isVisiting && (
+        <button
+          type="button"
+          className="ink-btn touch-target rounded-full bg-[#b84b3d] px-3.5 py-2 text-xs font-semibold text-[var(--cream)]"
+          onClick={() => onAction({ type: "douse_fire", x: ember.x, z: ember.z })}
+        >
+          Douse
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function InspectorPanel({
   state,
   selectedTarget,
@@ -1534,20 +1629,28 @@ export function InspectorPanel({
       <p className="text-sm">That animal is no longer here.</p>
     );
   } else if (selectedTarget.kind === "field") {
-    body = <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />;
+    body = (
+      <>
+        <TileHazardStrip state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
+        <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
+      </>
+    );
   } else if (selectedTarget.kind === "merchant") {
     body = <MerchantCard state={state} isVisiting={isVisiting} onAction={onAction} />;
   } else if (selectedTarget.kind === "building") {
     body = (
-      <BuildingCard
-        state={state}
-        x={selectedTarget.x}
-        z={selectedTarget.z}
-        isVisiting={isVisiting}
-        onAction={onAction}
-        onOpenShop={onOpenShop}
-        onOpenMarketFeed={onOpenMarketFeed}
-      />
+      <>
+        <TileHazardStrip state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
+        <BuildingCard
+          state={state}
+          x={selectedTarget.x}
+          z={selectedTarget.z}
+          isVisiting={isVisiting}
+          onAction={onAction}
+          onOpenShop={onOpenShop}
+          onOpenMarketFeed={onOpenMarketFeed}
+        />
+      </>
     );
   }
 

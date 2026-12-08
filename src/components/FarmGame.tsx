@@ -84,6 +84,7 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
     case "clear_ditch":
       return "till";
     case "water":
+    case "douse_fire":
       return "water";
     case "plant":
     case "hedgerow":
@@ -404,6 +405,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             : false;
         case "demolish":
           return handleAction({ type: "demolish", x: task.tx, z: task.tz }).ok;
+        case "douse_fire":
+          return handleAction({ type: "douse_fire", x: task.tx, z: task.tz }).ok;
       }
     },
     [handleAction]
@@ -482,7 +485,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
             return;
           }
-          if (tile?.ground === "soil") {
+          if (tile?.ground === "soil" || tile?.onFire || tile?.flooded) {
             setSelectedTarget({ kind: "field", x, z });
             return;
           }
@@ -521,7 +524,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
           return;
         }
-        if (tile?.ground === "soil") {
+        if (tile?.ground === "soil" || tile?.onFire || tile?.flooded) {
           setSelectedTarget({ kind: "field", x, z });
           return;
         }

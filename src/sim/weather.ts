@@ -136,28 +136,108 @@ const WEATHER_WEIGHTS: Array<[WeatherType, number]> = [
   ["storm", 0.1],
 ];
 
+/** Every weather the meadow sky can show (handy for debug menus & tests). */
+export const ALL_WEATHER_TYPES: readonly WeatherType[] = ["sunny", "breezy", "rain", "storm", "fog", "blizzard", "flood", "brushfire", "rainbow"];
+
+export function isWeatherType(v: unknown): v is WeatherType {
+  return typeof v === "string" && (ALL_WEATHER_TYPES as readonly string[]).includes(v);
+}
+
+/** Target wind & precipitation per sky (blizzard "rain" is soft snowfall, flood is a lingering drizzle). */
 const WEATHER_TARGETS: Record<WeatherType, { wind: number; rain: number }> = {
   sunny: { wind: 0.16, rain: 0 },
   breezy: { wind: 0.6, rain: 0 },
   rain: { wind: 0.4, rain: 0.72 },
   storm: { wind: 0.94, rain: 1 },
+  fog: { wind: 0.05, rain: 0 },
+  blizzard: { wind: 0.82, rain: 0.35 },
+  flood: { wind: 0.28, rain: 0.18 },
+  brushfire: { wind: 0.48, rain: 0 },
+  rainbow: { wind: 0.14, rain: 0 },
 };
 
-/** Deterministically choose the weather for the epoch that starts at `epochMs`. */
-export function pickWeather(seed: number, epochMs: number, previous?: WeatherType): WeatherType {
-  const r = hash01(seed, Math.floor(epochMs / 1000), 0x5eed);
+/** Live-sky seasonal odds (live epochs are a few real minutes long). */
+const LIVE_SEASON_WEIGHTS: Record<Season, Array<[WeatherType, number]>> = {
+  spring: [["sunny", 0.36], ["breezy", 0.18], ["rain", 0.26], ["storm", 0.08], ["fog", 0.12]],
+  summer: [["sunny", 0.55], ["breezy", 0.15], ["rain", 0.16], ["storm", 0.08], ["fog", 0.03], ["brushfire", 0.03]],
+  autumn: [["sunny", 0.3], ["breezy", 0.27], ["rain", 0.22], ["storm", 0.07], ["fog", 0.14]],
+  winter: [["sunny", 0.34], ["breezy", 0.26], ["rain", 0.1], ["storm", 0.04], ["fog", 0.08], ["blizzard", 0.18]],
+};
+
+/** Chance a storm hands over to Lowland Flooding. */
+export const STORM_FLOOD_CHANCE = 0.4;
+/** Chance clearing rain (or a receding flood) paints a rainbow sky. */
+export const POST_RAIN_RAINBOW_CHANCE = 0.4;
+/** Chance a sunny dry-spell epoch turns into a brushfire haze. */
+export const DRY_SPELL_BRUSHFIRE_CHANCE = 0.22;
+
+/** Optional seasonal context for the live weather picker. */
+export interface WeatherPickContext {
+  season?: Season;
+  /** Approximate 0..1 time of day when the epoch begins (fog loves mornings). */
+  timeOfDay?: number;
+  drySpell?: boolean;
+}
+
+function weightedPick(table: Array<[WeatherType, number]>, r: number): WeatherType {
+  const total = table.reduce((n, [, w]) => n + w, 0);
   let acc = 0;
-  let pick: WeatherType = "sunny";
-  for (const [w, p] of WEATHER_WEIGHTS) {
-    acc += p;
-    if (r < acc) {
-      pick = w;
-      break;
-    }
+  for (const [w, p] of table) {
+    acc += p / total;
+    if (r < acc) return w;
   }
-  // Two storms in a row feel punishing; soften the second into gentle rain.
+  return table[table.length - 1][0];
+}
+
+/**
+ * Deterministically choose the weather for the epoch that starts at `epochMs`.
+ * Without a season this is the classic four-sky picker; with one, the meadow
+ * gets fog mornings, winter blizzards, storm floods, dry-spell brushfire haze
+ * and rainbows after the rain — all keyed on seed + epoch (offline-safe).
+ */
+export function pickWeather(seed: number, epochMs: number, previous?: WeatherType, ctx?: WeatherPickContext): WeatherType {
+  const key = Math.floor(epochMs / 1000);
+  const r = hash01(seed, key, 0x5eed);
+  if (!ctx?.season) {
+    let pick = weightedPick(WEATHER_WEIGHTS, r);
+    // Two storms in a row feel punishing; soften the second into gentle rain.
+    if (pick === "storm" && previous === "storm") pick = "rain";
+    return pick;
+  }
+  const season = ctx.season;
+  const tod = typeof ctx.timeOfDay === "number" ? ((ctx.timeOfDay % 1) + 1) % 1 : 0.5;
+  const morning = tod >= 0.16 && tod <= 0.42;
+  const table = LIVE_SEASON_WEIGHTS[season].map(([w, p]): [WeatherType, number] => {
+    if (w !== "fog") return [w, p];
+    // Morning Meadow Fog: spring & autumn dawns, rarely in the afternoon.
+    const misty = season === "spring" || season === "autumn";
+    return [w, p * (morning ? (misty ? 3 : 1.6) : 0.4)];
+  });
+  let pick = weightedPick(table, r);
+  const r2 = hash01(seed, key, 0x7a1e);
+  // Heavy storms swell the pond: lowland flooding follows.
+  if (previous === "storm" && r2 < STORM_FLOOD_CHANCE) return "flood";
+  // Clearing rain (or a receding flood) paints a rainbow.
+  if (previous === "flood" && r2 < 0.6) return "rainbow";
+  if (previous === "storm" && (pick === "sunny" || pick === "breezy") && r2 < STORM_FLOOD_CHANCE + POST_RAIN_RAINBOW_CHANCE) return "rainbow";
+  if (previous === "rain" && (pick === "sunny" || pick === "breezy") && r2 < POST_RAIN_RAINBOW_CHANCE) return "rainbow";
+  // Hot summer dry spells occasionally haze into brushfire weather.
+  if (season === "summer" && ctx.drySpell && pick === "sunny" && hash01(seed, key, 0xf1e0) < DRY_SPELL_BRUSHFIRE_CHANCE) pick = "brushfire";
+  if (pick === "brushfire" && season !== "summer") pick = "sunny";
+  if (pick === "blizzard" && season !== "winter") pick = "storm";
+  // Never two punishing skies in a row.
   if (pick === "storm" && previous === "storm") pick = "rain";
+  if (pick === "blizzard" && previous === "blizzard") pick = "breezy";
+  if (pick === "brushfire" && previous === "brushfire") pick = "sunny";
+  if (pick === "rainbow" && previous === "rainbow") pick = "sunny";
   return pick;
+}
+
+/** Live picker context for the epoch starting at `epochMs`, seen from the current clock at `nowMs`. */
+export function weatherContextFor(state: FarmState, epochMs: number, nowMs: number): WeatherPickContext {
+  const c = state.clock;
+  const ahead = (epochMs - nowMs) / 1000 / DAY_LENGTH_SECONDS;
+  return { season: currentSeason(state), timeOfDay: (c?.timeOfDay ?? 0.5) + ahead, drySpell: !!c?.drySpell };
 }
 
 /** Deterministic realistic weather duration (3–7 real minutes). */
@@ -170,6 +250,16 @@ export function isRainy(weather: WeatherType): boolean {
   return weather === "rain" || weather === "storm";
 }
 
+/** Skies that drench the meadow enough to quench embers (rain, storm, flood drizzle, snow, fog). */
+export function isQuenchingWeather(weather: WeatherType): boolean {
+  return weather === "rain" || weather === "storm" || weather === "flood" || weather === "blizzard" || weather === "fog";
+}
+
+/** Skies counted as "storm-like" for animal huddling (thunderstorms & blizzards). */
+export function isStormy(weather: WeatherType): boolean {
+  return weather === "storm" || weather === "blizzard";
+}
+
 export function isNightTime(timeOfDay: number): boolean {
   return timeOfDay < 0.23 || timeOfDay > 0.86;
 }
@@ -179,6 +269,11 @@ const WEATHER_ANNOUNCE: Record<WeatherType, { text: string; tone: ActivityToast[
   breezy: { text: "A soft breeze ripples through the fields.", tone: "info" },
   rain: { text: "Gentle rain begins to water your crops.", tone: "info" },
   storm: { text: "A storm rolls in! Animals are heading for shelter.", tone: "warn" },
+  fog: { text: "A soft morning fog drifts over the meadow — the soil stays cool and damp.", tone: "info" },
+  blizzard: { text: "A winter blizzard swirls in! Snug the herd in the barn — conservatories & lanterns keep beds warm.", tone: "warn" },
+  flood: { text: "The swollen pond spills into the lowlands — puddles everywhere! Ducks, geese & pigs are delighted.", tone: "warn" },
+  brushfire: { text: "Hot dry haze over the meadow — watch the dry grass for embers. Keep ditches & sprinklers wet!", tone: "warn" },
+  rainbow: { text: "A rainbow arches over Hearth Meadow — everything glows!", tone: "success" },
 };
 
 /**
@@ -272,10 +367,11 @@ export function advanceClockAndWeather(
     c.weather = c.nextWeather;
     c.weatherChangedAt = changedAt;
     c.weatherDurationMs = weatherDurationFor(state.seed, changedAt);
-    c.nextWeather = pickWeather(state.seed, changedAt + c.weatherDurationMs, c.weather);
+    const nextAt = changedAt + c.weatherDurationMs;
+    c.nextWeather = pickWeather(state.seed, nextAt, c.weather, weatherContextFor(state, nextAt, nowMs));
     if (c.weather !== previous) {
       if (isRainy(c.weather)) rainOccurred = true;
-      const a = WEATHER_ANNOUNCE[c.weather];
+      const a = WEATHER_ANNOUNCE[c.weather] ?? WEATHER_ANNOUNCE.sunny;
       pushFarmEvent(state, a.text, a.tone, nowMs, "weather");
     }
   }
@@ -290,7 +386,7 @@ export function advanceClockAndWeather(
   }
 
   // --- Smooth wind / rain ramps ---
-  const target = WEATHER_TARGETS[c.weather];
+  const target = WEATHER_TARGETS[c.weather] ?? WEATHER_TARGETS.sunny;
   const k = 1 - Math.exp(-dt / 8);
   const gust =
     Math.sin(nowMs / 2300 + (state.seed % 97)) * 0.06 + Math.sin(nowMs / 5100 + 1.7) * 0.04;
@@ -317,16 +413,16 @@ export function advanceClockAndWeather(
 
 export const FORECAST_DAYS = 5;
 
-/** Seasonal almanac weather odds (sunny, breezy, rain, storm). */
+/** Seasonal almanac weather odds (fog in misty seasons, blizzards in winter, brushfire haze in summer). */
 const SEASON_WEATHER_WEIGHTS: Record<Season, Array<[WeatherType, number]>> = {
-  spring: [["sunny", 0.4], ["breezy", 0.2], ["rain", 0.3], ["storm", 0.1]],
-  summer: [["sunny", 0.6], ["breezy", 0.15], ["rain", 0.17], ["storm", 0.08]],
-  autumn: [["sunny", 0.32], ["breezy", 0.33], ["rain", 0.25], ["storm", 0.1]],
-  winter: [["sunny", 0.38], ["breezy", 0.32], ["rain", 0.2], ["storm", 0.1]],
+  spring: [["sunny", 0.36], ["breezy", 0.18], ["rain", 0.24], ["storm", 0.1], ["fog", 0.12]],
+  summer: [["sunny", 0.54], ["breezy", 0.13], ["rain", 0.14], ["storm", 0.1], ["fog", 0.03], ["brushfire", 0.06]],
+  autumn: [["sunny", 0.28], ["breezy", 0.3], ["rain", 0.22], ["storm", 0.08], ["fog", 0.12]],
+  winter: [["sunny", 0.32], ["breezy", 0.28], ["rain", 0.1], ["storm", 0.06], ["fog", 0.06], ["blizzard", 0.18]],
 };
 
-function forecastNote(weather: WeatherType, drySpell: boolean, gustyFrost: boolean): string {
-  if (drySpell) return "Dry spell — irrigation ditches keep beds moist";
+function forecastNote(weather: WeatherType, drySpell: boolean, gustyFrost: boolean, brushfireRisk = false, floodRisk = false): string {
+  if (drySpell) return brushfireRisk ? "Dry spell & ember risk — keep ditches & sprinklers wet" : "Dry spell — irrigation ditches keep beds moist";
   if (gustyFrost) return "Gusty frost — hedgerows shelter the beds";
   switch (weather) {
     case "sunny":
@@ -335,9 +431,24 @@ function forecastNote(weather: WeatherType, drySpell: boolean, gustyFrost: boole
       return "Soft breeze over the fields";
     case "rain":
       return "Gentle rain waters the crops";
+    case "fog":
+      return "Morning meadow fog — soil stays damp, frogs sing";
+    case "blizzard":
+      return "Blizzard — conservatories, lanterns & hedgerows shelter beds";
+    case "flood":
+      return "Lowland flooding — puddles leave fertile silt behind";
+    case "brushfire":
+      return "Brushfire haze — douse embers from the pond";
+    case "rainbow":
+      return "Rainbow skies after the rain";
     default:
-      return "Storm — animals head for shelter";
+      return floodRisk ? "Heavy storm — lowlands may flood" : "Storm — animals head for shelter";
   }
+}
+
+/** Base almanac weather draw for a day (no carry-over from yesterday). */
+function baseForecastWeather(seed: number, day: number, season: Season): WeatherType {
+  return weightedPick(SEASON_WEATHER_WEIGHTS[season], hash01(seed, day, 0xa1a7));
 }
 
 /** The season `offset` days after a clock at (season, dayInSeason). */
@@ -349,24 +460,24 @@ export function seasonAfterDays(season: Season, dayInSeason: number, offset: num
 
 /** Deterministic almanac entry for absolute in-game day `day` in `season`. */
 export function forecastForDay(seed: number, day: number, season: Season, dayOffset = 0): ForecastDay {
-  const r = hash01(seed, day, 0xa1a7);
-  let acc = 0;
-  let weather: WeatherType = "sunny";
-  for (const [w, p] of SEASON_WEATHER_WEIGHTS[season]) {
-    acc += p;
-    if (r < acc) {
-      weather = w;
-      break;
-    }
-  }
+  let weather = baseForecastWeather(seed, day, season);
+  // Yesterday's sky carries over: storms flood the lowlands, rain clears to rainbows.
+  const yesterday = baseForecastWeather(seed, day - 1, season);
+  const carry = hash01(seed, day, 0xca77);
+  if (yesterday === "storm" && season !== "winter" && weather !== "storm" && carry < 0.35) weather = "flood";
+  else if ((yesterday === "rain" || yesterday === "storm") && weather === "sunny" && carry < 0.7) weather = "rainbow";
   const hazard = hash01(seed, day, 0xd5e1);
   const drySpell = season === "summer" && weather === "sunny" && hazard < 0.6;
   const gustyFrost =
     (season === "autumn" && weather === "breezy" && hazard < 0.65) ||
     (season === "winter" && (weather === "breezy" || weather === "sunny") && hazard < 0.55);
-  const out: ForecastDay = { dayOffset, season, weather, note: forecastNote(weather, drySpell, gustyFrost) };
+  const brushfireRisk = season === "summer" && (weather === "brushfire" || (drySpell && hash01(seed, day, 0xb0f1) < 0.45));
+  const floodRisk = weather === "flood" || (weather === "storm" && season !== "winter" && hash01(seed, day, 0xf10d) < 0.5);
+  const out: ForecastDay = { dayOffset, season, weather, note: forecastNote(weather, drySpell, gustyFrost, brushfireRisk, floodRisk) };
   if (drySpell) out.drySpell = true;
   if (gustyFrost) out.gustyFrost = true;
+  if (brushfireRisk) out.brushfireRisk = true;
+  if (floodRisk) out.floodRisk = true;
   return out;
 }
 

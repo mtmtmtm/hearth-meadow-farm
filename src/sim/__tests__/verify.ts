@@ -26,6 +26,8 @@ const engine: typeof import("../engine") = await import("../engine");
 const { applyPlayerAction, createInitialFarmState, ensureFarmStateUpgraded, recomputeEnclosures, simulateOfflineElapsed, tickSimulation } = engine;
 const catalog: typeof import("../../lib/catalog") = await import("../../lib/catalog");
 const { BABY_GROW_SECONDS, FARMER_ROSTER, MAX_FARMERS } = catalog;
+/** Every species (new Animal Houses & legacy coops welcome them all by default). */
+const ALL_SPECIES_SORTED = [...catalog.ANIMAL_SPECIES_LIST].sort();
 const typesMod: typeof import("../../lib/types") = await import("../../lib/types");
 const { getTile } = typesMod;
 
@@ -1618,7 +1620,7 @@ test("set_coop_species: dedupes/validates, allows empty, only on an Animal House
   // every set_coop_species below clicks that secondary tile.
   const coop = getTile(s, 22, 16)!.structure!;
   assert.equal(getTile(s, 23, 16)!.structure!.isPart, true);
-  assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"], "starter coop welcomes all");
+  assert.deepEqual([...coop.assignedSpecies!].sort(), ALL_SPECIES_SORTED, "starter coop welcomes all");
 
   const r = act(s, { type: "set_coop_species", x: 23, z: 16, species: ["duck", "chicken", "duck"] });
   assert.ok(r.ok, r.message);
@@ -1639,7 +1641,7 @@ test("set_coop_species: dedupes/validates, allows empty, only on an Animal House
   delete coop.assignedSpecies;
   delete (s.inventory.machinery as Partial<Record<string, number>>).coop;
   ensureFarmStateUpgraded(s);
-  assert.deepEqual([...coop.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"]);
+  assert.deepEqual([...coop.assignedSpecies!].sort(), ALL_SPECIES_SORTED);
   assert.equal(s.inventory.machinery.coop, 0);
 });
 
@@ -1665,7 +1667,7 @@ test("Animal Houses route new animals: ducks to the duck pen, cows to the cow pe
   assert.ok(placed.ok, placed.message);
   const house2 = getTile(s, 14, 21)!.structure!;
   assert.equal(house2.type, "coop");
-  assert.deepEqual([...house2.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"], "new houses welcome all by default");
+  assert.deepEqual([...house2.assignedSpecies!].sort(), ALL_SPECIES_SORTED, "new houses welcome all by default");
   const cowPen = getTile(s, 12, 21)!.enclosureId!;
   assert.ok(cowPen !== null && cowPen !== starterPen, "second closed pen");
   assert.ok(act(s, { type: "set_coop_species", x: 14, z: 21, species: ["cow"] }).ok);
@@ -3503,7 +3505,7 @@ test("legacy 1×1 saves grow buildings into free footprints and keep tightly pac
   const house = getTile(legacy, 23, 16)!.structure!;
   assert.deepEqual([house.footprintW, house.footprintH], [1, 1], "boxed-in coop stays 1×1");
   assert.equal(JSON.stringify(getTile(legacy, 24, 16)!.structure), fenceBefore, "the fence is untouched");
-  assert.deepEqual([...house.assignedSpecies!].sort(), ["chicken", "cow", "duck", "sheep"]);
+  assert.deepEqual([...house.assignedSpecies!].sort(), ALL_SPECIES_SORTED);
   const w = getTile(legacy, 15, 11)!.structure!;
   assert.deepEqual([w.footprintW, w.footprintH], [2, 2], "legacy Warehouse grew to 2×2");
   assert.equal(getTile(legacy, 16, 12)!.structure!.isPart, true);
@@ -4759,6 +4761,558 @@ test("ecology state upgrades older saves and round-trips through JSON", () => {
   runFor(copy, 20, end, 0.5);
   assert.ok(getTile(copy, 10, 20)!.structure!.honeyProgress! > getTile(live, 10, 20)!.structure!.honeyProgress!);
   assertSane(copy);
+});
+
+/* ------------------------------------------------------------------ */
+/* Weather + Animals + Crops expansion                                 */
+/* ------------------------------------------------------------------ */
+
+console.log("\nWeather + Animals + Crops — fog, blizzard, flood, brushfire, rainbows, new livestock & crops");
+
+/** A calm lab farm with every grass tile at `moisture`, long-lasting weather and the clock at noon. */
+function wxLab(weather: import("../../lib/types").WeatherType = "sunny", season?: "spring" | "summer" | "autumn" | "winter"): FarmState {
+  const s = ecoLab();
+  if (season) assert.ok(act(s, { type: "set_season_debug", season }).ok);
+  s.clock.weather = weather;
+  s.clock.nextWeather = weather;
+  s.clock.weatherChangedAt = T0;
+  s.clock.weatherDurationMs = 3_600_000;
+  s.clock.rainIntensity = 0;
+  s.clock.timeOfDay = 0.5;
+  s.clock.drySpell = false;
+  s.clock.gustyFrost = false;
+  return s;
+}
+
+test("almanac & live sky include fog, blizzard, flood, brushfire & rainbow (seasonal, deterministic, with risk flags)", () => {
+  const s = createInitialFarmState(T0);
+  const span = (season: "spring" | "summer" | "autumn" | "winter") =>
+    Array.from({ length: 240 }, (_, d) => weatherMod.forecastForDay(s.seed, d + 1, season));
+  const has = (season: Parameters<typeof span>[0], w: string) => span(season).some((d) => d.weather === w);
+  assert.ok(has("spring", "fog") && has("autumn", "fog"), "misty-season fog");
+  assert.ok(has("winter", "blizzard") && !has("spring", "blizzard") && !has("summer", "blizzard"), "blizzards only in winter");
+  assert.ok(has("summer", "brushfire") && !has("winter", "brushfire") && !has("spring", "brushfire"), "brushfire haze only in summer");
+  assert.ok(has("spring", "flood") && has("spring", "rainbow"), "storms flood, rain clears to rainbows");
+  assert.ok(span("summer").some((d) => d.brushfireRisk) && span("summer").filter((d) => d.weather === "brushfire").every((d) => d.brushfireRisk));
+  assert.ok(span("winter").every((d) => !d.brushfireRisk), "no ember risk in winter");
+  assert.ok(span("spring").some((d) => d.floodRisk) && span("spring").filter((d) => d.weather === "flood").every((d) => d.floodRisk));
+  assert.ok(span("summer").every((d) => d.note.length > 0));
+  assert.deepEqual(span("autumn"), span("autumn"), "deterministic");
+  // Live sky: classic four without a season, the seasonal palette with one.
+  const live = (prev: import("../../lib/types").WeatherType | undefined, ctx?: Parameters<typeof weatherMod.pickWeather>[3]) =>
+    Array.from({ length: 400 }, (_, i) => weatherMod.pickWeather(s.seed, T0 + i * 300_000, prev, ctx));
+  assert.ok(live("sunny").every((w) => ["sunny", "breezy", "rain", "storm"].includes(w)), "legacy picker unchanged");
+  assert.ok(live("sunny", { season: "winter" }).includes("blizzard"));
+  assert.ok(!live("sunny", { season: "spring" }).includes("blizzard"));
+  const springMornings = live("sunny", { season: "spring", timeOfDay: 0.25 }).filter((w) => w === "fog").length;
+  const springAfternoons = live("sunny", { season: "spring", timeOfDay: 0.65 }).filter((w) => w === "fog").length;
+  assert.ok(springMornings > springAfternoons * 2, `fog favors mornings (${springMornings} vs ${springAfternoons})`);
+  assert.ok(live("storm", { season: "spring" }).includes("flood"), "storms hand over to lowland flooding");
+  assert.ok(live("rain", { season: "spring" }).includes("rainbow") && live("flood", { season: "autumn" }).includes("rainbow"));
+  assert.ok(live("sunny", { season: "summer", drySpell: true }).includes("brushfire"));
+  assert.ok(!live("sunny", { season: "autumn", drySpell: true }).includes("brushfire"));
+  assert.ok(!live("flood", { season: "spring" }).includes("flood"), "floods only follow storms");
+});
+
+test("set_weather_debug accepts every WeatherType and rejects junk", () => {
+  const s = createInitialFarmState(T0);
+  for (const w of engine.ALL_WEATHER_TYPES) {
+    const r = act(s, { type: "set_weather_debug", weather: w });
+    assert.ok(r.ok, r.message);
+    assert.equal(s.clock.weather, w);
+    assert.ok(engine.ALL_WEATHER_TYPES.includes(s.clock.nextWeather));
+  }
+  assert.equal(engine.ALL_WEATHER_TYPES.length, 9);
+  assert.equal(act(s, { type: "set_weather_debug", weather: "hail" as never }).ok, false);
+  runFor(s, 30, T0, 0.5);
+  assertSane(s);
+});
+
+test("Morning Meadow Fog slows soil drying (and frogs love it)", () => {
+  const drop = (weather: "sunny" | "fog") => {
+    const s = wxLab(weather);
+    const bed = getTile(s, 10, 22)!;
+    bed.ground = "soil";
+    bed.moisture = 0.7;
+    runFor(s, 60, T0, 0.5);
+    return 0.7 - bed.moisture;
+  };
+  const sunny = drop("sunny");
+  const fog = drop("fog");
+  assert.ok(sunny > 0.05, `sun dries the bed (${sunny.toFixed(3)})`);
+  assert.ok(fog < sunny * 0.45, `fog keeps it damp (${fog.toFixed(3)} vs ${sunny.toFixed(3)})`);
+  const s = wxLab("fog");
+  const bed = getTile(s, 12, 24)!;
+  plantCrop(bed, "turnip");
+  assert.ok(cropsMod.computeCropEnvironment(s, bed, T0).factors.includes("Meadow Fog"));
+});
+
+test("Winter Blizzard chills exposed beds; conservatory, lanterns & hedgerows shelter them; potatoes are frost-hardy", () => {
+  const s = wxLab("blizzard", "winter");
+  const exposed = getTile(s, 17, 26)!;
+  plantCrop(exposed, "turnip");
+  const env = (t: Tile) => cropsMod.computeCropEnvironment(s, t, T0);
+  assert.ok(env(exposed).factors.includes("Blizzard Chill"));
+  assert.equal(cropsMod.blizzardShelter(s, exposed.x, exposed.z), null);
+  // Glass Conservatory.
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 17, machineryId: "greenhouse" }).ok);
+  const warm = getTile(s, 13, 19)!;
+  plantCrop(warm, "turnip");
+  assert.equal(cropsMod.blizzardShelter(s, warm.x, warm.z), "Conservatory Shelter");
+  assert.ok(env(warm).factors.includes("Conservatory Shelter") && !env(warm).factors.includes("Blizzard Chill"));
+  assert.ok(env(warm).multiplier > env(exposed).multiplier);
+  // Lantern glow.
+  const lit = getTile(s, 9, 22)!;
+  plantCrop(lit, "turnip");
+  assert.ok(act(s, { type: "place_machinery", x: 9, z: 23, machineryId: "lantern" }).ok);
+  assert.equal(cropsMod.blizzardShelter(s, lit.x, lit.z), "Lantern Glow");
+  // Hedgerow windbreak upwind.
+  const [wx, wz] = cropsMod.WIND_VECTORS[s.clock.windDirection!];
+  const lee = getTile(s, 13, 26)!;
+  plantCrop(lee, "turnip");
+  const hedge = getTile(s, lee.x - wx, lee.z - wz)!;
+  hedge.structure = { type: "hedgerow" } as never;
+  assert.equal(cropsMod.blizzardShelter(s, lee.x, lee.z), "Hedgerow Shelter");
+  // Frost-hardy potatoes barely mind.
+  const spud = getTile(s, 16, 26)!;
+  plantCrop(spud, "potato");
+  assert.ok(env(spud).factors.includes("Frost-Hardy Roots"));
+  assert.ok(env(spud).multiplier > env(exposed).multiplier * 1.4, "potatoes shrug off the chill");
+  // Animals huddle & births pause through the blizzard; the farm stays sane.
+  runFor(s, 20, T0, 0.5);
+  assertSane(s);
+});
+
+test("Lowland Flooding puddles low tiles & pond banks after storms, delights puddle-lovers, then recedes into fertile silt", () => {
+  const s = wxLab("flood", "spring");
+  runFor(s, 120, T0, 0.5);
+  const flooded = s.tiles.filter((t) => t.flooded);
+  assert.ok(flooded.length > 5, `puddles spread (${flooded.length})`);
+  assert.ok(flooded.length <= cropsMod.MAX_FLOODED_TILES);
+  assert.equal(s.clock.flooding, true);
+  assert.ok(flooded.every((t) => t.ground !== "water" && !t.structure && !t.hasDitch));
+  assert.ok(
+    flooded.every((t) => t.elevation <= cropsMod.FLOOD_LOWLAND_ELEVATION || [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => getTile(s, t.x + dx, t.z + dz)?.ground === "water")),
+    "only lowlands & pond banks flood"
+  );
+  assert.ok(flooded.every((t) => t.moisture >= 0.99), "puddles are soaked");
+  // The flood passes: puddles soak away, leaving +0.15 fertile silt.
+  const before = new Map(flooded.map((t) => [t, cropsMod.fertilityOf(t)]));
+  s.clock.weather = "sunny";
+  s.clock.nextWeather = "sunny";
+  s.clock.rainIntensity = 0;
+  let now = T0 + 120_000;
+  for (let i = 0; i < 200 && s.tiles.some((t) => t.flooded); i++) now = runFor(s, 10, now, 1);
+  assert.ok(!s.tiles.some((t) => t.flooded), "every puddle receded");
+  assert.equal(s.clock.flooding, undefined);
+  for (const [t, f] of before) assert.ok(cropsMod.fertilityOf(t) >= Math.min(1, f + cropsMod.FLOOD_SILT_FERTILITY) - 1e-9, `silt on ${t.x},${t.z}`);
+  // Direct recede helper + wet ditches drain puddles faster.
+  const t = getTile(s, 12, 20)!;
+  t.flooded = true;
+  t.fertility = 0.5;
+  cropsMod.recedeFloodTile(t);
+  assert.ok(!t.flooded && Math.abs(t.fertility - 0.65) < 1e-9);
+  assert.ok(cropsMod.FLOOD_DITCH_DRAIN > 1);
+  const drainRace = (ditch: boolean) => {
+    const r = wxLab("sunny", "spring");
+    for (let i = 0; i < 6; i++) {
+      const p = getTile(r, 9 + i, 18)!;
+      p.flooded = true;
+      if (ditch) Object.assign(getTile(r, 9 + i, 19)!, { hasDitch: true, ditchWet: true, ditchClogged: false });
+    }
+    let n = 0;
+    for (let k = 0; k < 120; k++) {
+      cropsMod.tickWeatherHazards(r, 0.5, T0 + k * 500);
+      n += [0, 1, 2, 3, 4, 5].filter((i) => !getTile(r, 9 + i, 18)!.flooded).length;
+    }
+    return n;
+  };
+  assert.ok(drainRace(true) > drainRace(false), "ditch-side puddles drain sooner");
+  // Pigs (and ducks & geese) love puddles.
+  const mood = (puddles: boolean) => {
+    const r = wxLab("rain", "spring");
+    r.clock.rainIntensity = 0.7;
+    const pig = act(r, { type: "buy_animal", species: "pig", x: 21, z: 18 });
+    assert.ok(pig.ok, pig.message);
+    if (puddles) for (const p of r.tiles) if (p.enclosureId !== null && !p.structure && p.ground !== "water") p.flooded = true;
+    const a = r.animals.find((x) => x.species === "pig")!;
+    a.happiness = 60;
+    runFor(r, 30, T0, 0.5);
+    return a.happiness;
+  };
+  assert.ok(mood(true) > mood(false) + 1, "the pig is happier in the mud");
+  assertSane(s);
+});
+
+test("Meadow Brushfire: embers spark on dry summer grass away from water; douse_fire, sprinklers, wet ditches, rain & the crew put them out", () => {
+  const dryLab = () => {
+    const s = wxLab("brushfire", "summer");
+    for (const t of s.tiles) if (t.ground === "grass" || t.ground === "meadow_flower") t.moisture = 0.15;
+    return s;
+  };
+  const s = dryLab();
+  // Pond banks never catch.
+  const bank = getTile(s, 20, 23)!;
+  if (bank.ground !== "water") {
+    bank.ground = "grass";
+    bank.structure = null;
+    bank.crop = null;
+    bank.moisture = 0.1;
+    assert.equal(cropsMod.isEmberTinder(s, bank), false, "water nearby keeps the bank safe");
+  }
+  // Natural sparks under brushfire haze.
+  let sparked = 0;
+  for (let k = 0; k < 300; k++) sparked += cropsMod.tickWeatherHazards(s, 1, T0 + k * 1000).embersSparked;
+  assert.ok(sparked > 0, "brushfire haze sparks embers");
+  // A fresh ember via the debug sky + douse_fire action.
+  const d = dryLab();
+  d.farmers = [];
+  assert.ok(act(d, { type: "set_weather_debug", weather: "brushfire" }).ok);
+  let fire = d.tiles.find((t) => t.onFire)!;
+  assert.ok(fire, "debug brushfire sparks an ember");
+  assert.equal(d.clock.brushfire, true);
+  for (let dz = -cropsMod.FIRE_WATER_SAFE_RADIUS; dz <= cropsMod.FIRE_WATER_SAFE_RADIUS; dz++)
+    for (let dx = -cropsMod.FIRE_WATER_SAFE_RADIUS; dx <= cropsMod.FIRE_WATER_SAFE_RADIUS; dx++)
+      assert.notEqual(getTile(d, fire.x + dx, fire.z + dz)?.ground, "water", "embers spark away from the pond");
+  const chores = cropsMod.planDouseFireChores(d);
+  assert.equal(chores.length, 1);
+  assert.equal(chores[0].kind, "douse_fire");
+  assert.equal(getTile(d, chores[0].sourceX!, chores[0].sourceZ!)!.ground, "water", "bucket filled at the pond");
+  assert.equal(act(d, { type: "douse_fire", x: 12, z: 12 }).ok || getTile(d, 12, 12)!.onFire === true, false, "nothing burning there");
+  const doused = act(d, { type: "douse_fire", x: fire.x, z: fire.z });
+  assert.ok(doused.ok, doused.message);
+  assert.equal(doused.sound, "water");
+  assert.ok(!fire.onFire && fire.moisture >= 0.5);
+  assert.equal(d.clock.brushfire, undefined);
+  // A misting sprinkler auto-extinguishes.
+  fire = cropsMod.sparkEmber(d, T0)!;
+  assert.ok(fire);
+  const spot = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => getTile(d, fire.x + dx, fire.z + dz)!).find((n) => n && !n.structure && !n.crop && n.ground !== "water")!;
+  assert.ok(act(d, { type: "place_machinery", x: spot.x, z: spot.z, machineryId: "sprinkler" }).ok);
+  assert.ok(cropsMod.tickWeatherHazards(d, 0.5, T0 + 1000).embersDoused >= 1);
+  assert.ok(!fire.onFire, "sprinkler misted it out");
+  // A wet irrigation ditch nearby quenches it.
+  const e = dryLab();
+  e.farmers = [];
+  const f2 = cropsMod.sparkEmber(e, T0)!;
+  Object.assign(getTile(e, f2.x + 1, f2.z) ?? getTile(e, f2.x - 1, f2.z)!, { hasDitch: true, ditchWet: true, ditchClogged: false });
+  cropsMod.tickWeatherHazards(e, 0.5, T0 + 1000);
+  assert.ok(!f2.onFire, "wet ditch quenched it");
+  // Rain quenches every ember.
+  const r = dryLab();
+  r.farmers = [];
+  const f3 = cropsMod.sparkEmber(r, T0)!;
+  r.clock.weather = "rain";
+  cropsMod.tickWeatherHazards(r, 0.5, T0 + 1000);
+  assert.ok(!f3.onFire);
+  // The crew bucket brigade handles embers on its own (also while you're away).
+  const c = dryLab();
+  assert.ok(act(c, { type: "set_season_debug", season: "spring" }).ok);
+  c.clock.weather = "sunny";
+  cropsMod.sparkEmber(c, T0);
+  let now = T0;
+  for (let k = 0; k < 900 && c.tiles.some((t) => t.onFire); k++) {
+    now += 1000;
+    cropsMod.tickWeatherHazards(c, 1, now);
+  }
+  assert.ok(!c.tiles.some((t) => t.onFire), "embers never linger forever");
+  assert.equal(c.clock.brushfire, undefined);
+  assert.ok(c.recentEvents.some((ev) => ev.id.startsWith("douse-") || ev.id.startsWith("brushfire-")));
+  runFor(s, 20, T0 + 300_000, 0.5);
+  assertSane(s);
+});
+
+/** Current world event type (read through a function so TS doesn't narrow after `activeEvent = null`). */
+const eventType = (st: FarmState) => st.activeEvent?.type;
+
+test("Rainbow skies & the Double Rainbow world event (brighter than the Sunbreak Rainbow)", () => {
+  const s = wxLab("rainbow", "spring");
+  const bed = getTile(s, 12, 24)!;
+  plantCrop(bed, "turnip");
+  assert.ok(cropsMod.computeCropEnvironment(s, bed, T0).factors.includes("Rainbow Glow"));
+  // A flood clearing into a rainbow sky always doubles up.
+  s.activeEvent = null;
+  eventsMod.tickWorldEvents(s, "flood", 0.1, T0);
+  assert.equal(eventType(s), "double_rainbow");
+  assert.ok(catalog.FARM_EVENTS_CATALOG.double_rainbow, "event catalog entry");
+  const env = cropsMod.computeCropEnvironment(s, bed, T0 + 1000);
+  assert.ok(env.factors.includes("Double Rainbow"));
+  assert.ok(eventsMod.DOUBLE_RAINBOW_CROP_GROWTH > eventsMod.RAINBOW_CROP_GROWTH, "brighter than rainbow_bloom");
+  assert.ok(eventsMod.eventFishGrowthMultiplier(s, T0 + 1000) >= eventsMod.DOUBLE_RAINBOW_FISH_GROWTH);
+  assert.ok(eventsMod.isRainbowEventActive(s, T0 + 1000));
+  // The crew & herd beam under it.
+  const crew = s.farmers[0];
+  crew.mood = 50;
+  runFor(s, 20, T0 + 1000, 0.5);
+  assert.ok(crew.mood! > 50);
+  // The last flood puddle soaking away can crown the meadow with a Double Rainbow.
+  let crowned = false;
+  for (let i = 0; i < 30 && !crowned; i++) {
+    const r = wxLab("sunny", "spring");
+    r.activeEvent = null;
+    eventsMod.tickWorldEvents(r, "sunny", 0.1, T0 + i * 7919, { floodReceded: true });
+    crowned = eventType(r) === "double_rainbow";
+  }
+  assert.ok(crowned);
+  // Plain rain clearing to a rainbow sky paints a rainbow (single or double).
+  const p = wxLab("rainbow", "spring");
+  p.activeEvent = null;
+  eventsMod.tickWorldEvents(p, "rain", 0.1, T0);
+  assert.ok(eventType(p) === "rainbow_bloom" || eventType(p) === "double_rainbow");
+});
+
+test("new livestock: buy pig / goat / goose / horse with their own sounds, products & behaviours", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  const expected = { pig: "truffle", goat: "goat_milk", goose: "goose_egg" } as const;
+  for (const species of ["pig", "goat", "goose", "horse"] as const) {
+    const r = act(s, { type: "buy_animal", species, x: 21, z: 18 });
+    assert.ok(r.ok, r.message);
+    assert.equal(r.sound, species);
+    assert.equal(r.coinsDelta, -catalog.ANIMAL_CATALOG[species].buyPrice);
+  }
+  for (const [species, product] of Object.entries(expected) as Array<[keyof typeof expected, (typeof expected)[keyof typeof expected]]>) {
+    const a = s.animals.find((x) => x.species === species)!;
+    assert.ok(a.enclosed, `${species} settled into the pen`);
+    assert.ok(engine.speciesHasProduct(species));
+    a.productReady = true;
+    const before = s.inventory.harvest[product] ?? 0;
+    const res = act(s, { type: "interact_animal", animalId: a.id });
+    assert.ok(res.ok, res.message);
+    assert.match(res.message!, new RegExp(catalog.ANIMAL_CATALOG[species].productName!));
+    assert.equal(s.inventory.harvest[product], before + 1, `${product} into the Warehouse`);
+    assert.ok(catalog.HARVEST_ITEMS[product], `${product} is a market item`);
+    const sold = act(s, { type: "sell_harvest", itemId: product, quantity: 1 });
+    assert.ok(sold.ok, sold.message);
+  }
+  // Natural production: a fed, happy goose lays within a few minutes.
+  const goose = s.animals.find((x) => x.species === "goose")!;
+  goose.productReady = false;
+  goose.productProgress = 0;
+  let now = T0;
+  for (let i = 0; i < 60 && !goose.productReady; i++) {
+    goose.hunger = 90;
+    now = runFor(s, 10, now, 1);
+  }
+  assert.ok(goose.productReady, "the goose laid a Large Goose Egg");
+  // Behaviours: pigs root, geese honk, horses prance.
+  const seen = new Set<string>();
+  for (let i = 0; i < 60; i++) {
+    for (const a of s.animals) {
+      a.hunger = 90;
+      seen.add(`${a.species}:${a.state}`);
+    }
+    s.clock.timeOfDay = 0.5;
+    s.clock.weather = "sunny";
+    now = runFor(s, 5, now, 0.5);
+  }
+  assert.ok(seen.has("pig:rooting"), "pigs root for truffles");
+  assert.ok(seen.has("goose:honking"), "geese honk");
+  assert.ok(seen.has("horse:prancing"), "the Clydesdale prances");
+  // Geese swim like ducks.
+  const water = s.tiles.find((t) => t.ground === "water" && t.enclosureId === null && s.unlockedParcels.includes(t.parcelId))!;
+  const loose = { ...goose, enclosureId: null };
+  assert.ok(animalsMod.canAnimalOccupy(s, loose, water.x, water.z));
+  assert.ok(!animalsMod.canAnimalOccupy(s, { ...loose, species: "pig" }, water.x, water.z), "pigs stay on the bank");
+  // Babies inherit lineage like everyone else.
+  assert.equal(catalog.BABY_LABELS.goose, "Gosling");
+  assert.ok(animalsMod.fittingTraits("goat").length > 0);
+  assertSane(s);
+});
+
+test("guard geese honk crows off fields & shoo foxes; goats tidy hedgerows; pigs compost soil", () => {
+  const s = ecoLab();
+  const r = act(s, { type: "buy_animal", species: "goose", x: 12, z: 20 });
+  assert.ok(r.ok, r.message);
+  const goose = s.animals.find((a) => a.species === "goose")!;
+  goose.x = 12.5;
+  goose.z = 20.5;
+  const bed = getTile(s, 13, 21)!;
+  plantCrop(bed, "wheat", 0.7);
+  bed.pest = { type: "crow", spawnedAt: T0, severity: 0.5 };
+  assert.ok(cropsMod.isGooseGuarded(s, 13, 21));
+  assert.equal(animalsMod.honkAwayCrows(s, goose, T0), 1);
+  assert.equal(bed.pest, null, "crow chased off");
+  // Foxes scamper from a guard goose.
+  s.wildlife = [{ id: "fox-1", species: "fox", x: 13.5, z: 21.5, facing: 1, state: "idle", stateTimer: 5, variantSeed: 0.3 }];
+  s.companions = [];
+  engine.tickWildlife(s, 0.2, T0 + 500);
+  assert.equal(s.wildlife.find((w) => w.id === "fox-1")?.state ?? "flee", "flee");
+  // Goats nibble overgrown hedgerows tidy.
+  assert.ok(act(s, { type: "buy_animal", species: "goat", x: 15, z: 25 }).ok);
+  const goat = s.animals.find((a) => a.species === "goat")!;
+  goat.x = 15.5;
+  goat.z = 25.5;
+  const hedge = getTile(s, 16, 25)!;
+  hedge.structure = { type: "hedgerow", overgrown: true } as never;
+  assert.ok(animalsMod.tidyHedgerows(s, goat, animalsMod.GOAT_TIDY_SECONDS, T0));
+  assert.equal((hedge.structure as { overgrown?: boolean }).overgrown, false);
+  // Happy pigs compost nearby soil (Pasture Compost).
+  assert.ok(act(s, { type: "buy_animal", species: "pig", x: 9, z: 26 }).ok);
+  const pig = s.animals.find((a) => a.species === "pig")!;
+  pig.happiness = 90;
+  assert.ok(cropsMod.collectPastureAnimals(s).some(([x, z]) => x === Math.floor(pig.x) && z === Math.floor(pig.z)));
+});
+
+test("Clydesdale horse: no market product, but lifts nearby crew morale & work speed and shines at the fair", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  assert.equal(catalog.ANIMAL_CATALOG.horse.productId, undefined);
+  assert.equal(engine.speciesHasProduct("horse"), false);
+  const farmer = s.farmers[0];
+  farmer.x = 21.5;
+  farmer.z = 14.5;
+  const base = engine.farmerWorkSpeedMultiplier(farmer, "crops", s, T0);
+  assert.ok(act(s, { type: "buy_animal", species: "horse", x: 21, z: 17 }).ok);
+  const horse = s.animals.find((a) => a.species === "horse")!;
+  assert.ok(progressionMod.isNearMoraleHorse(s, farmer));
+  const boosted = engine.farmerWorkSpeedMultiplier(farmer, "crops", s, T0);
+  assert.ok(Math.abs(boosted / base - (1 + progressionMod.HORSE_MORALE_SPEED)) < 1e-9, `+8% work speed (${base} → ${boosted})`);
+  // The live crew-buff path (used by the farmer controller without state) agrees.
+  progressionMod.refreshCrewBuffs(s, T0);
+  assert.ok(Math.abs(engine.farmerWorkSpeedMultiplier(farmer, "crops") - boosted) < 1e-9);
+  // Far away, no buff.
+  farmer.x = 10.5;
+  farmer.z = 25.5;
+  assert.ok(!progressionMod.isNearMoraleHorse(s, farmer));
+  // Crew mood drifts higher beside the horse.
+  farmer.x = 21.5;
+  farmer.z = 14.5;
+  farmer.mood = 62;
+  s.activeEvent = null;
+  progressionMod.tickProgression(s, 60, T0 + 60_000, 0);
+  assert.ok(farmer.mood > 62, "happier crew");
+  // No product ever accrues; petting works without a harvest.
+  runFor(s, 120, T0, 1);
+  assert.equal(horse.productReady, false);
+  assert.equal(horse.productProgress, 0);
+  const pet = act(s, { type: "interact_animal", animalId: horse.id });
+  assert.ok(pet.ok, pet.message);
+  assert.equal(pet.sound, "horse");
+  assert.doesNotMatch(pet.message!, /Collected/);
+  // County Fair show-stopper.
+  const cow = s.animals.find((a) => a.species === "cow")!;
+  const twin = { ...cow, species: "horse" as const, traits: cow.traits, generation: cow.generation, happiness: cow.happiness, isBaby: false };
+  assert.equal(progressionMod.scoreAnimalEntry(twin, 0.5) - progressionMod.scoreAnimalEntry({ ...cow, isBaby: false }, 0.5), progressionMod.HORSE_SHOW_BONUS);
+  assertSane(s);
+});
+
+test("new crops: plant & harvest sweet corn, lavender, blueberry, potato, honeydew & cherry trees", () => {
+  const s = ecoLab();
+  const crops = ["sweet_corn", "lavender", "blueberry", "potato", "honeydew", "cherry_tree"] as const;
+  crops.forEach((id, i) => {
+    s.inventory.seeds[id] = 1;
+    const t = getTile(s, 9 + i, 26)!;
+    t.ground = "soil";
+    t.moisture = 0.8;
+    const p = act(s, { type: "plant", x: t.x, z: t.z, cropId: id });
+    assert.ok(p.ok, p.message);
+    assert.equal(t.crop!.id, id);
+  });
+  // Everything grows in the living environment.
+  const growthBefore = crops.map((_, i) => getTile(s, 9 + i, 26)!.crop!.growth);
+  runFor(s, 60, T0, 1);
+  crops.forEach((_, i) => assert.ok(getTile(s, 9 + i, 26)!.crop!.growth > growthBefore[i]));
+  crops.forEach((id, i) => {
+    const t = getTile(s, 9 + i, 26)!;
+    t.crop!.growth = 1;
+    t.crop!.quality = "common";
+    const before = (s.inventory.harvest[id] ?? 0) + (s.farmers[0].carrying?.kind === "harvest" && s.farmers[0].carrying.itemId === id ? s.farmers[0].carrying.quantity : 0);
+    const h = act(s, { type: "harvest", x: t.x, z: t.z });
+    assert.ok(h.ok, h.message);
+    const def = catalog.CROP_CATALOG[id];
+    const gained = s.inventory.harvest[id] - before;
+    assert.ok(gained >= def.yieldMin && gained <= def.yieldMax, `${id} +${gained}`);
+    if (def.regrows) assert.ok(t.crop && t.crop.growth < 1, `${id} regrows`);
+    else assert.equal(t.crop, null);
+  });
+  // Cherry trees are orchard trees; blueberries & cherries make jam; goat milk makes cheese.
+  assert.ok(catalog.CROP_CATALOG.cherry_tree.isTree);
+  assert.equal(progressionMod.workshopForInput("blueberry"), "preserves_kitchen");
+  assert.equal(progressionMod.workshopForInput("cherry_tree"), "preserves_kitchen");
+  assert.equal(progressionMod.workshopForInput("goat_milk"), "creamery");
+  // Sweet corn & potatoes grind into feed; sweet corn mills into flour like wheat.
+  s.inventory.harvest.sweet_corn = 2;
+  s.inventory.harvest.potato = 1;
+  const feed = s.inventory.feed;
+  assert.ok(act(s, { type: "craft_feed", cropId: "sweet_corn" }).ok);
+  assert.ok(act(s, { type: "craft_feed", cropId: "potato" }).ok);
+  assert.equal(s.inventory.feed, feed + 2 * engine.FEED_PER_CRAFTED_CROP);
+  s.inventory.harvest.wheat = 0;
+  const pick = act(s, { type: "pickup_wheat_for_mill", farmerId: ROWAN });
+  assert.ok(pick.ok, pick.message);
+  assert.match(pick.message!, /sweet corn/);
+  assert.equal(s.inventory.harvest.sweet_corn, 0);
+});
+
+test("giant honeydew can swell into a Giant Prize Melon (×3 Heirloom harvest)", () => {
+  const s = ecoLab();
+  assert.ok(catalog.CROP_CATALOG.honeydew.canGrowGiant);
+  let giant: Tile | null = null;
+  for (let i = 0; i < 40 && !giant; i++) {
+    const t = getTile(s, 8 + (i % 10), 16 + Math.floor(i / 10))!;
+    plantCrop(t, "honeydew", 1);
+    t.crop!.plantedAt = T0 + i * 1000;
+    cropsMod.finalizeRipeCrop(s, t, t.crop!, cropsMod.GIANT_ENV_THRESHOLD + 1, T0);
+    if (t.crop!.isGiant) giant = t;
+  }
+  assert.ok(giant, "a giant honeydew grew");
+  assert.equal(giant!.crop!.quality, "heirloom");
+  const before = s.inventory.quality?.honeydew?.heirloom ?? 0;
+  const h = act(s, { type: "harvest", x: giant!.x, z: giant!.z });
+  assert.ok(h.ok, h.message);
+  const gained = (s.inventory.quality?.honeydew?.heirloom ?? 0) - before;
+  const def = catalog.CROP_CATALOG.honeydew;
+  assert.ok(gained >= def.yieldMin * 3 && gained <= def.yieldMax * 3, `giant melon ×3 (${gained})`);
+});
+
+test("lavender beside a Cedar Apiary makes Lavender honey (and calms nearby livestock)", () => {
+  const s = ecoLab();
+  assert.ok(act(s, { type: "place_machinery", x: 10, z: 20, machineryId: "beehive" }).ok);
+  const lav = getTile(s, 12, 21)!;
+  plantCrop(lav, "lavender", 0.8);
+  const scan = cropsMod.scanHiveBlooms(s, 10, 20);
+  assert.equal(scan.lavender, true);
+  assert.equal(cropsMod.honeyVarietyFor(scan), "lavender");
+  // Lavender is the top variety even next to sunflowers.
+  assert.equal(cropsMod.honeyVarietyFor({ ...scan, sunflower: true }), "lavender");
+  const hive = getTile(s, 10, 20)!.structure!;
+  hive.honeyProgress = 1;
+  const res = act(s, { type: "collect_honey", x: 10, z: 20 });
+  assert.ok(res.ok, res.message);
+  assert.match(res.message!, /Lavender Honey/);
+  assert.equal(hive.honeyVariety, "lavender");
+  // Lavender is a pollinator for nearby beds.
+  const bed = getTile(s, 14, 22)!;
+  plantCrop(bed, "turnip");
+  const far = ecoLab();
+  const lav2 = getTile(far, 15, 22)!;
+  plantCrop(lav2, "lavender", 0.8);
+  const b2 = getTile(far, 13, 22)!;
+  plantCrop(b2, "turnip");
+  assert.ok(cropsMod.computeCropEnvironment(far, b2, T0).factors.includes("Pollinators"));
+});
+
+test("weather-wave state round-trips through JSON & legacy saves gain new seeds/products", () => {
+  const s = wxLab("flood", "spring");
+  runFor(s, 60, T0, 0.5);
+  const copy = JSON.parse(JSON.stringify(s)) as FarmState;
+  assert.equal(JSON.stringify(copy), JSON.stringify(s));
+  runFor(copy, 20, T0 + 60_000, 0.5);
+  assertSane(copy);
+  const legacy = JSON.parse(JSON.stringify(createInitialFarmState(T0))) as FarmState;
+  delete (legacy.inventory.seeds as Partial<Record<string, number>>).honeydew;
+  delete (legacy.inventory.harvest as Partial<Record<string, number>>).goat_milk;
+  ensureFarmStateUpgraded(legacy);
+  assert.equal(legacy.inventory.seeds.honeydew, 0);
+  assert.equal(legacy.inventory.harvest.goat_milk, 0);
+  // Offline catch-up across a stormy summer stays sane.
+  const off = createInitialFarmState(T0);
+  assert.ok(act(off, { type: "set_season_debug", season: "summer" }).ok);
+  off.lastSimulatedAt = T0;
+  simulateOfflineElapsed(off, T0 + 6 * 3600_000);
+  assertSane(off);
+  assert.ok(off.tiles.filter((t) => t.onFire).length <= cropsMod.MAX_ACTIVE_FIRES);
 });
 
 if (failures.length > 0) {

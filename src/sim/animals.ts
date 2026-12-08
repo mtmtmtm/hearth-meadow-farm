@@ -22,8 +22,8 @@ import {
 } from "../lib/catalog";
 import { buildingFootprintTiles, DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
-import { isWorldEventActive } from "./events";
-import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, pushFarmEvent } from "./weather";
+import { isRainbowEventActive, isWorldEventActive } from "./events";
+import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isStormy, pushFarmEvent } from "./weather";
 
 /** Seconds a herd bell keeps animals following the farmer. */
 export const HERD_FOLLOW_SECONDS = 12;
@@ -73,7 +73,40 @@ const STATE_SPEED: Record<AnimalBehaviorState, number> = {
   huddling: 1,
   splashing: 0.45,
   following_farmer: 1.35,
+  rooting: 0.12,
+  honking: 0.7,
+  prancing: 1.25,
 };
+
+/* Pig · Goat · Horse · Goose passives ---------------------------------- */
+/** Species that paddle in pond water like ducks. */
+export const SWIMMING_SPECIES: ReadonlySet<AnimalSpecies> = new Set<AnimalSpecies>(["duck", "goose"]);
+/** Species that adore flood puddles & mud (happiness lift while on a puddle). */
+export const PUDDLE_LOVERS: ReadonlySet<AnimalSpecies> = new Set<AnimalSpecies>(["duck", "goose", "pig"]);
+export const PUDDLE_HAPPINESS = 8;
+/** Calm goats (and fragrant lavender) settle nearby livestock. */
+export const GOAT_CALM_RADIUS = 4;
+export const GOAT_CALM_HAPPINESS = 4;
+export const LAVENDER_CALM_RADIUS = 3;
+export const LAVENDER_CALM_HAPPINESS = 4;
+/** Truffles come quicker while a pig roots in mud or a puddle. */
+export const PIG_MUD_TRUFFLE_RATE = 1.3;
+/** Geese honk crows off crops within this radius as they patrol. */
+export const GOOSE_HONK_RADIUS = 2;
+/** Smoke from a brushfire ember within this radius unsettles animals. */
+export const FIRE_SMOKE_RADIUS = 2;
+export const FIRE_SMOKE_UNHAPPINESS = 8;
+/** Blizzard chill for animals left out of the huddle. */
+export const BLIZZARD_UNHAPPINESS = 4;
+
+/** Does this species give a market product at all? (The Clydesdale is a landmark, not a producer.) */
+export function speciesHasProduct(species: AnimalSpecies): boolean {
+  return !!ANIMAL_CATALOG[species]?.productId;
+}
+
+function isMuddy(t: FarmTile | null | undefined): boolean {
+  return !!t && t.ground !== "water" && (!!t.flooded || ((t.ground === "soil" || t.ground === "grass") && t.moisture > 0.75 && !t.crop));
+}
 
 type Point = readonly [number, number];
 
@@ -92,6 +125,12 @@ interface CoopRef {
 interface TickContext {
   state: FarmState;
   nowMs: number;
+  /** Burning brushfire tiles (smoke). */
+  fires: Point[];
+  /** Grown-up goats (calm passive). */
+  goats: Point[];
+  /** Blooming lavender tiles (calm). */
+  lavender: Point[];
   structures: Map<StructureType, Point[]>;
   troughs: TroughRef[];
   shelters: Point[];
@@ -115,7 +154,7 @@ export function canAnimalOccupy(state: FarmState, a: AnimalInstance, x: number, 
   const tile = getTile(state, x, z);
   if (!tile || !state.unlockedParcels.includes(tile.parcelId)) return false;
   if (isAnimalBarrier(tile)) {
-    if (a.species === "duck" && tile.ground === "water" && !tile.structure) {
+    if (SWIMMING_SPECIES.has(a.species) && tile.ground === "water" && !tile.structure) {
       return a.enclosureId === null ? true : isShoreWaterFor(state, x, z, a.enclosureId);
     }
     return false;
@@ -467,6 +506,122 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
   if (a.isBaby && !a.escaped && r < 0.6 && chooseNearParent(ctx, a)) return;
 
   switch (a.species) {
+    case "pig": {
+      if (ctx.night && r < 0.6) {
+        setTarget(a, a.x, a.z);
+        enterState(a, "napping", 10 + ctx.rng() * 12);
+        return;
+      }
+      // Pigs adore mud & flood puddles: trot over and root about.
+      if (r < 0.6) {
+        const res = bfs(state, a, Math.floor(a.x), Math.floor(a.z), (_i, t) => isMuddy(t), 6);
+        if (res.found >= 0) {
+          const c = tileCenterOf(res.found);
+          setTarget(a, c.x + (ctx.rng() - 0.5) * 0.4, c.z + (ctx.rng() - 0.5) * 0.4);
+          enterState(a, "rooting", 6 + ctx.rng() * 6);
+          return;
+        }
+      }
+      if (r < 0.75) {
+        // Snuffle for truffles right here.
+        setTarget(a, a.x + (ctx.rng() - 0.5) * 0.5, a.z + (ctx.rng() - 0.5) * 0.5);
+        if (!canAnimalOccupy(state, a, Math.floor(a.targetX), Math.floor(a.targetZ))) setTarget(a, a.x, a.z);
+        enterState(a, "rooting", 4 + ctx.rng() * 5);
+        return;
+      }
+      pickNearbyTarget(ctx, a, 2.5);
+      enterState(a, "wandering", 4 + ctx.rng() * 5);
+      return;
+    }
+    case "goat": {
+      if (ctx.night && r < 0.55) {
+        setTarget(a, a.x, a.z);
+        enterState(a, "napping", 8 + ctx.rng() * 10);
+        return;
+      }
+      // Spry pasture tidier: nibble at overgrown hedgerows and tall grass.
+      if (r < 0.35) {
+        const res = bfs(
+          state,
+          a,
+          Math.floor(a.x),
+          Math.floor(a.z),
+          (_i, t) => DIRS4.some(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)?.structure?.overgrown === true),
+          5
+        );
+        if (res.found >= 0) {
+          const c = tileCenterOf(res.found);
+          setTarget(a, c.x, c.z);
+          enterState(a, "grazing", 5 + ctx.rng() * 5);
+          return;
+        }
+      }
+      if (r < 0.65) {
+        pickNearbyTarget(ctx, a, 0.8);
+        enterState(a, "grazing", 3 + ctx.rng() * 5);
+        return;
+      }
+      // Hop-skip about the pasture.
+      pickNearbyTarget(ctx, a, 3.5, 1);
+      enterState(a, "wandering", 2 + ctx.rng() * 3);
+      return;
+    }
+    case "horse": {
+      if (ctx.night && r < 0.5) {
+        setTarget(a, a.x, a.z);
+        enterState(a, "napping", 12 + ctx.rng() * 12);
+        return;
+      }
+      const fair = !ctx.storm && (state.clock.weather === "sunny" || state.clock.weather === "rainbow" || state.clock.weather === "breezy");
+      if (fair && r < 0.3) {
+        // A proud prance across the paddock.
+        pickNearbyTarget(ctx, a, 4.5, 2);
+        enterState(a, "prancing", 3 + ctx.rng() * 3);
+        return;
+      }
+      if (r < 0.75) {
+        pickNearbyTarget(ctx, a, 0.8);
+        enterState(a, "grazing", 7 + ctx.rng() * 8);
+        return;
+      }
+      pickNearbyTarget(ctx, a, 3);
+      enterState(a, "wandering", 5 + ctx.rng() * 5);
+      return;
+    }
+    case "goose": {
+      // Guard geese honk at foxes & crows near the pen.
+      const foxNear = (state.wildlife ?? []).some((w) => w.species === "fox" && Math.hypot(w.x - a.x, w.z - a.z) < 5);
+      const crowNear = !foxNear && r < 0.5 && bfs(state, a, Math.floor(a.x), Math.floor(a.z), (_i, t) => t.pest?.type === "crow", 4).found >= 0;
+      if (foxNear || crowNear) {
+        const fox = (state.wildlife ?? []).find((w) => w.species === "fox" && Math.hypot(w.x - a.x, w.z - a.z) < 5);
+        if (fox && canAnimalOccupy(state, a, Math.floor(fox.x), Math.floor(fox.z))) setTarget(a, fox.x, fox.z);
+        else setTarget(a, a.x, a.z);
+        enterState(a, "honking", 2.5 + ctx.rng() * 2.5);
+        return;
+      }
+      if (r < 0.55) {
+        const res = bfs(state, a, Math.floor(a.x), Math.floor(a.z), (_i, t) => t.ground === "water" || !!t.flooded, 7);
+        if (res.found >= 0) {
+          const c = tileCenterOf(res.found);
+          setTarget(a, c.x + (ctx.rng() - 0.5) * 0.5, c.z + (ctx.rng() - 0.5) * 0.5);
+          enterState(a, "splashing", 6 + ctx.rng() * 6);
+          return;
+        }
+      }
+      if (ctx.night && r < 0.85) {
+        setTarget(a, a.x, a.z);
+        enterState(a, "napping", 8 + ctx.rng() * 10);
+        return;
+      }
+      if (r < 0.7) {
+        setTarget(a, a.x, a.z);
+        enterState(a, "honking", 1.5 + ctx.rng() * 1.5);
+        return;
+      }
+      pickNearbyTarget(ctx, a, 2.5);
+      enterState(a, r < 0.88 ? "wandering" : "grazing", 3 + ctx.rng() * 5);
+      return;
+    }
     case "duck": {
       if (state.clock.rainIntensity > 0.4 && r < 0.6) {
         // Splash about in rain puddles right where we are.
@@ -476,7 +631,7 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
         return;
       }
       if (r < 0.65) {
-        const res = bfs(state, a, Math.floor(a.x), Math.floor(a.z), (_i, t) => t.ground === "water", 7);
+        const res = bfs(state, a, Math.floor(a.x), Math.floor(a.z), (_i, t) => t.ground === "water" || !!t.flooded, 7);
         if (res.found >= 0) {
           const c = tileCenterOf(res.found);
           setTarget(a, c.x + (ctx.rng() - 0.5) * 0.5, c.z + (ctx.rng() - 0.5) * 0.5);
@@ -788,8 +943,8 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
     a.state !== "escaping" &&
     a.state !== "following_farmer";
   if (canGraze && tile) {
-    const graze = { cow: 0.22, sheep: 0.24, chicken: 0.18, duck: 0.16 }[a.species];
-    const wear = { cow: 0.0035, sheep: 0.003, chicken: 0.0012, duck: 0.001 }[a.species];
+    const graze = GRAZE_RATE[a.species] ?? 0.2;
+    const wear = GRAZE_WEAR[a.species] ?? 0.002;
     a.hunger += dt * graze;
     tile.grazed = clamp(tile.grazed + dt * wear, 0, 1);
   }
@@ -817,10 +972,20 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   const hardy = hasTrait(a, "hardy");
   if (ctx.storm && a.state !== "huddling" && !hardy) target -= 12;
   if (!hardy && currentSeason(ctx.state) === "winter") target -= WINTER_HAPPINESS_DIP;
-  if (a.species === "duck" && a.state === "splashing") target += 8;
-  if (a.species === "duck" && a.state === "splashing" && aeratePondNear(ctx.state, a, dt)) target += 6;
+  if (SWIMMING_SPECIES.has(a.species) && a.state === "splashing") target += 8;
+  if (SWIMMING_SPECIES.has(a.species) && a.state === "splashing" && aeratePondNear(ctx.state, a, dt)) target += 6;
+  // Flood puddles & mud: ducks, geese & pigs are in heaven.
+  if (PUDDLE_LOVERS.has(a.species) && isMuddy(tile)) target += PUDDLE_HAPPINESS;
+  // Blizzard chill for anyone not snug in the huddle.
+  if (ctx.state.clock.weather === "blizzard" && a.state !== "huddling" && !hardy) target -= BLIZZARD_UNHAPPINESS;
+  // Brushfire smoke nearby is unsettling.
+  if (ctx.fires.length > 0 && ctx.fires.some(([fx, fz]) => Math.abs(fx - a.x) <= FIRE_SMOKE_RADIUS + 0.5 && Math.abs(fz - a.z) <= FIRE_SMOKE_RADIUS + 0.5)) target -= FIRE_SMOKE_UNHAPPINESS;
+  // Calm goats & fragrant lavender settle the herd.
+  if (a.species !== "goat" && ctx.goats.some(([gx, gz]) => Math.abs(gx - a.x) <= GOAT_CALM_RADIUS && Math.abs(gz - a.z) <= GOAT_CALM_RADIUS)) target += GOAT_CALM_HAPPINESS;
+  if (ctx.lavender.some(([lx, lz]) => Math.abs(lx - a.x) <= LAVENDER_CALM_RADIUS + 0.5 && Math.abs(lz - a.z) <= LAVENDER_CALM_RADIUS + 0.5)) target += LAVENDER_CALM_HAPPINESS;
   if (isWorldEventActive(ctx.state, "firefly_night", ctx.nowMs)) target += 8;
-  if (isWorldEventActive(ctx.state, "rainbow_bloom", ctx.nowMs)) target += 5;
+  if (isRainbowEventActive(ctx.state, ctx.nowMs)) target += isWorldEventActive(ctx.state, "double_rainbow", ctx.nowMs) ? 8 : 5;
+  else if (ctx.state.clock.weather === "rainbow") target += 4;
   if (a.escaped) target -= 4;
   const goal = clamp(target, 0, 100);
   // Calm animals keep their good mood twice as long.
@@ -833,10 +998,17 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
     a.productProgress = 0;
     return 0;
   }
+  // Landmark animals (the Clydesdale) give morale, not market goods.
+  if (!def.productId) {
+    a.productReady = false;
+    a.productProgress = 0;
+    return 0;
+  }
   if (a.productReady) return 0;
   let rate = a.hunger > 55 && a.happiness > 45 ? 1 : a.hunger > 25 ? 0.6 : 0.2;
   if (!a.enclosed) rate *= 0.4; // distracted wanderers produce slowly
   if (hasTrait(a, "prolific")) rate *= PROLIFIC_PRODUCT_RATE;
+  if (a.species === "pig" && (a.state === "rooting" || isMuddy(tile))) rate *= PIG_MUD_TRUFFLE_RATE;
   a.productProgress = clamp(a.productProgress + (dt / def.produceSeconds) * rate, 0, 1);
   if (a.productProgress >= 1) {
     a.productProgress = 1;
@@ -874,18 +1046,28 @@ export function tickAnimals(
   }
   const gapSet = new Set<number>(state.enclosure.openGaps.map((g) => tileIndex(g.x, g.z)));
   const counters = { escaped: 0 };
+  const fires: Point[] = [];
+  const lavender: Point[] = [];
+  for (const t of state.tiles) {
+    if (t.onFire) fires.push([t.x + 0.5, t.z + 0.5]);
+    if (t.crop?.id === "lavender" && t.crop.growth >= 0.5) lavender.push([t.x + 0.5, t.z + 0.5]);
+  }
+  const goats: Point[] = state.animals.filter((o) => o.species === "goat" && !o.isBaby).map((o) => [o.x, o.z] as const);
 
   state.animals.forEach((a, i) => {
     const ctx: TickContext = {
       state,
       nowMs,
+      fires,
+      goats,
+      lavender,
       structures,
       troughs,
       shelters,
       coops,
       gapSet,
       night: isNightTime(state.clock.timeOfDay),
-      storm: state.clock.weather === "storm",
+      storm: isStormy(state.clock.weather),
       rng: createRng(hash32(state.seed, Math.floor(nowMs), i, Math.floor(a.variantSeed * 1e6))),
     };
     if (!Number.isFinite(a.x) || !Number.isFinite(a.z)) {
@@ -911,10 +1093,12 @@ export function tickAnimals(
       remaining -= h;
     }
     if (a.species === "chicken") peckNearbyPests(state, a, nowMs);
+    else if (a.species === "goose") honkAwayCrows(state, a, nowMs);
+    else if (a.species === "goat") tidyHedgerows(state, a, dt, nowMs);
   });
 
   out.animalsEscaped = counters.escaped;
-  if (state.clock.weather !== "storm") out.babiesBorn = tickBirths(state, dt, nowMs);
+  if (!isStormy(state.clock.weather)) out.babiesBorn = tickBirths(state, dt, nowMs);
   state.enclosure.escapedAnimalIds = state.animals.filter((a) => a.escaped).map((a) => a.id);
   return out;
 }
@@ -1133,6 +1317,78 @@ export function aeratePondNear(state: FarmState, a: AnimalInstance, dt: number):
   return aerated;
 }
 
+/** Hunger gained per second while grazing, per species. */
+export const GRAZE_RATE: Record<AnimalSpecies, number> = {
+  cow: 0.22,
+  sheep: 0.24,
+  chicken: 0.18,
+  duck: 0.16,
+  pig: 0.2,
+  goat: 0.26,
+  horse: 0.24,
+  goose: 0.17,
+};
+
+/** Pasture wear per second of grazing, per species (goats nibble lightly & tidily). */
+export const GRAZE_WEAR: Record<AnimalSpecies, number> = {
+  cow: 0.0035,
+  sheep: 0.003,
+  chicken: 0.0012,
+  duck: 0.001,
+  pig: 0.0025,
+  goat: 0.0018,
+  horse: 0.004,
+  goose: 0.0012,
+};
+
+/** Guard geese + crows: honk crows off crops within 2 tiles. Returns crows chased. */
+export function honkAwayCrows(state: FarmState, a: AnimalInstance, nowMs: number): number {
+  if (a.species !== "goose" || a.isBaby) return 0;
+  const ax = Math.floor(a.x);
+  const az = Math.floor(a.z);
+  const r = GOOSE_HONK_RADIUS;
+  let chased = 0;
+  for (let dz = -r; dz <= r; dz++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const t = getTile(state, ax + dx, az + dz);
+      if (!t || t.pest?.type !== "crow" || !state.unlockedParcels.includes(t.parcelId)) continue;
+      t.pest = null;
+      state.stats.pestsCleared++;
+      chased++;
+    }
+  }
+  if (chased > 0) {
+    a.state = "honking";
+    if (!hasRecentEvent(state, "honk", 20_000, nowMs)) {
+      pushFarmEvent(state, `${a.name} honked the crows clean off the field!`, "success", nowMs, "honk");
+    }
+  }
+  return chased;
+}
+
+/** Goats tidy the pasture: mean seconds for a nearby overgrown hedgerow to get nibbled neat. */
+export const GOAT_TIDY_SECONDS = 90;
+
+/** A goat beside an overgrown hedgerow slowly nibbles it tidy. Returns true when it did. */
+export function tidyHedgerows(state: FarmState, a: AnimalInstance, dt: number, nowMs: number): boolean {
+  if (a.species !== "goat" || a.isBaby) return false;
+  const ax = Math.floor(a.x);
+  const az = Math.floor(a.z);
+  for (const [dx, dz] of [[0, 0], ...DIRS4] as const) {
+    const t = getTile(state, ax + dx, az + dz);
+    const s = t?.structure;
+    if (s?.type !== "hedgerow" || !s.overgrown) continue;
+    if (hash01(state.seed, Math.floor(nowMs / 250), t!.x, t!.z, 0x6a07) >= dt / GOAT_TIDY_SECONDS) return false;
+    s.overgrown = false;
+    a.hunger = clamp(a.hunger + 6, 0, 100);
+    if (!hasRecentEvent(state, "goat-tidy", 60_000, nowMs)) {
+      pushFarmEvent(state, `${a.name} nibbled an overgrown hedgerow neat and tidy!`, "success", nowMs, "goat-tidy");
+    }
+    return true;
+  }
+  return false;
+}
+
 /** Chickens + garden pests: peck up aphids & slugs within 2 tiles. Returns pests eaten. */
 export function peckNearbyPests(state: FarmState, a: AnimalInstance, nowMs: number): number {
   if (a.species !== "chicken") return 0;
@@ -1290,6 +1546,11 @@ const QUALITY_TRAIT_FOR_SPECIES: Record<AnimalSpecies, AnimalTraitId> = {
   sheep: "fluffy",
   chicken: "golden_egg",
   duck: "golden_egg",
+  // Universal traits flavour the new livestock's goods.
+  pig: "hardy",
+  goat: "calm",
+  horse: "calm",
+  goose: "prolific",
 };
 
 export function hasTrait(a: AnimalInstance, trait: AnimalTraitId): boolean {

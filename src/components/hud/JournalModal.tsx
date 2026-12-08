@@ -564,6 +564,9 @@ function ScrapbookTab({ state }: { state: FarmState }) {
         )}
       </div>
       <p className="px-1 text-[10px] uppercase tracking-[0.16em] text-[var(--ink-soft)]">Keepsakes & wildlife field sketches</p>
+      <p className="px-1 text-[11px] leading-snug text-[var(--ink-soft)]">
+        New meadow goods — black truffles, goat milk, large goose eggs — can settle into these pages too.
+      </p>
       <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {pages.map((entry) => {
           const open = entry.unlockedAt != null;
@@ -683,6 +686,9 @@ function CountyFairTab({
           Day <span className="tabular-nums">{day}</span> of 4
           {fairDay ? " · The grounds are open" : " · Pin a showcase, then hold the fair"}
         </p>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          Truffles, goat milk, goose eggs, and a prancing Clydesdale all look right at home on the ribbon table.
+        </p>
         <button
           type="button"
           className={`${ctaBase} bg-[var(--forest)] text-[var(--cream)]`}
@@ -700,7 +706,9 @@ function CountyFairTab({
           Showcase Entries <span className="tabular-nums">({entries.length}/3)</span>
         </p>
         {entries.length === 0 ? (
-          <p className="text-xs text-[var(--ink-soft)]">Pin up to three warehouse goods or happy animals.</p>
+          <p className="text-xs text-[var(--ink-soft)]">
+            Pin up to three warehouse goods or happy animals — truffles, goat milk, and the horse included.
+          </p>
         ) : (
           <ul className="flex flex-col gap-1.5">
             {entries.map((entry) => (

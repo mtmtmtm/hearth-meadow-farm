@@ -12,6 +12,7 @@ import type {
   FarmTile,
   GroundType,
   HarvestItemId,
+  HoneyVariety,
   MachineryId,
   ParcelId,
   PlayerAction,
@@ -70,9 +71,11 @@ import {
   hash32,
   hasRecentEvent,
   isAlmanacFresh,
+  isWeatherType,
   pickWeather,
   pushFarmEvent,
   refreshAlmanac,
+  weatherContextFor,
   weatherDurationFor,
 } from "./weather";
 import {
@@ -97,6 +100,9 @@ import {
   INITIAL_FERTILITY,
   SPRINKLER_BOOSTED_RADIUS,
   tickCropsAndFlora,
+  tickWeatherHazards,
+  douseFireTile,
+  sparkEmber,
   WATERED_THRESHOLD,
 } from "./crops";
 import {
@@ -183,6 +189,17 @@ export { fertilityOf, isDitchFedTile, isWindbreakSheltered, recomputeIrrigation 
 export { isGreenhouseWarmed, isNearBeehive, scanHiveBlooms } from "./crops";
 export { activeHearthMeal, missingMealIngredients } from "./progression";
 export { buildWeatherForecast, refreshAlmanac } from "./weather";
+export { ALL_WEATHER_TYPES, isWeatherType } from "./weather";
+export {
+  blizzardShelter,
+  isEmberTinder,
+  isFloodable,
+  isGooseGuarded,
+  nearestDouseWater,
+  planDouseFireChores,
+  tickWeatherHazards,
+} from "./crops";
+export { speciesHasProduct } from "./animals";
 export {
   demandMultiplier,
   effectivePriceMultiplier,
@@ -386,6 +403,8 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     if (!inv.fishFry || typeof inv.fishFry !== "object") inv.fishFry = emptyRecord(FISH_SPECIES_LIST, 0);
     for (const sp of FISH_SPECIES_LIST) if (typeof inv.fishFry[sp] !== "number") inv.fishFry[sp] = 0;
     if (typeof inv.feed !== "number" || !Number.isFinite(inv.feed)) inv.feed = 18;
+    if (!inv.seeds || typeof inv.seeds !== "object") inv.seeds = emptyRecord(CROP_IDS, 0);
+    for (const id of CROP_IDS) if (typeof inv.seeds[id] !== "number") inv.seeds[id] = 0;
     if (!inv.harvest || typeof inv.harvest !== "object") inv.harvest = emptyRecord(HARVEST_ITEM_IDS, 0);
     for (const id of HARVEST_ITEM_IDS) if (typeof inv.harvest[id] !== "number") inv.harvest[id] = 0;
     if (!inv.machinery || typeof inv.machinery !== "object") inv.machinery = emptyRecord(MACHINERY_IDS, 0);
@@ -896,6 +915,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   // Cheap BFS: keep pens exact every step (storms, actions & external edits).
   recomputeEnclosures(state);
   recomputeIrrigation(state, nowMs);
+  const hz = tickWeatherHazards(state, dt, nowMs);
   const c = tickCropsAndFlora(state, dt, nowMs);
   acc.cropsRipened += c.cropsRipened;
   acc.pestsArrived += c.pestsArrived;
@@ -909,7 +929,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   acc.fishGrown += tickPondFish(state, dt, nowMs).fishGrown;
   tickCompanions(state, dt, nowMs);
   tickWildlife(state, dt, nowMs);
-  tickWorldEvents(state, prevWeather, dt, nowMs);
+  tickWorldEvents(state, prevWeather, dt, nowMs, { floodReceded: hz.floodReceded });
   // Spring Blossom Picnic: grazing animals beam with joy.
   if (state.activeEvent?.type === "blossom_picnic" && nowMs < state.activeEvent.endsAt) {
     for (const an of state.animals) an.happiness = clamp(an.happiness + dt * PICNIC_HAPPINESS_RATE, 0, 100);
@@ -1329,6 +1349,10 @@ const SPECIES_SOUND: Record<AnimalSpecies, NonNullable<ActionResult["sound"]>> =
   sheep: "sheep",
   chicken: "chicken",
   duck: "duck",
+  pig: "pig",
+  goat: "goat",
+  horse: "horse",
+  goose: "goose",
 };
 
 function guestbookId(nowMs: number, n: number): string {
@@ -1343,7 +1367,9 @@ function cleanName(name: string, fallback: string, max: number): string {
 /* Warehouse logistics helpers ------------------------------------- */
 
 /** Crops a farmer can grind into feed sacks at the Warehouse. */
-export const FEED_CRAFT_CROPS: ReadonlySet<CropId> = new Set<CropId>(["turnip", "carrot", "wheat", "cabbage"]);
+export const FEED_CRAFT_CROPS: ReadonlySet<CropId> = new Set<CropId>(["turnip", "carrot", "wheat", "cabbage", "sweet_corn", "potato"]);
+/** Grains the windmill grinds into Artisan Flour (wheat first, then sweet corn). */
+export const MILL_GRAINS: readonly CropId[] = ["wheat", "sweet_corn"];
 /** Feed sacks made from one crop at the Warehouse. */
 export const FEED_PER_CRAFTED_CROP = 3;
 /** Flour milled from one wheat at the windmill. */
@@ -1747,9 +1773,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         return { ok: true, message: `${farmer.name} is already carrying wheat to the windmill.`, sound: "plant" };
       }
       stashCarry(state, farmer); // drop off any cargo first (may include wheat)
-      if (!takeFromWarehouse(state, "wheat", 1, "common")) return fail("No wheat in the Warehouse to mill.");
+      const grain = MILL_GRAINS.find((g) => takeFromWarehouse(state, g, 1, "common"));
+      if (!grain) return fail("No wheat or sweet corn in the Warehouse to mill.");
       farmer.carrying = { kind: "wheat_to_mill", quantity: 1 };
-      return { ok: true, message: `${farmer.name} picked up wheat for the windmill.`, sound: "plant" };
+      return { ok: true, message: `${farmer.name} picked up ${grain === "wheat" ? "wheat" : "sweet corn"} for the windmill.`, sound: "plant" };
     }
 
     case "operate_machine": {
@@ -1802,10 +1829,11 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
             pushFarmEvent(state, `${farmer.name} milled ${flour} Artisan Flour at the windmill!`, "success", nowMs, "mill");
             return { ok: true, message: `${farmer.name} milled ${flour} Artisan Flour — off to the Warehouse!`, sound: "harvest" };
           }
-          if (!farmer && takeFromWarehouse(state, "wheat", 1, "common")) {
+          const grain = farmer ? undefined : MILL_GRAINS.find((g) => takeFromWarehouse(state, g, 1, "common"));
+          if (grain) {
             addHarvest(state, "flour", FLOUR_PER_WHEAT);
             noteArtisanCraft(state, FLOUR_PER_WHEAT, nowMs);
-            return { ok: true, message: `Milled ${FLOUR_PER_WHEAT} Artisan Flour from fresh wheat!`, sound: "harvest" };
+            return { ok: true, message: `Milled ${FLOUR_PER_WHEAT} Artisan Flour from fresh ${grain === "wheat" ? "wheat" : "sweet corn"}!`, sound: "harvest" };
           }
           return { ok: true, message: "Tuned the windmill sails: +35% growth for nearby crops.", sound: "harvest" };
         }
@@ -2268,7 +2296,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!a) return fail("That animal isn't here.");
       const def = ANIMAL_CATALOG[a.species];
       const parts: string[] = [];
-      if (a.productReady) {
+      if (a.productReady && def.productId) {
         const collector = findFarmer(state, action.farmerId);
         // Lineage traits (Rich Milk, Fluffy, Golden Clutch) favour Fine & Heirloom goods.
         const quality = rollAnimalProductQuality(a, hash01(state.seed, Math.floor(nowMs / 1000), Math.floor(a.variantSeed * 1e6), 0x9e11));
@@ -2367,7 +2395,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
     }
 
     case "craft_feed": {
-      if (!FEED_CRAFT_CROPS.has(action.cropId)) return fail("Only turnips, carrots, wheat or cabbage make good feed.");
+      if (!FEED_CRAFT_CROPS.has(action.cropId)) return fail("Only turnips, carrots, wheat, cabbage, sweet corn or potatoes make good feed.");
       if (!takeFromWarehouse(state, action.cropId, 1, "common")) return fail(`No ${cropName(action.cropId)} in the Warehouse.`);
       state.inventory.feed = (state.inventory.feed ?? 0) + FEED_PER_CRAFTED_CROP;
       return { ok: true, message: `Ground ${cropName(action.cropId)} into ${FEED_PER_CRAFTED_CROP} feed sacks.`, sound: "plant" };
@@ -2523,12 +2551,27 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
     }
 
     case "set_weather_debug": {
+      if (!isWeatherType(action.weather)) return fail("Unknown weather.");
       const c = state.clock;
       c.weather = action.weather;
       c.weatherChangedAt = nowMs;
       c.weatherDurationMs = weatherDurationFor(state.seed, nowMs);
-      c.nextWeather = pickWeather(state.seed, nowMs + c.weatherDurationMs, action.weather);
+      const nextAt = nowMs + c.weatherDurationMs;
+      c.nextWeather = pickWeather(state.seed, nextAt, action.weather, weatherContextFor(state, nextAt, nowMs));
+      // Debug brushfire haze sparks an ember right away if any dry grass is about.
+      if (action.weather === "brushfire") sparkEmber(state, nowMs);
       return { ok: true, message: `Weather set to ${action.weather}.` };
+    }
+
+    case "douse_fire": {
+      const tile = getTile(state, Math.floor(action.x), Math.floor(action.z));
+      if (!tile || !isUnlocked(state, tile)) return fail("That land isn't part of the farm yet.");
+      if (!tile.onFire) return fail("There's no ember burning here.");
+      const src = douseFireTile(state, tile, nowMs, state.farmers?.[0]?.name);
+      if (!src) return fail("No pond, wet ditch or water tower to fill a bucket from.");
+      awardXp(state.farmers?.[0], "crops", 1);
+      const where = src.kind === "pond" ? "the pond" : src.kind === "ditch" ? "an irrigation ditch" : "the Cedar Water Tower";
+      return { ok: true, message: `Doused the ember with a bucket from ${where}.`, sound: "water" };
     }
 
     case "set_time_debug": {
@@ -2881,7 +2924,7 @@ export { canAnimalOccupy };
 /** Spring Blossom Picnic: happiness per second for every animal. */
 export const PICNIC_HAPPINESS_RATE = 0.12;
 
-const HONEY_VARIETY_LABEL = { meadow: "Meadow", sunflower: "Sunflower", blossom: "Blossom" } as const;
+const HONEY_VARIETY_LABEL: Record<HoneyVariety, string> = { meadow: "Meadow", sunflower: "Sunflower", blossom: "Blossom", lavender: "Lavender" };
 
 /** Hedge clippings or ditch silt boost the nearest Compost Tumbler (+0.25). Returns true when one was fed. */
 function feedNearestCompost(state: FarmState, x: number, z: number): boolean {
@@ -2935,7 +2978,7 @@ function wildlifeHabitat(state: FarmState, species: WildlifeSpecies): FarmTile[]
         }
         break;
       case "songbird":
-        if (t.crop && (t.crop.id === "apple_tree" || t.crop.id === "peach_tree") && t.crop.growth >= 0.8) out.push(t);
+        if (t.crop && (t.crop.id === "apple_tree" || t.crop.id === "peach_tree" || t.crop.id === "cherry_tree") && t.crop.growth >= 0.8) out.push(t);
         break;
       case "fox":
         if (isWildlifeFootable(state, species, t.x, t.z) && t.structure?.type !== "hedgerow" && ortho.some(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)?.structure?.type === "hedgerow")) out.push(t);
@@ -2983,14 +3026,18 @@ export function tickWildlife(state: FarmState, dt: number, nowMs: number): void 
     for (const species of WILDLIFE_SPECIES) {
       if (list.length >= MAX_WILDLIFE) break;
       if (list.some((w) => w.species === species)) continue;
-      const mult = species === "frog" && rainy ? 2 : 1;
+      // Frogs love rain, morning fog & flood puddles.
+      const w = state.clock.weather;
+      const mult = species === "frog" && (rainy || w === "fog" || w === "flood" || state.clock.flooding) ? (w === "fog" ? 2.5 : 2) : 1;
       if (rng() < (dt / WILDLIFE_SPAWN_SECONDS) * mult) spawnWildlife(state, species, nowMs, rng);
     }
   }
 
   // ---- Movement & behaviour ----
   const step = Math.min(dt, 1);
-  const dogs = (state.companions ?? []).filter((c) => c.species === "dog");
+  const dogs: Array<{ name: string; x: number; z: number; goose?: boolean }> = (state.companions ?? []).filter((c) => c.species === "dog");
+  // Guard geese shoo curious foxes away too (pest_guard passive).
+  for (const g of state.animals) if (g.species === "goose" && !g.isBaby) dogs.push({ name: g.name, x: g.x, z: g.z, goose: true });
   const gone = new Set<WildlifeInstance>();
   for (const w of list) {
     w.stateTimer -= dt;
@@ -3002,7 +3049,10 @@ export function tickWildlife(state: FarmState, dt: number, nowMs: number): void 
         w.facing = w.x >= dog.x ? 1 : -1;
         w.stateTimer = 4;
         if (!hasRecentEvent(state, "fox-flee", 120_000, nowMs)) {
-          pushFarmEvent(state, `${dog.name} gave a friendly bark — the shy red fox scampered off playfully!`, "info", nowMs, "fox-flee");
+          const text = dog.goose
+            ? `${dog.name} the goose honked fiercely — the shy red fox scampered off!`
+            : `${dog.name} gave a friendly bark — the shy red fox scampered off playfully!`;
+          pushFarmEvent(state, text, "info", nowMs, "fox-flee");
         }
       }
     }

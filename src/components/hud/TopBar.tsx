@@ -5,19 +5,24 @@ import type { FarmEventType, FarmState, ForecastDay, PlayerAction, SeasonLedgerS
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import {
   BookOpen,
+  CloudFog,
   CloudLightning,
   CloudRain,
   Coins,
+  Flame,
   House,
   Locate,
   PenLine,
+  Rainbow,
   SlidersHorizontal,
+  Snowflake,
   Star,
   Store,
   Sun,
   Users,
   Volume2,
   VolumeX,
+  Waves,
   Wheat,
   Wind,
 } from "lucide-react";
@@ -29,11 +34,21 @@ const TIME_PRESETS = [
   { label: "Night", time: 0.9 },
 ] as const;
 
-const WEATHER_PRESETS: Array<{ id: WeatherType; label: string }> = [
-  { id: "sunny", label: "Sunny" },
-  { id: "rain", label: "Rain" },
-  { id: "storm", label: "Storm" },
-];
+const WEATHER_WORD: Record<WeatherType, string> = {
+  sunny: "Sunny",
+  breezy: "Breezy",
+  rain: "Rain",
+  storm: "Storm",
+  fog: "Fog",
+  blizzard: "Blizzard",
+  flood: "Flood",
+  brushfire: "Brushfire",
+  rainbow: "Rainbow",
+};
+
+const WEATHER_PRESETS: Array<{ id: WeatherType; label: string }> = (Object.keys(WEATHER_WORD) as WeatherType[]).map(
+  (id) => ({ id, label: WEATHER_WORD[id] })
+);
 
 const WORLD_EVENT_PEEKS: Array<{ id: FarmEventType; label: string }> = [
   { id: "rainbow_bloom", label: "Rainbow" },
@@ -46,6 +61,7 @@ const WORLD_EVENT_PEEKS: Array<{ id: FarmEventType; label: string }> = [
   { id: "firefly_concert", label: "Concert" },
   { id: "harvest_bonfire", label: "Bonfire" },
   { id: "solstice_lanterns", label: "Lanterns" },
+  { id: "double_rainbow", label: "Double Rainbow" },
 ];
 
 const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
@@ -59,6 +75,7 @@ const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
   firefly_concert: "Crew mood & XP soar (+25%)",
   harvest_bonfire: "Artisan workshops simmer +25% faster",
   solstice_lanterns: "Gentle warmth shields every field from frost",
+  double_rainbow: "Two arches over the valley — crops, fish & crew all glow",
 };
 
 function formatEventRemaining(ms: number): string {
@@ -114,18 +131,31 @@ function journalNeedsAttention(state: FarmState, now: number): boolean {
 }
 
 function weatherWord(weather: WeatherType): string {
-  if (weather === "sunny") return "Sunny";
-  if (weather === "breezy") return "Breezy";
-  if (weather === "rain") return "Rain";
-  return "Storm";
+  return WEATHER_WORD[weather];
 }
 
 function WeatherGlyph({ weather }: { weather: WeatherType }) {
   const className = "h-3.5 w-3.5 shrink-0";
-  if (weather === "rain") return <CloudRain className={className} strokeWidth={2.25} />;
-  if (weather === "storm") return <CloudLightning className={className} strokeWidth={2.25} />;
-  if (weather === "breezy") return <Wind className={className} strokeWidth={2.25} />;
-  return <Sun className={className} strokeWidth={2.25} />;
+  switch (weather) {
+    case "rain":
+      return <CloudRain className={className} strokeWidth={2.25} />;
+    case "storm":
+      return <CloudLightning className={className} strokeWidth={2.25} />;
+    case "breezy":
+      return <Wind className={className} strokeWidth={2.25} />;
+    case "fog":
+      return <CloudFog className={className} strokeWidth={2.25} />;
+    case "blizzard":
+      return <Snowflake className={className} strokeWidth={2.25} />;
+    case "flood":
+      return <Waves className={className} strokeWidth={2.25} />;
+    case "brushfire":
+      return <Flame className={className} strokeWidth={2.25} />;
+    case "rainbow":
+      return <Rainbow className={className} strokeWidth={2.25} />;
+    case "sunny":
+      return <Sun className={className} strokeWidth={2.25} />;
+  }
 }
 
 interface PopoverPos {
@@ -168,10 +198,20 @@ function AlmanacStrip({ forecast, wind }: { forecast: ForecastDay[]; wind: strin
             </span>
             <span className="inline-flex items-center gap-1 text-[10px] font-medium">
               <WeatherGlyph weather={day.weather} />
-              {(day.drySpell || day.gustyFrost) && (
-                <span className="inline-flex items-center gap-0.5" aria-hidden>
+              {(day.drySpell || day.gustyFrost || day.brushfireRisk || day.floodRisk) && (
+                <span className="inline-flex flex-wrap items-center gap-0.5">
                   {day.drySpell && <span className="h-1.5 w-1.5 rounded-full bg-[#e6a83a]" title="Dry spell" />}
                   {day.gustyFrost && <span className="h-1.5 w-1.5 rounded-full bg-[#6faaa0]" title="Frost" />}
+                  {day.brushfireRisk && (
+                    <span className="rounded-full bg-[#b84b3d] px-1 text-[8px] font-semibold text-[var(--cream)]" title="Brushfire risk">
+                      Ember
+                    </span>
+                  )}
+                  {day.floodRisk && (
+                    <span className="rounded-full bg-[#6faaa0] px-1 text-[8px] font-semibold text-[var(--ink)]" title="Flood risk">
+                      Flood
+                    </span>
+                  )}
                 </span>
               )}
             </span>
@@ -516,6 +556,7 @@ export function TopBar({
         {layout.isMobile || layout.isCompact ? (
           <span className="tabular-nums">
             {seasonLabel.slice(0, 3)} {seasonDay}
+            <span className="ml-1 font-sans font-semibold tabular-nums tracking-normal">{weatherWord(state.clock.weather)}</span>
           </span>
         ) : (
           <>
@@ -600,7 +641,7 @@ export function TopBar({
                 >
                   <span
                     className="h-1.5 w-1.5 rounded-full"
-                    style={{ background: FARM_EVENTS_CATALOG[preset.id].accentColor }}
+                    style={{ background: FARM_EVENTS_CATALOG[preset.id]?.accentColor ?? "#8ec5e8" }}
                     aria-hidden
                   />
                   {preset.label}
