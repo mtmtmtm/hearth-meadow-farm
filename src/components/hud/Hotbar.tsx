@@ -269,7 +269,9 @@ function withLandNotes(tile: FarmTile, text: string): string {
 function withFootprint(structure: StructureInstance, text: string): string {
   const fp = getStructureFootprint(structure.type, structure);
   if (fp.w <= 1 && fp.h <= 1) return text;
-  return `${text} · ${fp.w}×${fp.h}`;
+  const mark = `${fp.w}×${fp.h}`;
+  if (text.includes(mark)) return text;
+  return `${text} · ${mark}`;
 }
 
 function describeHover(state: FarmState, hovered: { x: number; z: number }): string {
@@ -413,6 +415,15 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
       return `${name} · Villagers browse & buy at +15%`;
     case "bench":
       return `${name} · Farmhands & pets gather here`;
+    case "water_tower": {
+      const live =
+        structure.isPart && typeof structure.anchorX === "number" && typeof structure.anchorZ === "number"
+          ? (getTile(state, structure.anchorX, structure.anchorZ)?.structure ?? structure)
+          : structure;
+      const tank = Math.round((live.charge ?? 1) * 100);
+      const pressurized = (live.activeUntil ?? 0) > Date.now();
+      return `${name} · 2×2 · ${tank}% tank · ${pressurized ? "Pressurized" : "Steady flow · Click to pump"}`;
+    }
     case "sprinkler":
       return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
     case "water_pump":

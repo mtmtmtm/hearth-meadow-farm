@@ -117,7 +117,7 @@ export function getStyleBPreviewUrl(key: ShopPreviewKey): string | null {
   context.beginPath();
   context.ellipse(SIZE / 2, BASELINE + 1, shadowWidth, area >= 4 ? 6 : area === 2 ? 5 : 4, 0, 0, Math.PI * 2);
   context.fill();
-  context.imageSmoothingQuality = "low";
+  context.imageSmoothingQuality = key.kind === "machinery" && key.id === "water_tower" ? "high" : "low";
 
   if (windmill) {
     const logicalScale = scale * source.width / sprite.pixelWidth;

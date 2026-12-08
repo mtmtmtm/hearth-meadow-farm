@@ -96,6 +96,7 @@ export type AnimalPose = "idle" | "walk1" | "walk2" | "nap";
 export type CompanionPose = "idle" | "walk" | "nap" | "active";
 export type CarryKind = "harvest_crop" | "harvest_fish" | "harvest_animal" | "harvest_flour" | "feed" | "wheat_to_mill";
 export const WAREHOUSE_LANTERN = [47, -51] as const;
+export const WATER_TOWER_OUTLET = [39, -62] as const;
 export const FISHING_BOOTH_LANTERN = [37, -59] as const;
 export const WORKSHOP_FLUES = {
   preserves_kitchen: [50, -140],
@@ -1331,6 +1332,78 @@ function paintSack(a: Artist, flour = false) {
   }
 }
 
+function paintWaterTower({ g, shape, line, oval }: Artist) {
+  const p = STYLE_B;
+
+  // The four footings follow the projected foundation diamond.
+  for (const [x, y] of [[1, -14], [-38, 1], [38, 1], [1, 17]]) {
+    shape(`M${x - 9} ${y}l9 -4l10 4v3l-10 4l-9 -4Z`, p.woodDark, null, 0, 0, .9);
+    shape(`M${x - 9} ${y}l9 -4l10 4l-10 4Z`, p.woodLight, null, 0, 0, .8);
+  }
+  shape("M-7 -76L1 -77L7 -15L0 -12L-5 -15Z", p.woodDark);
+  shape("M-37 -65L29 -19L28 -13L-39 -58Z", p.woodDark);
+  shape("M33 -65L-30 -17L-32 -11L35 -58Z", p.wood);
+  shape("M-31 -71L-22 -69L-34 1L-42 2L-44 -1Z", p.woodLight, p.wood, -70, 2);
+  shape("M24 -69L33 -71L44 -2L40 2L33 1Z", p.wood, p.woodDark, -71, 2);
+  shape("M-28 -64L31 -10L31 -3L-32 -57Z", p.wood);
+  shape("M28 -62L-31 -6L-30 1L32 -55Z", p.woodLight, p.woodDark, -62, 1);
+  shape("M-7 -65L3 -65L8 15L2 19L-5 16Z", p.wood, p.woodDark, -65, 19);
+  line("M-4 -49L0 13M-36 -25L-40 -1M35 -28L39 -5", p.woodLight, .85, .75);
+  shape("M-43 -75Q-1 -64 42 -75L43 -65Q1 -53 -43 -66Z", p.woodDark);
+
+  const tank = new Path2D("M-47 -101Q-46 -111 0 -111Q46 -111 47 -101L45 -73Q44 -62 0 -61Q-45 -62 -46 -73Z");
+  const cedar = g.createLinearGradient(-47, 0, 47, 0);
+  cedar.addColorStop(0, p.wood);
+  cedar.addColorStop(.28, p.woodLight);
+  cedar.addColorStop(.60, p.wood);
+  cedar.addColorStop(1, p.woodDark);
+  shape(tank, p.wood, null, 0, 0, 1.5);
+  g.save();
+  g.clip(tank);
+  g.fillStyle = cedar;
+  g.fillRect(-49, -113, 98, 54);
+  const rand = seededInk(1839);
+  for (let x = -42; x <= 42; x += 7) {
+    line(`M${x} -108q-1 21 0 49`, p.woodDark, .85, .68);
+    const y = -94 + rand() * 24;
+    line(`M${x + 2} ${y}l.6 6`, p.paper, .75, .42);
+  }
+  for (const y of [-96, -72]) {
+    line(`M-47 ${y}C-32 ${y + 12} 32 ${y + 12} 47 ${y}`, p.ink, 4.8);
+    line(`M-47 ${y - 1}C-32 ${y + 11} 32 ${y + 11} 47 ${y - 1}`, p.woodLight, .8, .53);
+  }
+  g.restore();
+
+  const roof = new Path2D("M0 -131Q-22 -111 -54 -99Q-50 -94 -30 -91Q12 -84 53 -97Q54 -99 49 -101Q23 -111 0 -131Z");
+  shape(roof, p.woodLight, p.woodDark, -131, -91, 1.5);
+  g.save();
+  g.clip(roof);
+  for (let course = 0; course < 4; course++) {
+    const y = -124 + course * 8;
+    const span = 10 + course * 15;
+    line(`M${-span} ${y - 2}Q-12 ${y + 7} 0 ${y + 6}Q24 ${y + 7} ${span} ${y - 3}`, p.ink, .9, .66);
+    for (let x = -span + 4 + (course % 2) * 4; x < span; x += 8) {
+      const lip = y + 5 - 5 * (x / span) ** 2 + rand() * 1.8;
+      line(`M${x * .71} ${lip - 7}L${x} ${lip}l2 -.4`, p.woodDark, .82, .76);
+      line(`M${x - 3} ${lip + 1}l2 .25`, p.woodLight, .78, .65);
+    }
+  }
+  g.restore();
+  oval(0, -131, 3.6, 2.1, p.woodDark, 0, .85);
+  oval(-.5, -133, 1.6, 2.4, p.woodLight, 0, .85);
+
+  shape("M-32 -66L-29 -66L-42 6L-45 7ZM-24 -64L-21 -64L-34 9L-37 9Z", p.woodLight, null, 0, 0, .86);
+  for (let i = 0; i < 11; i++) {
+    const x = -32 - i * 1.15, y = -61 + i * 6.15;
+    line(`M${x} ${y}l8 2`, p.ink, 2.7);
+    line(`M${x} ${y - .25}l8 2`, p.woodLight, 1.3);
+  }
+  shape("M30 -88Q33 -90 35 -87L35 -72L31 -71Z", "#c39a54", null, 0, 0, .85);
+  line("M32.5 -86L33 -75", p.pond, 1.45);
+  shape("M31 -73L37 -74L40 -70L41 -65L37 -64L36 -69L31 -69Z", "#bd9250", null, 0, 0, .85);
+  oval(...WATER_TOWER_OUTLET, 1.25, 1.8, p.pond, .14, .75);
+}
+
 function paintWarehouse(a: Artist) {
   const { g, p, shape, line, oval } = a;
   shape("M-62-27 L-20-51 L78-37 L78-16 L34 1 L-62-8Z", "#c5a381", "#82776a", -48, 1, 1.5);
@@ -2406,7 +2479,7 @@ function paintHitch(a: Artist, implement: TractorImplementId) {
   }
 }
 
-type IllustratedBuilding = "barn" | "warehouse" | "coop" | "fishing_booth" | keyof typeof WORKSHOP_SIZES | "bench" | "water_pump" | "hedgerow";
+type IllustratedBuilding = "barn" | "warehouse" | "water_tower" | "coop" | "fishing_booth" | keyof typeof WORKSHOP_SIZES | "bench" | "water_pump" | "hedgerow";
 
 function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuilding>, damaged: boolean, lowFeed: boolean, season: Season) {
   const { g, p, shape, line, oval } = a;
@@ -2891,6 +2964,7 @@ export class StyleBAtlas {
     if (type === "hedgerow") return this.sprite(`structure/hedgerow/${hedgeLinks}/${overgrown}`, 92, 62, 9,
       a => paintHedgerow(a, hedgeLinks, overgrown));
     if (type === "warehouse") return this.sprite("structure/warehouse", 176, 150, 5, paintWarehouse);
+    if (type === "water_tower") return this.sprite("structure/water_tower", 116, 162, 24, paintWaterTower);
     if (type === "coop") return this.sprite("structure/coop", ...ANIMAL_HOUSE_SIZE, paintAnimalHouse);
     if (type === "fishing_booth") return this.sprite("structure/fishing_booth", ...FISHING_BOOTH_SIZE, paintFishingBooth);
     if (type === "farm_stand") return this.sprite(`structure/farm_stand/${fair}`, ...WORKSHOP_SIZES.farm_stand, a => {

@@ -7,7 +7,7 @@ import {
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
 import {
-  FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES, WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
+  FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES, WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
   type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
 } from "./styleBAtlas";
 
@@ -66,7 +66,7 @@ const MAX_PAINT_SIDE = 12;
 const HEDGE_SCALE = .0215;
 const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
   // Calibrated against painted eaves, excluding transparent canvas margins.
-  barn: .0145, warehouse: .020, coop: .015, fishing_booth: .0155, windmill: .025,
+  barn: .0145, warehouse: .020, coop: .015, fishing_booth: .0155, windmill: .025, water_tower: .027,
   preserves_kitchen: .022, creamery: .022, smokehouse: .019, farm_stand: .016,
 };
 const STRUCTURE_SCALE: Partial<Record<StructureType, number>> = {
@@ -87,6 +87,10 @@ function buildingScale(type: StructureType, w: number, h: number) {
 const GATE_SPAN = .96;
 const GATE_SWING = 1.48;
 const P = STYLE_B;
+
+function ditchSource(tile: FarmTile | null) {
+  return tile?.ground === "water" || tile?.structure?.type === "water_tower";
+}
 const GRID = WORLD_SIZE * 2;
 const GROUND_RESOLUTION = 2048;
 const VISUAL_EVENTS = ["rainbow_bloom", "butterfly_swarm", "firefly_night", "morning_dew"] as const;
@@ -474,8 +478,8 @@ class GroundPaint {
       }
       const borders = edges.map(neighbor => Boolean(neighbor && !unlocked.has(neighbor.parcelId) !== locked));
       const ditchLinks = edges.reduce((mask, edge, i) => {
-        const connected = ground === "water" ? edge?.hasDitch
-          : tile.hasDitch && (edge?.hasDitch || edge?.ground === "water");
+        const connected = ditchSource(tile) ? edge?.hasDitch
+          : tile.hasDitch && (edge?.hasDitch || ditchSource(edge));
         return connected ? mask | (1 << i) : mask;
       }, 0);
       const wear = tile.footTraffic ?? 0;
@@ -496,10 +500,10 @@ class GroundPaint {
       const lensKey = lens === "moisture" ? [moisture, tile.ditchWet, tile.ditchClogged]
         : lens === "fertility" ? [soilTone]
           : lens === "elevation" ? [tile.elevation, tile.ditchWet, tile.ditchClogged, tile.structure?.type, ...corners,
-            ...edges.map(edge => edge && `${edge.elevation},${edge.hasDitch},${edge.ditchWet},${edge.ditchClogged}`)]
+            ...edges.map(edge => edge && `${edge.elevation},${edge.hasDitch},${edge.ditchWet},${edge.ditchClogged},${edge.structure?.type === "water_tower"}`)]
             : lens === "enclosure" ? [gap, ...edges.map(edge => edge?.enclosureId)] : [];
       const key = [lens, ground, ground === "soil" && moisture, ground === "soil" && wet, ground === "soil" && soilTone, graze, locked, tile.enclosureId,
-        tile.hasDitch, tile.hasDitch && tile.ditchWet, tile.hasDitch && tile.ditchClogged, ditchLinks, traffic, vertical,
+        tile.hasDitch, tile.hasDitch && tile.ditchWet, tile.hasDitch && tile.ditchClogged, ditchLinks, ditchSource(tile), traffic, vertical,
         ...lensKey, ...joins, ...borders, Boolean(tile.crop || tile.structure), ...shoulders, ...shore.map(cell => `${cell.x},${cell.z}`)].join("/");
       if (this.keys.get(id) === key) continue;
       this.keys.set(id, key);
@@ -700,7 +704,7 @@ class GroundPaint {
       }
     });
     if (traffic) paintLaneWear(g, traffic, vertical, rand);
-    if (ground === "water" && ditchLinks) {
+    if (ditchSource(tile) && ditchLinks) {
       DIRECTIONS.forEach(([dx, dz], i) => {
         if (!(ditchLinks & (1 << i))) return;
         const startX = .5 + dx * .53, startZ = .5 + dz * .53;
@@ -710,7 +714,18 @@ class GroundPaint {
       });
     }
     if (lens !== "none") paintMapLens(g, lens, tile, edges, moisture, gap, rand, corners);
-    if (tile.hasDitch) paintDitch(g, tile, ditchLinks, seededInk(x * 7417 + z * 3137 + this.seed));
+    if (tile.hasDitch) {
+      paintDitch(g, tile, ditchLinks, seededInk(x * 7417 + z * 3137 + this.seed));
+      if (lens === "elevation") edges.forEach((edge, i) => {
+        if (edge?.structure?.type !== "water_tower") return;
+        // The pad covers the source tile, so put the arrow on the receiving arm.
+        const [dx, dz] = DIRECTIONS[i];
+        const u = .5 + dx * .23, v = .5 + dz * .23;
+        inkStroke(g, P.foam, .052, u + dx * .19, v + dz * .19, -dx * .19, -dz * .19);
+        inkStroke(g, P.foam, .052, u, v, dx * .10 - dz * .061, dz * .10 - dx * .061);
+        inkStroke(g, P.foam, .052, u, v, dx * .10 + dz * .061, dz * .10 + dx * .061);
+      });
+    }
     if (locked) {
       g.fillStyle = "#e4d6a34e";
       g.fillRect(0, 0, 1, 1);
@@ -1059,7 +1074,7 @@ interface FoundationArt {
 
 interface AnimatedFigure {
   figure: Figure;
-  type: "fine" | "heirloom" | "foliage" | "windmill" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "coop" | "fishing_booth"
+  type: "fine" | "heirloom" | "foliage" | "windmill" | "water_tower" | "sprinkler" | "lantern" | "crow" | "farmhouse" | "warehouse" | "coop" | "fishing_booth"
     | "eco" | WorkshopArt | "farm_stand" | "giant";
   x: number;
   z: number;
@@ -1935,7 +1950,7 @@ export class FarmScene {
   private ditchBlueprint(state: FarmState, x: number, z: number, pending: ReadonlySet<number>) {
     return this.atlas.ditchBlueprint(connectionMask((dx, dz) => {
       const tile = getTile(state, x + dx, z + dz);
-      return Boolean(tile && (tile.hasDitch || tile.ground === "water" || pending.has(tileIndex(tile.x, tile.z))));
+      return Boolean(tile && (tile.hasDitch || ditchSource(tile) || pending.has(tileIndex(tile.x, tile.z))));
     }));
   }
 
@@ -2182,6 +2197,15 @@ export class FarmScene {
           const droplets = Array.from({ length: 4 }, () => addEffect(this.atlas.decoration("flour_dust"), 3, true));
           animated.push({ figure, type, x, z, phase, rotor, angle: phase, droplets });
         }
+        if (type === "water_tower") {
+          const droplets = Array.from({ length: 5 }, () => {
+            const drop = addEffect(this.atlas.decoration("mist"), 3, true);
+            drop.material.color.set(P.pond);
+            drop.visible = false;
+            return drop;
+          });
+          animated.push({ figure, type, x, z, phase, droplets });
+        }
         if (type === "lantern" || type === "warehouse") {
           const detail = addEffect(this.atlas.decoration("glow"), 2, true);
           detail.material.blending = THREE.AdditiveBlending;
@@ -2317,7 +2341,7 @@ export class FarmScene {
         if (pond) pondCount++;
         const arm = narrow && tile.ground === "path" ? DIRECTIONS.find(([dx, dz]) => {
           const neighbor = getTile(state, tile.x + dx, tile.z + dz);
-          return neighbor?.hasDitch || neighbor?.ground === "water";
+          return neighbor?.hasDitch || ditchSource(neighbor);
         }) : undefined;
         const x = tile.x + (narrow ? .5 + (arm?.[0] ?? 0) * .26 : .29 + .43 * ((index * .418) % 1));
         const z = tile.z + (narrow ? .5 + (arm?.[1] ?? 0) * .26 : .31 + .35 * ((index * .659) % 1));
@@ -2494,6 +2518,21 @@ export class FarmScene {
             detail.scale.set(size, size, 1);
             detail.material.opacity = (.14 + .66 * pulse ** 2) * (1 - this.rainAmount * .42);
             detail.visible = true;
+          }
+        } else if (type === "water_tower" && droplets) {
+          const [outletX, outletY] = WATER_TOWER_OUTLET;
+          for (const [i, drop] of droplets.entries()) {
+            drop.visible = active;
+            if (!active) continue;
+            const age = (t * motion * 1.34 + i / droplets.length + phase) % 1;
+            const size = .074 + age * .085;
+            drop.position.copy(figure.mesh.position)
+              .addScaledVector(this.cameraRight, outletX * figure.scale + age * (.11 + wind * .13))
+              .addScaledVector(this.cameraUp, -outletY * figure.scale - .48 * age ** 2)
+              .addScaledVector(this.cameraToward, .08);
+            drop.quaternion.copy(this.camera.quaternion);
+            drop.scale.set(size, size * (1.22 - .48 * age), 1);
+            drop.material.opacity = Math.sin(age * Math.PI) * (.76 - .22 * age);
           }
         } else if (type === "windmill" && rotor && droplets) {
           entry.angle = ((entry.angle ?? phase) + dt * motion * (.24 + wind * 1.7) * (active ? 2.4 : 1)) % TAU;

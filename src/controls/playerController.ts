@@ -58,6 +58,8 @@ const MAX_STEP = 0.35;
 const THIRSTY_MOISTURE = 0.52;
 const PET_COOLDOWN_MS = 90_000;
 const TEND_GAP_MS = 180_000;
+/** Farmers pump a Cedar Water Tower when its cistern drops below this. */
+const WATER_TOWER_TEND_CHARGE = 0.72;
 const FISHING_BOOTH_GAP_MS = 120_000;
 const FISHING_BOOTH_WATER_RADIUS = 5;
 const GUARDIAN_TYPES: ReadonlySet<string> = new Set(["scarecrow", "ladybug_box", "owl_perch"]);
@@ -608,6 +610,7 @@ function baseChoreSeconds(state: FarmState, task: QueuedTask): number {
     }
     case "operate_machine": {
       const id = task.machineryId ?? getTile(state, task.tx, task.tz)?.structure?.type;
+      if (id === "water_tower") return 2;
       return id === "windmill" || id === "fishing_booth" ? 2.15 : 1.75;
     }
     case "stock_fish":
@@ -999,6 +1002,19 @@ function pursue(
   return "walking";
 }
 
+/** An operate plan on any tile of a Cedar Water Tower targets its 2×2 anchor. */
+function waterTowerOperateApproach(
+  state: FarmState,
+  plan: FarmPlan
+): { ax: number; az: number; w: number; h: number } | null {
+  if (plan.kind !== "operate_machine") return null;
+  const anchor = resolveStructureAnchor(state, plan.x, plan.z);
+  const structure = anchor?.structure;
+  if (!anchor || !structure || structure.isPart || structure.type !== "water_tower") return null;
+  const fp = getStructureFootprint(structure.type, structure);
+  return { ax: anchor.x, az: anchor.z, w: fp.w, h: fp.h };
+}
+
 function planStatus(plan: FarmPlan): string {
   switch (plan.kind) {
     case "till":
@@ -1119,37 +1135,41 @@ function pickPlan(
       }
     )
     .map((plan) => {
-      const fp =
-        plan.kind === "place_machinery"
+      const tower = waterTowerOperateApproach(state, plan);
+      const fp = tower
+        ? { w: tower.w, h: tower.h }
+        : plan.kind === "place_machinery"
           ? (plan.machineryId
               ? (MACHINERY_CATALOG[plan.machineryId].footprint ?? getStructureFootprint(plan.machineryId))
               : { w: 1, h: 1 })
           : null;
+      const ax = tower?.ax ?? plan.x;
+      const az = tower?.az ?? plan.z;
       const dist = fp
-        ? footprintEdgeDistance(farmer.x, farmer.z, plan.x, plan.z, fp.w, fp.h)
+        ? footprintEdgeDistance(farmer.x, farmer.z, ax, az, fp.w, fp.h)
         : Math.hypot(farmer.x - (plan.x + 0.5), farmer.z - (plan.z + 0.5));
-      return { plan, dist, fp };
+      return { plan, dist, fp, ax, az, pumping: tower != null };
     })
     .sort((a, b) => a.dist - b.dist);
 
   for (const spot of ranked) {
     const path = spot.fp
-      ? approachFootprint(state, farmer, spot.plan.x, spot.plan.z, spot.fp.w, spot.fp.h)
+      ? approachFootprint(state, farmer, spot.ax, spot.az, spot.fp.w, spot.fp.h)
       : approachPath(state, farmer, spot.plan.x + 0.5, spot.plan.z + 0.5, true);
     if (!path) continue;
     return {
       plan: spot.plan,
       path,
-      status: planStatus(spot.plan),
+      status: spot.pumping ? "Pumping the Water Tower" : planStatus(spot.plan),
       task: makeTask(nowMs, {
         kind: spot.plan.kind,
-        tx: spot.plan.x,
-        tz: spot.plan.z,
+        tx: spot.pumping ? spot.ax : spot.plan.x,
+        tz: spot.pumping ? spot.az : spot.plan.z,
         planId: spot.plan.id,
         cropId: spot.plan.cropId,
         fishSpecies:
           spot.plan.kind === "stock_fish" ? (spot.plan.fishSpecies ?? preferredFishSpecies) : spot.plan.fishSpecies,
-        machineryId: spot.plan.machineryId,
+        machineryId: spot.pumping ? "water_tower" : spot.plan.machineryId,
       }),
     };
   }
@@ -2059,6 +2079,34 @@ function pickMachine(
         tx: sprinkler.tile.x,
         tz: sprinkler.tile.z,
         machineryId: "sprinkler",
+      }),
+    };
+  }
+
+  const tower = nearestStructure(
+    state,
+    farmer,
+    "water_tower",
+    (tile) => {
+      const structure = tile.structure;
+      if (!structure || structure.isPart || structure.type !== "water_tower") return false;
+      if (tileHasPlan(state, tile.x, tile.z)) return false;
+      if (coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)) return false;
+      const low = (structure.charge ?? 1) < WATER_TOWER_TEND_CHARGE;
+      const stale = nowMs - (structure.lastOperatedAt ?? 0) > TEND_GAP_MS;
+      return low || stale;
+    },
+    claimed
+  );
+  if (tower) {
+    return {
+      path: tower.path,
+      status: "Pumping the Water Tower",
+      task: makeTask(nowMs, {
+        kind: "operate_machine",
+        tx: tower.tile.x,
+        tz: tower.tile.z,
+        machineryId: "water_tower",
       }),
     };
   }

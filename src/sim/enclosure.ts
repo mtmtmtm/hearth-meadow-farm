@@ -14,6 +14,7 @@ export const SOLID_BUILDING_TYPES: ReadonlySet<StructureType> = new Set<Structur
   "coop",
   "warehouse",
   "fishing_booth",
+  "water_tower",
   "preserves_kitchen",
   "creamery",
   "smokehouse",

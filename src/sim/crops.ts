@@ -10,7 +10,7 @@ import type {
   StructureType,
   WindDirection,
 } from "../lib/types";
-import { CROP_CATALOG, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
+import { CROP_CATALOG, getStructureFootprint, MACHINERY_CATALOG, PARCEL_CATALOG, SEASON_META } from "../lib/catalog";
 import { getTile, resolveStructureAnchor, tileIndex } from "../lib/types";
 import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isRainy, pushFarmEvent } from "./weather";
 import { BUTTERFLY_CROP_GROWTH, isWorldEventActive, RAINBOW_CROP_GROWTH } from "./events";
@@ -129,8 +129,15 @@ interface MachineContext {
 }
 
 /** Drain sprinkler pressure and gather which machines are currently boosted. */
-function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: Set<string>): MachineContext {
+function prepareMachines(
+  state: FarmState,
+  dt: number,
+  nowMs: number,
+  unlocked: Set<string>,
+  towers: WaterTowerInfo[] = []
+): MachineContext {
   const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map() };
+  const towerRadius = radiusOf("water_tower");
   for (const t of state.tiles) {
     const own = t.structure;
     if (!own || !unlocked.has(t.parcelId)) continue;
@@ -139,8 +146,8 @@ function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: 
     switch (own.type) {
       case "sprinkler": {
         if (own.isPart) break;
-        // A sprinkler fed by a wet irrigation ditch never loses pressure.
-        const charge = isDitchFedTile(state, t)
+        // A sprinkler fed by a wet irrigation ditch or a nearby water tower never loses pressure.
+        const charge = isDitchFedTile(state, t) || towers.some((tw) => distanceToTower(tw, t.x, t.z) <= towerRadius)
           ? 1
           : Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
         s.charge = charge;
@@ -151,6 +158,13 @@ function prepareMachines(state: FarmState, dt: number, nowMs: number, unlocked: 
       case "windmill":
         if (isMachineActive(s, nowMs)) ctx.activeWindmills.push([t.x, t.z]);
         break;
+      case "water_tower": {
+        if (own.isPart) break;
+        // The cedar cistern slowly drains but never below its passive floor.
+        const c = typeof s.charge === "number" ? s.charge : 1;
+        s.charge = c <= TOWER_CISTERN_MIN ? c : Math.max(TOWER_CISTERN_MIN, c - (dt / TOWER_CISTERN_DRAIN_SECONDS) * (1 - TOWER_CISTERN_MIN));
+        break;
+      }
       case "scarecrow":
       case "ladybug_box":
       case "owl_perch":
@@ -475,7 +489,19 @@ export function tickCropsAndFlora(
   const structures = collectStructures(state);
   // Coins are earned per windmill building (anchor tiles), never per footprint tile.
   const windmillCount = countBuildings(state, "windmill");
-  const machines = prepareMachines(state, dt, nowMs, unlocked);
+  const towers = collectWaterTowers(state, unlocked);
+  // A farmer's pumping wears off: drop back to passive cistern pressure.
+  let pumpingEnded = false;
+  for (const tw of towers) {
+    const s = tw.anchor.structure;
+    if (s && typeof s.activeUntil === "number" && s.activeUntil <= nowMs) {
+      delete s.activeUntil;
+      pumpingEnded = true;
+    }
+  }
+  if (pumpingEnded) recomputeIrrigation(state, nowMs);
+  const machines = prepareMachines(state, dt, nowMs, unlocked, towers);
+  const towerFed = towers.map((tw) => towerFeedsWetDitch(state, tw));
   const boosted = machines.boostedGuardians;
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), 0xc0ffee));
   const night = isNightTime(clock.timeOfDay);
@@ -523,16 +549,25 @@ export function tickCropsAndFlora(
     // ---- Moisture ----
     let m = tile.moisture;
     const irrigated = tile.ground === "soil" && isDitchFedTile(state, tile);
+    // Groundwater seeping from a nearby Cedar Water Tower (fuller when it feeds a wet ditch).
+    let towerTarget = 0;
+    if (tile.ground === "soil") {
+      for (let i = 0; i < towers.length; i++) {
+        if (distanceToTower(towers[i], tile.x, tile.z) > TOWER_GROUNDWATER_RADIUS) continue;
+        towerTarget = Math.max(towerTarget, towerFed[i] ? DITCH_MOISTURE_TARGET : TOWER_GROUNDWATER_TARGET);
+      }
+    }
     if (clock.rainIntensity > 0.05) m += clock.rainIntensity * dt * 0.02;
     else {
       // Gentle summer dry spell: unirrigated, unsheltered beds dry out 1.8× faster.
-      const spell = drySpell && tile.ground === "soil" && !irrigated && !isWindbreakSheltered(state, tile.x, tile.z);
+      const spell = drySpell && tile.ground === "soil" && !irrigated && towerTarget === 0 && !isWindbreakSheltered(state, tile.x, tile.z);
       m -= dryRate * (spell ? DRY_SPELL_DRAIN : 1) * dt;
     }
     if (m < 0.92 && machines.sprinklers.length > 0 && inSprinklerSpray(machines.sprinklers, tile.x, tile.z)) {
       m = Math.min(0.92, m + dt * 0.06);
     }
     if (irrigated && m < DITCH_MOISTURE_TARGET) m = Math.min(DITCH_MOISTURE_TARGET, m + dt * DITCH_REFILL_RATE);
+    if (towerTarget > 0 && m < towerTarget) m = Math.min(towerTarget, m + dt * DITCH_REFILL_RATE);
 
     // ---- Grass recovery & wildflowers ----
     if (tile.grazed > 0) {
@@ -623,7 +658,7 @@ export function tickCropsAndFlora(
     if (rng() < dt / DITCH_CLOG_SECONDS) {
       const t = candidates[Math.floor(rng() * candidates.length)];
       t.ditchClogged = true;
-      recomputeIrrigation(state);
+      recomputeIrrigation(state, nowMs);
       pushFarmEvent(
         state,
         season === "autumn" ? "Fallen leaves clogged an irrigation ditch — clear it to restore the flow." : "Storm silt clogged an irrigation ditch — clear it to restore the flow.",
@@ -703,14 +738,92 @@ export function isDitchFedTile(state: FarmState, tile: FarmTile): boolean {
   return false;
 }
 
+/** A passively standing Cedar Water Tower pushes ditch water up to this much higher per tile. */
+export const TOWER_GRAVITY_RISE = 0.14;
+/** Soil within this Chebyshev distance of a water tower's footprint gets a groundwater buffer. */
+export const TOWER_GROUNDWATER_RADIUS = 3;
+/** Groundwater buffer target near a water tower without a wet ditch. */
+export const TOWER_GROUNDWATER_TARGET = 0.62;
+/** Seconds for a full cistern to drain down to its passive floor. */
+export const TOWER_CISTERN_DRAIN_SECONDS = 900;
+/** The cistern never drains below this, so the tower keeps working passively. */
+export const TOWER_CISTERN_MIN = 0.35;
+/** Below this cistern charge farmers may top the tower up. */
+export const TOWER_REFILL_THRESHOLD = 0.7;
+/** How long a farmer's pumping keeps the tower at full pump pressure. */
+export const TOWER_ACTIVE_MS = 360_000;
+
+export interface WaterTowerInfo {
+  anchor: FarmTile;
+  /** Every tile of the tower's footprint. */
+  tiles: FarmTile[];
+}
+
+/** Every unlocked water tower whose full footprint lies on unlocked land. */
+export function collectWaterTowers(state: FarmState, unlocked?: Set<string>): WaterTowerInfo[] {
+  const open = unlocked ?? new Set(state.unlockedParcels);
+  const out: WaterTowerInfo[] = [];
+  if (!Array.isArray(state.tiles)) return out;
+  for (const t of state.tiles) {
+    const s = t?.structure;
+    if (s?.type !== "water_tower" || s.isPart) continue;
+    const { w, h } = getStructureFootprint("water_tower", s);
+    const fp: FarmTile[] = [];
+    let ok = true;
+    for (let dz = 0; dz < h && ok; dz++) {
+      for (let dx = 0; dx < w; dx++) {
+        const ft = getTile(state, t.x + dx, t.z + dz);
+        if (!ft || !open.has(ft.parcelId)) {
+          ok = false;
+          break;
+        }
+        fp.push(ft);
+      }
+    }
+    if (ok) out.push({ anchor: t, tiles: fp });
+  }
+  return out;
+}
+
+/** Chebyshev distance from (x, z) to the nearest tile of a tower footprint. */
+export function distanceToTower(tower: WaterTowerInfo, x: number, z: number): number {
+  let best = Infinity;
+  for (const t of tower.tiles) best = Math.min(best, Math.max(Math.abs(t.x - x), Math.abs(t.z - z)));
+  return best;
+}
+
+/** Tiles orthogonally adjacent to any edge of a tower footprint (outside it). */
+function towerNeighbors(state: FarmState, tower: WaterTowerInfo): FarmTile[] {
+  const inside = new Set(tower.tiles);
+  const seen = new Set<FarmTile>();
+  const out: FarmTile[] = [];
+  for (const t of tower.tiles) {
+    for (const [dx, dz] of ORTHO) {
+      const n = getTile(state, t.x + dx, t.z + dz);
+      if (!n || inside.has(n) || seen.has(n)) continue;
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+/** Does this tower feed at least one wet ditch along its footprint edge? */
+export function towerFeedsWetDitch(state: FarmState, tower: WaterTowerInfo): boolean {
+  return towerNeighbors(state, tower).some((n) => flowingDitch(n));
+}
+
 /**
- * Pond-fed gravity irrigation. Water spreads from unlocked pond tiles into
- * orthogonally connected, unclogged ditches that sit no more than +0.045
- * higher than the tile feeding them. A Shoreline Pump beside pond water
- * pressurizes the ditches it feeds (+0.22 per tile). Marks `ditchWet` on every
+ * Pond-fed gravity irrigation. Any unclogged ditch orthogonally beside unlocked
+ * pond water is a shoreline intake and always fills; from there water spreads
+ * along connected ditches that sit no more than +0.045 higher than the tile
+ * feeding them. A Shoreline Pump beside pond water pressurizes the ditches it
+ * feeds (+0.22 per tile). A Cedar Water Tower feeds every ditch touching its
+ * footprint — no pond needed — at +0.14 per tile, or full pump pressure
+ * (+0.22) while a farmer's pumping is still active. Marks `ditchWet` on every
  * ditch and returns how many ditches carry water.
  */
-export function recomputeIrrigation(state: FarmState): number {
+export function recomputeIrrigation(state: FarmState, nowMs: number = Date.now()): number {
   const tiles = state.tiles;
   if (!Array.isArray(tiles)) return 0;
   let anyDitch = false;
@@ -724,47 +837,63 @@ export function recomputeIrrigation(state: FarmState): number {
   const open = (t: FarmTile | null): t is FarmTile => !!t && unlocked.has(t.parcelId);
   const canCarry = (t: FarmTile) => !!t.hasDitch && !t.ditchClogged && t.ground !== "water";
   const idx = (t: FarmTile) => tileIndex(t.x, t.z);
-  // 0 = dry, 1 = gravity-fed, 2 = pump-pressurized
+  // 0 = dry, 1 = gravity-fed, 2 = passive tower pressure, 3 = pump pressure
   const mark = new Uint8Array(tiles.length);
 
-  // --- Pump-pressurized flow first ---
+  /** Breadth-first flow from `seeds` (already marked) allowing `rise` per step. */
+  const flood = (seeds: FarmTile[], rise: number, level: number) => {
+    for (let head = 0; head < seeds.length; head++) {
+      const u = seeds[head];
+      for (const [dx, dz] of ORTHO) {
+        const v = getTile(state, u.x + dx, u.z + dz);
+        if (!open(v) || !canCarry(v) || mark[idx(v)] >= level) continue;
+        if (v.elevation > u.elevation + rise) continue;
+        mark[idx(v)] = level;
+        seeds.push(v);
+      }
+    }
+  };
+  const seed = (list: FarmTile[], t: FarmTile, level: number) => {
+    if (mark[idx(t)] >= level) return;
+    mark[idx(t)] = level;
+    list.push(t);
+  };
+
+  // --- Pump-pressurized flow first (Shoreline Pumps & freshly pumped towers) ---
   const pumped: FarmTile[] = [];
   for (const t of tiles) {
     if (t?.structure?.type !== "water_pump" || t.structure.isPart || !open(t)) continue;
     const ns = ORTHO.map(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)).filter(open);
     if (!ns.some((n) => n.ground === "water")) continue;
-    for (const n of ns) {
-      if (mark[idx(n)] === 2) continue;
-      if (n.ground === "water" || canCarry(n)) {
-        mark[idx(n)] = 2;
-        pumped.push(n);
+    for (const n of ns) if (n.ground === "water" || canCarry(n)) seed(pumped, n, 3);
+  }
+  const towers = collectWaterTowers(state, unlocked);
+  const passive: FarmTile[] = [];
+  for (const tower of towers) {
+    const active = (tower.anchor.structure?.activeUntil ?? 0) > nowMs;
+    for (const n of towerNeighbors(state, tower)) {
+      if (!open(n) || !canCarry(n)) continue;
+      if (active) seed(pumped, n, 3);
+      else seed(passive, n, 2);
+    }
+  }
+  flood(pumped, PUMP_PRESSURE_RISE, 3);
+  // --- Passive water-tower cistern pressure ---
+  flood(passive, TOWER_GRAVITY_RISE, 2);
+
+  // --- Gravity flow from every shoreline intake ditch ---
+  const queue: FarmTile[] = [];
+  for (const t of tiles) {
+    if (!t || !open(t) || !canCarry(t) || mark[idx(t)] !== 0) continue;
+    for (const [dx, dz] of ORTHO) {
+      const n = getTile(state, t.x + dx, t.z + dz);
+      if (open(n) && n.ground === "water") {
+        seed(queue, t, 1);
+        break;
       }
     }
   }
-  for (let head = 0; head < pumped.length; head++) {
-    const u = pumped[head];
-    for (const [dx, dz] of ORTHO) {
-      const v = getTile(state, u.x + dx, u.z + dz);
-      if (!open(v) || !canCarry(v) || mark[idx(v)] === 2) continue;
-      if (v.elevation > u.elevation + PUMP_PRESSURE_RISE) continue;
-      mark[idx(v)] = 2;
-      pumped.push(v);
-    }
-  }
-
-  // --- Gravity flow from every unlocked pond tile ---
-  const queue: FarmTile[] = [];
-  for (const t of tiles) if (t && t.ground === "water" && open(t)) queue.push(t);
-  for (let head = 0; head < queue.length; head++) {
-    const u = queue[head];
-    for (const [dx, dz] of ORTHO) {
-      const v = getTile(state, u.x + dx, u.z + dz);
-      if (!open(v) || !canCarry(v) || mark[idx(v)] !== 0) continue;
-      if (v.elevation > u.elevation + DITCH_GRAVITY_RISE) continue;
-      mark[idx(v)] = 1;
-      queue.push(v);
-    }
-  }
+  flood(queue, DITCH_GRAVITY_RISE, 1);
 
   let wet = 0;
   for (const t of tiles) {

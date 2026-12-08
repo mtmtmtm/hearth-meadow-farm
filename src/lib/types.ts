@@ -86,6 +86,7 @@ export type BuildingId =
   | "coop"
   | "fishing_booth"
   | "windmill"
+  | "water_tower"
   | "preserves_kitchen"
   | "creamery"
   | "smokehouse"

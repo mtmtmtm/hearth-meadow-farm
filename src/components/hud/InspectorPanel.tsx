@@ -59,6 +59,7 @@ const OPERABLE_MACHINES: ReadonlySet<string> = new Set([
   "ladybug_box",
   "owl_perch",
   "lantern",
+  "water_tower",
 ]);
 
 const statusPill = "ink-pill inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[10px] font-semibold";
@@ -795,6 +796,33 @@ function scheduleOperate(onAction: (action: PlayerAction) => void, x: number, z:
   onAction({ type: "add_plans", plans: [{ kind: "operate_machine", x, z }] });
 }
 
+/** Wet ditches orthogonally touching a building footprint, outside the footprint itself. */
+function wetDitchesAroundFootprint(state: FarmState, ax: number, az: number, w: number, h: number): number {
+  const seen = new Set<string>();
+  let count = 0;
+  const steps: ReadonlyArray<readonly [number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  for (let dz = 0; dz < h; dz += 1) {
+    for (let dx = 0; dx < w; dx += 1) {
+      for (const [ox, oz] of steps) {
+        const nx = ax + dx + ox;
+        const nz = az + dz + oz;
+        if (nx >= ax && nx < ax + w && nz >= az && nz < az + h) continue;
+        const id = `${nx},${nz}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const tile = getTile(state, nx, nz);
+        if (tile?.hasDitch && tile.ditchWet && !tile.ditchClogged) count += 1;
+      }
+    }
+  }
+  return count;
+}
+
 function MachineStatus({ structure, description }: { structure: StructureInstance; description: string }) {
   const now = Date.now();
   const until = structure.activeUntil ?? 0;
@@ -1158,6 +1186,40 @@ function BuildingCard({
 
   if (OPERABLE_MACHINES.has(structure.type) && structure.type in MACHINERY_CATALOG) {
     const def = MACHINERY_CATALOG[structure.type as MachineryId];
+    if (structure.type === "water_tower") {
+      const pressurized = (structure.activeUntil ?? 0) > Date.now();
+      const tank = Math.round((structure.charge ?? 1) * 100);
+      const fp = getStructureFootprint(structure.type, structure);
+      const ditches = wetDitchesAroundFootprint(state, x, z, fp.w, fp.h);
+      return (
+        <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
+          <StructureFace structure={structure} title={def.name} />
+          <Meter label="Cistern tank" value={tank} tone={def.accentColor} />
+          <span
+            className={`${statusPill} ${
+              pressurized ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--parchment-deep)] text-[var(--ink)]"
+            }`}
+          >
+            {pressurized ? "Full Pressure" : "Steady Flow"}
+          </span>
+          <p className="text-[11px]">
+            {ditches} connected wet {ditches === 1 ? "ditch" : "ditches"} around the tower
+          </p>
+          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+            Feeds ditches anywhere on the farm and keeps sprinklers within 5 tiles charged.
+          </p>
+          {!isVisiting && (
+            <button
+              type="button"
+              className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+              onClick={() => scheduleOperate(onAction, x, z)}
+            >
+              Pump Water Tower
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title={def.name} />

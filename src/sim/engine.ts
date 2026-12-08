@@ -78,6 +78,7 @@ import {
   reaperQualityBoost,
   recomputeIrrigation,
   SEED_DRILL_MOISTURE,
+  TOWER_ACTIVE_MS,
   GUARDIAN_BOOST_RADIUS,
   INITIAL_FERTILITY,
   SPRINKLER_BOOSTED_RADIUS,
@@ -365,6 +366,7 @@ export function ensureFarmStateUpgraded(state: FarmState): void {
     for (const id of MACHINERY_IDS) if (typeof inv.machinery[id] !== "number") inv.machinery[id] = 0;
     if (typeof inv.machinery.coop !== "number") inv.machinery.coop = 0;
     inv.machinery.fishing_booth ??= 0;
+    inv.machinery.water_tower ??= 0;
   }
   const market = state.market;
   if (market) {
@@ -861,7 +863,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   if (state.countyFair) state.countyFair.fairWeekActive = isFairDay(state);
   // Cheap BFS: keep pens exact every step (storms, actions & external edits).
   recomputeEnclosures(state);
-  recomputeIrrigation(state);
+  recomputeIrrigation(state, nowMs);
   const c = tickCropsAndFlora(state, dt, nowMs);
   acc.cropsRipened += c.cropsRipened;
   acc.pestsArrived += c.pestsArrived;
@@ -1460,7 +1462,7 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
     recordIncome(state, "market", delta);
   }
   // Pumps, ditches & demolitions all reshape the irrigation network.
-  if (result.ok) recomputeIrrigation(state);
+  if (result.ok) recomputeIrrigation(state, nowMs);
   syncLandmarkTiers(state, nowMs);
   return result;
 }
@@ -1716,6 +1718,13 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           });
           return { ok: true, message: `Opened the ${def.name} valve — misting ${watered} plots in a 7×7 spray!`, sound: "water" };
         }
+        case "water_tower": {
+          s.charge = 1;
+          s.activeUntil = nowMs + TOWER_ACTIVE_MS;
+          s.lastOperatedAt = nowMs;
+          recomputeIrrigation(state, nowMs);
+          return { ok: true, message: "Pumped the Cedar Water Tower to full pressure!", sound: "water" };
+        }
         case "windmill": {
           s.charge = 1;
           s.activeUntil = nowMs + WINDMILL_ACTIVE_MS;
@@ -1959,7 +1968,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         delete tile.ditchWet;
         delete tile.ditchClogged;
         earn(state, refund, nowMs);
-        recomputeIrrigation(state);
+        recomputeIrrigation(state, nowMs);
         return { ok: true, message: `Filled in the irrigation ditch (+${refund} coins).`, sound: "till", coinsDelta: refund };
       }
       if (tile.crop || tile.ground === "soil" || tile.pest) {
@@ -2089,6 +2098,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const extra: Partial<StructureInstance> = {};
       if (action.machineryId === "coop") extra.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (isWorkshopType(action.machineryId)) extra.batchState = "idle";
+      if (action.machineryId === "water_tower") extra.charge = 1;
       const { w, h } = getStructureFootprint(action.machineryId);
       for (const p of getFootprintTiles(tile.x, tile.z, w, h)) {
         const t = getTile(state, p.x, p.z)!;
@@ -2579,7 +2589,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.ditchClogged = false;
       if (tile.ground === "meadow_flower") tile.ground = "grass";
       tile.wildflower = Math.min(tile.wildflower ?? 0, 0.1);
-      recomputeIrrigation(state);
+      recomputeIrrigation(state, nowMs);
       removePlansAt(state, tile.x, tile.z);
       const msg = tile.ditchWet
         ? "Dug an irrigation ditch — pond water is flowing in!"
@@ -2593,7 +2603,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!tile.hasDitch) return fail("There's no ditch here.");
       if (!tile.ditchClogged) return fail("This ditch is already running clear.");
       tile.ditchClogged = false;
-      recomputeIrrigation(state);
+      recomputeIrrigation(state, nowMs);
       return { ok: true, message: tile.ditchWet ? "Cleared the leaves & silt — water is flowing again!" : "Cleared the ditch.", sound: "water" };
     }
 

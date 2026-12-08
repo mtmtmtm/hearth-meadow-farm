@@ -3704,8 +3704,8 @@ test("pond-fed gravity ditches flow downhill; a Shoreline Pump pushes water uphi
   assert.equal(act(s, { type: "dig_ditch", x: 13, z: 13 }).ok, false, "not under a growing crop");
   assert.equal(act(s, { type: "dig_ditch", x: 19, z: 15 }).ok, false, "not through a fence");
 
-  // Uphill run beside the pond stays dry until a pump pressurizes it.
-  const up = [bare(s, 20, 23, "path", 0.2), bare(s, 19, 23, "grass", 0.3), bare(s, 18, 23, "grass", 0.45)];
+  // Uphill run one step back from the shore stays dry until a pump pressurizes it.
+  const up = [bare(s, 19, 22, "path", 0.2), bare(s, 18, 22, "grass", 0.3), bare(s, 18, 23, "grass", 0.45)];
   for (const t of up) assert.ok(act(s, { type: "dig_ditch", x: t.x, z: t.z }).ok);
   assert.deepEqual(up.map((t) => !!t.ditchWet), [false, false, false]);
   bare(s, 20, 22, "path");
@@ -4156,6 +4156,118 @@ test("SimFarm systems stay sane through a long offline stretch", () => {
   for (const v of Object.values(s.countyFair!.ribbonBonuses ?? {})) assert.ok(v! > 0 && v! <= 0.24);
   assert.ok(Number.isFinite(s.coins) && s.coins >= 0);
   assert.ok(s.farmhouseTier! >= 1 && s.townTier! >= 0);
+});
+
+console.log("\nSimFarm irrigation upgrades — shoreline intakes & the Cedar Water Tower");
+test("a plain gravity ditch dug from a normal pond bank fills at the shore and stops at a steep climb", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 2000;
+  // Pond spans x 21–23, z 22–24; (21,25) is a meadow bank well above the 0.04 pond floor.
+  const run = [
+    bare(s, 21, 25, "grass", 0.24), // shoreline intake
+    bare(s, 20, 25, "grass", 0.27), // +0.03
+    bare(s, 19, 25, "grass", 0.31), // +0.04
+    bare(s, 18, 25, "grass", 0.4), //  +0.09 — too steep for gravity
+    bare(s, 17, 25, "grass", 0.3), //  only reachable past the steep step
+  ];
+  for (const t of run) assert.ok(act(s, { type: "dig_ditch", x: t.x, z: t.z }).ok);
+  assert.ok(run[0].elevation > 0.04 + cropsMod.DITCH_GRAVITY_RISE, "bank sits above the old pond-floor limit");
+  assert.deepEqual(run.map((t) => !!t.ditchWet), [true, true, true, false, false]);
+  // A lone ditch at bank height that never touches the pond stays dry.
+  const lone = bare(s, 16, 22, "grass", 0.24);
+  assert.ok(act(s, { type: "dig_ditch", x: lone.x, z: lone.z }).ok);
+  assert.equal(lone.ditchWet, false);
+  // A clogged intake blocks the whole run until cleared.
+  run[0].ditchClogged = true;
+  cropsMod.recomputeIrrigation(s, T0);
+  assert.deepEqual(run.slice(0, 3).map((t) => !!t.ditchWet), [false, false, false]);
+  assert.ok(act(s, { type: "clear_ditch", x: 21, z: 25 }).ok);
+  assert.deepEqual(run.slice(0, 3).map((t) => !!t.ditchWet), [true, true, true]);
+  assertSane(s);
+});
+
+/** A 2×2 Cedar Water Tower at (14,24) with ditches on three sides, far from the pond. */
+function towerFarm() {
+  const s = createInitialFarmState(T0);
+  s.coins = 3000;
+  sunnyNoon(s);
+  for (let z = 22; z <= 27; z++) for (let x = 14; x <= 19; x++) if (getTile(s, x, z)) bare(s, x, z, "grass", 0.5);
+  assert.equal(s.inventory.machinery.water_tower, 0);
+  const placed = act(s, { type: "place_machinery", x: 14, z: 24, machineryId: "water_tower" });
+  assert.ok(placed.ok, placed.message);
+  const anchor = getTile(s, 14, 24)!;
+  assert.equal(anchor.structure?.type, "water_tower");
+  assert.equal(anchor.structure?.charge, 1);
+  assert.equal(getTile(s, 15, 25)!.structure?.isPart, true, "2×2 footprint stamped");
+  const east = [bare(s, 16, 24, "grass", 0.5), bare(s, 17, 24, "grass", 0.6), bare(s, 18, 24, "grass", 0.8)];
+  const north = bare(s, 14, 23, "grass", 0.5);
+  const south = bare(s, 15, 26, "grass", 0.55);
+  for (const t of [...east, north, south]) assert.ok(act(s, { type: "dig_ditch", x: t.x, z: t.z }).ok);
+  return { s, anchor, east, north, south };
+}
+
+test("a 2×2 Cedar Water Tower far from the pond feeds ditches on every side & keeps nearby sprinklers charged", () => {
+  const { s, anchor, east, north, south } = towerFarm();
+  assert.equal(enclosureMod.isAnimalBarrier(getTile(s, 15, 24)), true, "tower base blocks animals");
+  assert.equal(north.ditchWet, true, "north edge ditch fills");
+  assert.equal(south.ditchWet, true, "south edge ditch fills");
+  assert.deepEqual(east.map((t) => !!t.ditchWet), [true, true, false], "passive cistern lifts +0.14 per tile, not +0.2");
+
+  const near = bare(s, 19, 21); // 4 tiles from the footprint, no ditch beside it
+  assert.ok(act(s, { type: "place_machinery", x: near.x, z: near.z, machineryId: "sprinkler" }).ok);
+  const far = bare(s, 26, 25);
+  assert.ok(act(s, { type: "place_machinery", x: far.x, z: far.z, machineryId: "sprinkler" }).ok);
+  near.structure!.charge = 0.2;
+  far.structure!.charge = 0.5;
+  const seep = bare(s, 17, 26, "soil"); // 2 tiles from the tower, not beside any ditch
+  seep.moisture = 0.3;
+  s.clock.drySpell = true;
+  let now = T0;
+  for (let i = 0; i < 4; i++) cropsMod.tickCropsAndFlora(s, 15, (now += 15_000));
+  assert.equal(near.structure!.charge, 1, "sprinkler within radius 5 stays at full pressure");
+  assert.ok(far.structure!.charge! < 0.5, `far sprinkler drains ${far.structure!.charge}`);
+  assert.ok(!engine.isDitchFedTile(s, seep));
+  assert.ok(seep.moisture >= 0.79, `tower groundwater (with a wet ditch) refills the bed ${seep.moisture}`);
+
+  // Without any wet ditch the groundwater buffer settles at a gentler 0.62.
+  for (const t of [...east, north, south]) assert.ok(act(s, { type: "demolish", x: t.x, z: t.z }, now).ok);
+  seep.moisture = 0.3;
+  for (let i = 0; i < 6; i++) cropsMod.tickCropsAndFlora(s, 15, (now += 15_000));
+  assert.ok(Math.abs(seep.moisture - cropsMod.TOWER_GROUNDWATER_TARGET) < 0.01, `buffer ${seep.moisture}`);
+
+  // Demolishing any tile removes the whole footprint & refunds it to storage.
+  assert.ok(act(s, { type: "demolish", x: 15, z: 25 }, now).ok);
+  assert.equal(anchor.structure, null);
+  assert.equal(getTile(s, 15, 25)!.structure, null);
+  assert.equal(s.inventory.machinery.water_tower, 1);
+  assertSane(s);
+});
+
+test("pumping the Cedar Water Tower refills its cistern and lifts ditch water +0.22 per tile for a while", () => {
+  const { s, anchor, east } = towerFarm();
+  const tower = anchor.structure!;
+  // The cistern drains over ~15 min but never below its passive floor.
+  cropsMod.tickCropsAndFlora(s, 450, T0 + 450_000);
+  assert.ok(tower.charge! < cropsMod.TOWER_REFILL_THRESHOLD && tower.charge! > cropsMod.TOWER_CISTERN_MIN, `half-drained ${tower.charge}`);
+  cropsMod.tickCropsAndFlora(s, 3600, T0 + 4_050_000);
+  assert.equal(tower.charge, cropsMod.TOWER_CISTERN_MIN);
+  assert.equal(east[2].ditchWet, false);
+
+  const now = T0 + 4_100_000;
+  const op = act(s, { type: "operate_machine", x: 15, z: 25 }, now);
+  assert.ok(op.ok, op.message);
+  assert.equal(op.message, "Pumped the Cedar Water Tower to full pressure!");
+  assert.equal(op.sound, "water");
+  assert.equal(tower.charge, 1);
+  assert.equal(tower.activeUntil, now + 360_000);
+  assert.deepEqual(east.map((t) => !!t.ditchWet), [true, true, true], "pump pressure climbs the +0.2 step");
+  // Old one-argument callers still work.
+  cropsMod.recomputeIrrigation(s);
+  // When the pumping wears off, the tower falls back to passive cistern pressure.
+  cropsMod.tickCropsAndFlora(s, 1, now + 361_000);
+  assert.equal(tower.activeUntil, undefined);
+  assert.deepEqual(east.map((t) => !!t.ditchWet), [true, true, false]);
+  assertSane(s);
 });
 
 if (failures.length > 0) {
