@@ -1140,6 +1140,69 @@ export function dugPondElevation(state: FarmState, tile: FarmTile): { level: num
   return { level, joined };
 }
 
+/** Anchor tile holding the Vintage Tractor, if one is placed. */
+export function findTractorTile(state: FarmState): FarmTile | null {
+  for (const tile of state.tiles) {
+    if (tile.structure?.type === "tractor" && !tile.structure.isPart) return tile;
+  }
+  return null;
+}
+
+/** Safe meadow pad for leaving the tractor (not soil, water, pens, crops, or other builds). */
+export function canParkTractorOn(state: FarmState, tile: FarmTile): boolean {
+  if (!isUnlocked(state, tile)) return false;
+  if (tile.ground === "water" || tile.ground === "soil") return false;
+  if (tile.crop || tile.fish || tile.hasDitch) return false;
+  if (tile.enclosureId !== null) return false;
+  if (tile.structure && tile.structure.type !== "tractor") return false;
+  return true;
+}
+
+/** Prefer the driver's tile; otherwise the nearest clear grass/path within 4 tiles. */
+export function chooseTractorParkTile(state: FarmState, x: number, z: number): FarmTile | null {
+  const cx = Math.floor(x);
+  const cz = Math.floor(z);
+  const under = getTile(state, cx, cz);
+  if (under && canParkTractorOn(state, under)) return under;
+  // Orthogonal first, then diagonals, then a wider ring — keeps the pad beside the driver.
+  const rings: Array<Array<[number, number]>> = [
+    [[1, 0], [-1, 0], [0, 1], [0, -1]],
+    [[1, 1], [1, -1], [-1, 1], [-1, -1]],
+  ];
+  for (const ring of rings) {
+    for (const [dx, dz] of ring) {
+      const tile = getTile(state, cx + dx, cz + dz);
+      if (tile && canParkTractorOn(state, tile)) return tile;
+    }
+  }
+  for (let radius = 2; radius <= 4; radius++) {
+    for (let dz = -radius; dz <= radius; dz++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
+        const tile = getTile(state, cx + dx, cz + dz);
+        if (tile && canParkTractorOn(state, tile)) return tile;
+      }
+    }
+  }
+  return findTractorTile(state);
+}
+
+/**
+ * Leave the Vintage Tractor where the driver got off.
+ * The ride flag alone used to hide the pad mesh, so parking made it snap back to the shop site.
+ */
+export function relocateParkedTractor(state: FarmState, x: number, z: number): FarmTile | null {
+  const from = findTractorTile(state);
+  if (!from?.structure) return null;
+  const dest = chooseTractorParkTile(state, x, z);
+  if (!dest || dest === from) return from;
+  const parked = from.structure;
+  from.structure = null;
+  dest.structure = parked;
+  if (dest.ground === "meadow_flower") dest.ground = "grass";
+  return dest;
+}
+
 function penFeedback(before: EnclosureSummary, after: EnclosureSummary): string | null {
   if (after.closedPenCount > before.closedPenCount) return "Pen enclosed! Animals are safe.";
   if (after.closedPenCount < before.closedPenCount) return "Pen opened — animals may wander out!";
@@ -1966,13 +2029,15 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           const driver = farmer ?? state.farmers[0];
           const alreadyRiding = driver ? driver.ridingTractor : state.player.ridingTractor;
           if (alreadyRiding) {
-            // Same driver parks.
+            // Same driver parks — leave the machine under their boots, not back at the old pad.
             if (driver) {
               driver.ridingTractor = false;
               driver.hitchedImplement = null;
               if (driver === state.farmers[0]) state.player.ridingTractor = false;
+              relocateParkedTractor(state, driver.x, driver.z);
             } else {
               state.player.ridingTractor = false;
+              relocateParkedTractor(state, state.player.x, state.player.z);
             }
             const who = driver?.name ?? "You";
             return { ok: true, message: `${who} parked the ${def.name}.`, sound: "till" };
@@ -2683,6 +2748,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!riding && !owns) return fail("You need a Vintage Tractor first.");
       state.player.ridingTractor = !riding;
       if (lead) lead.ridingTractor = state.player.ridingTractor;
+      if (!state.player.ridingTractor) {
+        const who = lead ?? state.player;
+        relocateParkedTractor(state, who.x, who.z);
+      }
       return {
         ok: true,
         message: state.player.ridingTractor ? "Hopped onto the tractor — tilling & harvesting a wider swath!" : "Parked the tractor.",

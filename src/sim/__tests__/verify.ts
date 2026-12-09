@@ -1459,6 +1459,57 @@ test("tractor: farmers board it via operate_machine; swath follows the driver", 
   assert.equal(s.player.ridingTractor, false);
 });
 
+test("parking the tractor leaves it where the driver got off, not at the shop pad", () => {
+  const s = createInitialFarmState(T0);
+  s.coins = 5000;
+  act(s, { type: "buy_machinery", machineryId: "tractor" });
+  assert.ok(act(s, { type: "place_machinery", x: 14, z: 22, machineryId: "tractor" }).ok);
+  const lead = s.farmers[0];
+  assert.ok(act(s, { type: "operate_machine", x: 14, z: 22, farmerId: lead.id }).ok);
+  assert.equal(lead.ridingTractor, true);
+  // Drive out to open meadow and park.
+  lead.x = 10.4;
+  lead.z = 20.6;
+  for (const [x, z] of [[10, 20], [9, 20], [11, 20], [10, 19], [10, 21]] as const) {
+    const t = getTile(s, x, z)!;
+    t.ground = "grass";
+    t.structure = null;
+    t.crop = null;
+    t.hasDitch = false;
+    t.enclosureId = null;
+  }
+  assert.ok(act(s, { type: "toggle_tractor" }).ok);
+  assert.equal(lead.ridingTractor, false);
+  assert.equal(getTile(s, 14, 22)!.structure, null, "old pad is empty");
+  assert.equal(getTile(s, 10, 20)!.structure?.type, "tractor", "tractor stays under the driver");
+  // Boarding again uses the new pad.
+  assert.ok(act(s, { type: "operate_machine", x: 10, z: 20, farmerId: lead.id }).ok);
+  assert.equal(lead.ridingTractor, true);
+  // Parking from a soil bed steps onto the nearest clear grass.
+  lead.x = 12.2;
+  lead.z = 13.2;
+  getTile(s, 12, 13)!.ground = "soil";
+  getTile(s, 12, 13)!.crop = null;
+  getTile(s, 12, 13)!.structure = null;
+  for (const [x, z] of [[11, 13], [13, 13], [12, 12], [12, 14]] as const) {
+    const t = getTile(s, x, z)!;
+    t.ground = "grass";
+    t.structure = null;
+    t.crop = null;
+    t.hasDitch = false;
+    t.enclosureId = null;
+  }
+  assert.ok(act(s, { type: "toggle_tractor" }).ok);
+  assert.equal(getTile(s, 10, 20)!.structure, null, "previous field pad cleared");
+  assert.equal(getTile(s, 12, 13)!.structure, null, "not left on tilled soil");
+  const parked = engine.findTractorTile(s);
+  assert.ok(parked && parked.structure?.type === "tractor");
+  assert.ok(
+    Math.hypot(parked.x - 12, parked.z - 13) <= Math.SQRT2 + 1e-9,
+    `parked beside the bed at ${parked.x},${parked.z}`
+  );
+});
+
 test("eco-guardians: tending clears pests in radius+2 and widens protection", () => {
   for (const id of ["scarecrow", "ladybug_box", "owl_perch"] as const) {
     const s = createInitialFarmState(T0);

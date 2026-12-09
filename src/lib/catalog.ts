@@ -837,7 +837,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 420,
     radius: 1,
     accentColor: "#B84B3D",
-    description: "Farmers board it automatically for open-field work (stays off crops & fences!).",
+    description: "Farmers board it for open-field work. Parking leaves it where they got off (not crops or pens).",
   },
   lantern: {
     id: "lantern",

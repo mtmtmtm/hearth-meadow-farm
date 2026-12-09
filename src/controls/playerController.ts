@@ -1,5 +1,5 @@
 import { findFootprintApproachPath, findPath, findPondShorePath, isTileWalkableForPlayer, pondShoreTiles } from "@/controls/pathfinding";
-import { farmerWorkSpeedMultiplier } from "@/sim/engine";
+import { farmerWorkSpeedMultiplier, relocateParkedTractor } from "@/sim/engine";
 import {
   ARTISAN_RECIPES,
   BUILDING_IDS,
@@ -182,6 +182,8 @@ function dismountTractor(state: FarmState, farmer: FarmerAgent, nowMs = Date.now
   if (!farmer.ridingTractor) return;
   farmer.ridingTractor = false;
   if (state.farmers[0]?.id === farmer.id) state.player.ridingTractor = false;
+  // Keep the pad under the farmer — otherwise the mesh pops back to the shop site.
+  relocateParkedTractor(state, farmer.x, farmer.z);
   tractorParkedAt.set(farmer.id, nowMs);
 }
 
