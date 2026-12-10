@@ -107,3 +107,72 @@ export async function submitVisitorInteraction(
     return false;
   }
 }
+
+export async function fetchCloudFarm(): Promise<{
+  ok: boolean;
+  farm: FarmState | null;
+  updatedAt: number | null;
+  error?: string;
+}> {
+  try {
+    const res = await fetch("/api/farms/cloud", { cache: "no-store", credentials: "same-origin" });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      farm?: FarmState | null;
+      updatedAt?: number | null;
+      error?: string;
+    };
+    if (res.status === 401) {
+      return { ok: false, farm: null, updatedAt: null, error: data.error ?? "Not signed in." };
+    }
+    if (!res.ok) {
+      return { ok: false, farm: null, updatedAt: null, error: data.error ?? "Could not load cloud farm." };
+    }
+    return {
+      ok: true,
+      farm: data.farm ?? null,
+      updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      farm: null,
+      updatedAt: null,
+      error: err instanceof Error ? err.message : "Network error",
+    };
+  }
+}
+
+export async function pushCloudFarm(
+  state: FarmState
+): Promise<{ ok: boolean; id?: string; updatedAt?: number; ownerName?: string; error?: string }> {
+  try {
+    const res = await fetch("/api/farms/cloud", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ farm: state }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      id?: string;
+      updatedAt?: number;
+      ownerName?: string;
+      error?: string;
+    };
+    if (res.status === 401) {
+      return { ok: false, error: data.error ?? "Sign in with Google to use cloud save." };
+    }
+    if (!res.ok) {
+      return { ok: false, error: data.error ?? "Could not save cloud farm." };
+    }
+    return {
+      ok: true,
+      id: data.id,
+      updatedAt: data.updatedAt,
+      ownerName: data.ownerName,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+  }
+}

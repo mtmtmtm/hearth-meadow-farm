@@ -44,6 +44,7 @@ export interface FarmHUDProps {
   onVisitFarm: (farmId: string) => Promise<void>;
   onReturnHome: () => void;
   onPublishFarm: () => Promise<{ ok: boolean; shareUrl?: string; error?: string }>;
+  cloudSyncNote?: string | null;
   onCenterCamera: () => void;
   onZoomIn?: () => void;
   onZoomOut?: () => void;
@@ -80,6 +81,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onVisitFarm,
     onReturnHome,
     onPublishFarm,
+    cloudSyncNote = null,
     onCenterCamera,
     onZoomIn,
     onZoomOut,
@@ -475,6 +477,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         }}
         onVisitFarm={onVisitFarm}
         onPublishFarm={onPublishFarm}
+        cloudSyncNote={cloudSyncNote}
       />
       <JournalModal
         open={journalOpen}

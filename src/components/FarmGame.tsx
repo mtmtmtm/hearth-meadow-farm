@@ -6,12 +6,15 @@ import FarmCanvas from "@/components/FarmCanvas";
 import FarmHUD from "@/components/hud/FarmHUD";
 import { stepFarmersCrew } from "@/controls/playerController";
 import {
+  fetchCloudFarm,
   fetchRemoteFarm,
   loadFarmFromLocal,
   publishFarmSnapshot,
+  pushCloudFarm,
   saveFarmToLocal,
   submitVisitorInteraction,
 } from "@/lib/persistence";
+import { useSession } from "next-auth/react";
 import {
   getTile,
   resolveStructureAnchor,
@@ -142,7 +145,9 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
 }
 
 export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.Element {
+  const { data: session, status: authStatus } = useSession();
   const [ready, setReady] = useState(false);
+  const [cloudSyncNote, setCloudSyncNote] = useState<string | null>(null);
   const [toolMode, setToolMode] = useState<ToolMode>("none");
   const [selectedCrop, setSelectedCrop] = useState<CropId>("turnip");
   const [selectedFieldCrop, setSelectedFieldCrop] = useState<CropId | "anything">("anything");
@@ -179,6 +184,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const selectedMachineryRef = useRef<MachineryId>(selectedMachinery);
   const selectedTargetRef = useRef<SelectedTarget | null>(selectedTarget);
   const carryingAnimalIdRef = useRef<string | null>(carryingAnimalId);
+  const cloudSyncedForUserRef = useRef<string | null>(null);
+  const cloudPushingRef = useRef(false);
 
   toolModeRef.current = toolMode;
   selectedCropRef.current = selectedCrop;
@@ -706,8 +713,35 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     bumpHud();
   }, [bumpHud, ensureAudioUnlocked]);
 
+  const pushHomeToCloud = useCallback(async (): Promise<boolean> => {
+    if (authStatus !== "authenticated" || cloudPushingRef.current || isVisitingRef.current) return false;
+    cloudPushingRef.current = true;
+    try {
+      homeStateRef.current.lastSimulatedAt = Date.now();
+      saveFarmToLocal(homeStateRef.current);
+      const result = await pushCloudFarm(homeStateRef.current);
+      if (result.ok && result.id) {
+        homeStateRef.current.id = result.id;
+        if (result.ownerName) homeStateRef.current.ownerName = result.ownerName;
+        if (!isVisitingRef.current) {
+          activeStateRef.current.id = result.id;
+          if (result.ownerName) activeStateRef.current.ownerName = result.ownerName;
+        }
+        saveFarmToLocal(homeStateRef.current);
+        setCloudSyncNote("Cloud farm saved");
+        bumpHud();
+        return true;
+      }
+      if (result.error) setCloudSyncNote(result.error);
+      return false;
+    } finally {
+      cloudPushingRef.current = false;
+    }
+  }, [authStatus, bumpHud]);
+
   const handlePublishFarm = useCallback(async () => {
     saveFarmToLocal(homeStateRef.current);
+    const cloudOk = await pushHomeToCloud();
     const result = await publishFarmSnapshot(homeStateRef.current);
     if (result.ok && result.id) {
       homeStateRef.current.id = result.id;
@@ -718,9 +752,17 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
       saveFarmToLocal(homeStateRef.current);
       bumpHud();
+    } else if (!result.ok && cloudOk) {
+      // Cloud save succeeded even if the public neighbor index failed.
+      return {
+        ok: true,
+        id: homeStateRef.current.id,
+        shareUrl: `${window.location.origin}/?visit=${encodeURIComponent(homeStateRef.current.id)}`,
+        ownerName: homeStateRef.current.ownerName,
+      };
     }
     return result;
-  }, [bumpHud]);
+  }, [bumpHud, pushHomeToCloud]);
 
   const handleToggleMute = useCallback(() => {
     const soundscape = soundscapeRef.current;
@@ -814,12 +856,95 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     };
   }, [bumpHud, handleVisitFarm, initialVisitId]);
 
+  // After Google sign-in: restore cloud farm if newer, otherwise upload this device's save.
+  useEffect(() => {
+    if (!ready || authStatus !== "authenticated" || !session?.user?.id) {
+      if (authStatus === "unauthenticated") {
+        cloudSyncedForUserRef.current = null;
+        setCloudSyncNote(null);
+      }
+      return;
+    }
+    const userId = session.user.id;
+    if (cloudSyncedForUserRef.current === userId) return;
+    cloudSyncedForUserRef.current = userId;
+
+    let cancelled = false;
+    void (async () => {
+      const cloud = await fetchCloudFarm();
+      if (cancelled) return;
+      if (!cloud.ok) {
+        setCloudSyncNote(cloud.error ?? "Cloud save unavailable");
+        return;
+      }
+
+      const local = homeStateRef.current;
+      const localAt = local.lastSimulatedAt || 0;
+      const cloudAt = cloud.updatedAt || 0;
+
+      if (cloud.farm && cloudAt >= localAt) {
+        const farm = cloud.farm;
+        if (session.user?.name) farm.ownerName = session.user.name;
+        ensureFarmStateUpgraded(farm);
+        const summary = simulateOfflineElapsed(farm, Date.now());
+        recomputeEnclosures(farm);
+        homeStateRef.current = farm;
+        if (!isVisitingRef.current) activeStateRef.current = farm;
+        saveFarmToLocal(farm);
+        setCloudSyncNote("Restored cloud farm");
+        if (
+          summary.elapsedMs >= 60_000 &&
+          (summary.cropsRipened > 0 ||
+            summary.productsReady > 0 ||
+            summary.fishGrown > 0 ||
+            summary.babiesBorn > 0 ||
+            summary.elapsedMs >= 180_000)
+        ) {
+          setWelcomeBack(summary);
+        }
+        bumpHud();
+        return;
+      }
+
+      if (session.user?.name) homeStateRef.current.ownerName = session.user.name;
+      const pushed = await pushCloudFarm(homeStateRef.current);
+      if (cancelled) return;
+      if (pushed.ok && pushed.id) {
+        homeStateRef.current.id = pushed.id;
+        if (pushed.ownerName) homeStateRef.current.ownerName = pushed.ownerName;
+        if (!isVisitingRef.current) {
+          activeStateRef.current.id = pushed.id;
+          if (pushed.ownerName) activeStateRef.current.ownerName = pushed.ownerName;
+        }
+        saveFarmToLocal(homeStateRef.current);
+        setCloudSyncNote(cloud.farm ? "Uploaded newer local farm" : "Cloud farm created");
+        bumpHud();
+      } else {
+        setCloudSyncNote(pushed.error ?? "Could not upload cloud farm");
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, bumpHud, ready, session?.user?.id, session?.user?.name]);
+
+  // Keep the cloud copy fresh while signed in.
+  useEffect(() => {
+    if (!ready || authStatus !== "authenticated") return;
+    const timer = window.setInterval(() => {
+      void pushHomeToCloud();
+    }, 45_000);
+    return () => window.clearInterval(timer);
+  }, [authStatus, pushHomeToCloud, ready]);
+
   // Save on page hide / unload, and catch up when returning to tab
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         homeStateRef.current.lastSimulatedAt = Date.now();
         saveFarmToLocal(homeStateRef.current);
+        void pushHomeToCloud();
       } else if (document.visibilityState === "visible") {
         const now = Date.now();
         const elapsed = now - activeStateRef.current.lastSimulatedAt;
@@ -843,7 +968,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [bumpHud]);
+  }, [bumpHud, pushHomeToCloud]);
 
   // Main 60fps simulation + cooperative multi-farmer crew + ambient sound loop
   useEffect(() => {
@@ -976,6 +1101,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         onVisitFarm={handleVisitFarm}
         onReturnHome={handleReturnHome}
         onPublishFarm={handlePublishFarm}
+        cloudSyncNote={cloudSyncNote}
         onCenterCamera={handleCenterCamera}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}

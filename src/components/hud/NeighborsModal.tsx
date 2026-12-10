@@ -27,6 +27,7 @@ export interface NeighborsModalProps {
   onClose: () => void;
   onVisitFarm: (farmId: string) => Promise<void>;
   onPublishFarm: () => Promise<{ ok: boolean; shareUrl?: string; error?: string }>;
+  cloudSyncNote?: string | null;
 }
 
 const btn =
@@ -90,7 +91,7 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFarm }: NeighborsModalProps) {
+export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFarm, cloudSyncNote = null }: NeighborsModalProps) {
   const titleId = useId();
   const { data: session, status } = useSession();
   const [farms, setFarms] = useState<NeighborFarmSummary[]>([]);
@@ -241,11 +242,15 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
                 {signedIn ? (
                   <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
                     Signed in as <span className="font-semibold text-[var(--ink)]">{session?.user?.name ?? session?.user?.email}</span>
+                    . Your meadow cloud-saves to this account on any device.
                   </p>
                 ) : (
                   <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
-                    Sign in so your shared farm is tied to you, and neighbors can find it in the directory.
+                    Sign in to cloud-save your farm and visit the same meadow from any computer.
                   </p>
+                )}
+                {signedIn && cloudSyncNote && (
+                  <p className="pt-1 text-[11px] font-semibold text-[var(--forest)]">{cloudSyncNote}</p>
                 )}
                 {!googleConfigured && (
                   <p className="pt-1 text-[11px] font-semibold text-[var(--terracotta)]">
