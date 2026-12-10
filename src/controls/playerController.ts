@@ -1015,15 +1015,21 @@ function routeToTask(
   }
   const footprint = taskFootprint(state, task);
   if (footprint) {
+    // null = unreachable (caller should fail); [] = already close enough to work.
     return approachFootprint(state, farmer, footprint.ax, footprint.az, footprint.w, footprint.h) ?? [];
   }
   const allowAdjacent = task.kind !== "move";
   const allowPlanted = riding && task.kind === "harvest";
   const path = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, riding, allowPlanted);
   if (path.length > 0) return path;
+  // Already standing in work reach — empty path is success for pursue's in-reach branch.
+  if (Math.hypot(farmer.x - target.x, farmer.z - target.z) <= WORK_REACH) return [];
   if (!riding) return path;
   const onFoot = findPath(state, farmer.x, farmer.z, target.x, target.z, allowAdjacent, false);
-  if (onFoot.length === 0) return onFoot;
+  if (onFoot.length === 0) {
+    if (Math.hypot(farmer.x - target.x, farmer.z - target.z) <= WORK_REACH) return [];
+    return onFoot;
+  }
   dismountTractor(state, farmer);
   return onFoot;
 }
@@ -1209,7 +1215,39 @@ type PursueOutcome = "done" | "walking" | "working" | "dropped";
 function failChore(state: FarmState, farmer: FarmerAgent, task: QueuedTask, claimed: Set<string>, nowMs: number): PursueOutcome {
   rememberCooldown(farmer.id, task, nowMs);
   dropTask(state, farmer, claimed);
+  // Pause before the next pick — otherwise status thrashs every frame while standing still.
+  farmer.restTimer = Math.max(farmer.restTimer, 0.9 + Math.random() * 0.7);
+  farmer.status = "Finding another way…";
+  farmer.moving = false;
   return "dropped";
+}
+
+/** Nudge a farmer off a tile they can no longer stand on (structure, locked parcel, water). */
+function unstickIfStranded(state: FarmState, farmer: FarmerAgent): boolean {
+  const riding = farmer.ridingTractor;
+  const allowPlanted = harvestRide(farmer);
+  if (isTileWalkableForPlayer(state, farmer.x, farmer.z, riding, allowPlanted)) return false;
+  const cx = Math.floor(farmer.x);
+  const cz = Math.floor(farmer.z);
+  for (let radius = 1; radius <= 2; radius++) {
+    for (let dz = -radius; dz <= radius; dz++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
+        const nx = cx + dx + 0.5;
+        const nz = cz + dz + 0.5;
+        if (!isTileWalkableForPlayer(state, nx, nz, riding, allowPlanted)) continue;
+        farmer.x = nx;
+        farmer.z = nz;
+        farmer.path = [];
+        return true;
+      }
+    }
+  }
+  if (riding) {
+    dismountTractor(state, farmer);
+    if (isTileWalkableForPlayer(state, farmer.x, farmer.z, false, false)) return true;
+  }
+  return false;
 }
 
 function farmerInReach(
@@ -3096,15 +3134,25 @@ function claimChoice(
   choice: CrewChoice,
   claimed: Set<string>,
   nowMs = Date.now()
-): void {
+): boolean {
   abandonChoreMotion(farmer);
   parkBeforeFence(state, farmer, choice.task, choice.path, nowMs);
+  const target = taskTarget(state, choice.task);
+  // Empty path is only valid when already close enough to work; otherwise we'd thrash in place.
+  if (choice.path.length === 0 && target && !farmerInReach(state, farmer, choice.task, target)) {
+    rememberCooldown(farmer.id, choice.task, nowMs);
+    farmer.restTimer = Math.max(farmer.restTimer, 0.75);
+    farmer.status = "Finding another way…";
+    farmer.moving = false;
+    return false;
+  }
   if (choice.plan) choice.plan.claimedByFarmerId = farmer.id;
   farmer.activeTask = choice.task;
   farmer.path = choice.path;
   farmer.status = choice.status;
   farmer.moving = choice.path.length > 0;
   rememberTask(claimed, choice.task);
+  return true;
 }
 
 function gateSwingAway(farmerX: number, farmerZ: number, gx: number, gz: number): 1 | -1 {
@@ -3218,12 +3266,18 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     farmer.working = farmer.workAnimTimer > 0;
 
     if (standingWhereTractorCannot(state, farmer)) dismountTractor(state, farmer, nowMs);
+    unstickIfStranded(state, farmer);
     parkTractor(state, farmer, nowMs);
     syncHitch(state, farmer);
 
     if (farmer.activeTask) {
       const outcome = pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
       if (outcome !== "dropped") continue;
+      // Path/chore failure already set a rest beat — don't instantly swap jobs this frame.
+      if (farmer.restTimer > 0) {
+        farmer.moving = false;
+        continue;
+      }
     }
 
     const hauling = !!farmer.carrying;
@@ -3256,7 +3310,7 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
       continue;
     }
 
-    claimChoice(state, farmer, choice, claimed, nowMs);
+    if (!claimChoice(state, farmer, choice, claimed, nowMs)) continue;
     pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
     } finally {
       if (Math.hypot(farmer.x - stepX, farmer.z - stepZ) > 1e-4) stampFootTraffic(state, farmer, dt);
