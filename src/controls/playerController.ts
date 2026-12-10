@@ -1,5 +1,5 @@
 import { findFootprintApproachPath, findPath, findPondShorePath, isTileWalkableForPlayer, pondShoreTiles } from "@/controls/pathfinding";
-import { farmerWorkSpeedMultiplier, relocateParkedTractor } from "@/sim/engine";
+import { farmerWorkSpeedMultiplier, isDitchFedTile, relocateParkedTractor } from "@/sim/engine";
 import {
   ARTISAN_RECIPES,
   BUILDING_IDS,
@@ -2636,6 +2636,7 @@ function pickMachine(
     return (
       structure?.type === "sprinkler" &&
       !structure.isPart &&
+      isDitchFedTile(state, tile) &&
       (structure.charge ?? 0.5) < 0.35 &&
       (structure.activeUntil ?? 0) <= nowMs &&
       !coolingDown(farmer.id, "operate_machine", tile.x, tile.z, nowMs)

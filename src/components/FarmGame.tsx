@@ -491,6 +491,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       if (isVisitingRef.current) {
         if (mode === "none") {
           if (companionId) {
+            const companion = state.companions?.find((entry) => entry.id === companionId);
+            if (companion) soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
             setSelectedTarget({ kind: "companion", id: companionId });
             return;
           }
@@ -499,6 +501,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             return;
           }
           if (animalId) {
+            const animal = state.animals.find((entry) => entry.id === animalId);
+            if (animal) soundscapeRef.current?.playEffect(animal.species);
             setSelectedTarget({ kind: "animal", id: animalId });
             return;
           }
@@ -530,6 +534,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       // Inspect / Select mode: select companions, farmers, animals, buildings, or field plots
       if (mode === "none") {
         if (companionId) {
+          const companion = state.companions?.find((entry) => entry.id === companionId);
+          if (companion) soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
           setSelectedTarget({ kind: "companion", id: companionId });
           return;
         }
@@ -538,6 +544,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           return;
         }
         if (animalId) {
+          const animal = state.animals.find((entry) => entry.id === animalId);
+          if (animal) soundscapeRef.current?.playEffect(animal.species);
           setSelectedTarget({ kind: "animal", id: animalId });
           return;
         }
@@ -1008,6 +1016,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         soundscapeRef.current?.playEffect("event");
       }
 
+      soundscapeRef.current?.updateHerd(state.animals);
       soundscapeRef.current?.updateAmbient(
         state.clock.weather,
         state.clock.timeOfDay,

@@ -706,7 +706,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     radius: 5,
     footprint: { w: 2, h: 2 },
     accentColor: "#6FAAA0",
-    description: "Elevated timber cistern — feeds connected irrigation ditches anywhere on the farm & keeps nearby sprinklers charged!",
+    description: "Elevated timber cistern — feeds connected irrigation ditches anywhere on the farm so ditch-side sprinklers can mist!",
   },
   greenhouse: {
     id: "greenhouse",
@@ -765,7 +765,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     cost: 120,
     radius: 2,
     accentColor: "#6FAAA0",
-    description: "Mists a 5×5 patch automatically; farmers operate its valve to boost range to 7×7!",
+    description: "Needs a flowing irrigation ditch beside it to mist a 5×5 patch; farmers open the valve to boost range to 7×7!",
   },
   water_pump: {
     id: "water_pump",

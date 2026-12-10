@@ -1347,7 +1347,7 @@ function BuildingCard({
             {ditches} connected wet {ditches === 1 ? "ditch" : "ditches"} around the tower
           </p>
           <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
-            Feeds ditches anywhere on the farm and keeps sprinklers within 5 tiles charged.
+            Feeds ditches anywhere on the farm so ditch-side Brass Sprinklers can mist.
           </p>
           {!isVisiting && (
             <button

@@ -1984,6 +1984,9 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           return { ok: true, message: `Warehouse tidy: ${stock} goods & ${state.inventory.feed} feed sacks in stock.`, sound: "coin" };
         }
         case "sprinkler": {
+          if (!isDitchFedTile(state, tile)) {
+            return fail("Connect the Brass Sprinkler to a flowing irrigation ditch before opening the valve.");
+          }
           s.charge = 1;
           s.activeUntil = nowMs + SPRINKLER_ACTIVE_MS;
           s.lastOperatedAt = nowMs;

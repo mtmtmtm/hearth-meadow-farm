@@ -465,15 +465,20 @@ test("buy & place machinery; sprinkler mists nearby soil", () => {
   s.coins = 2000;
   assert.ok(act(s, { type: "buy_machinery", machineryId: "sprinkler" }).ok);
   assert.equal(s.inventory.machinery.sprinkler, 1);
-  assert.ok(act(s, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" }).ok);
-  assert.equal(getTile(s, 15, 16)!.structure!.type, "sprinkler");
+  // Dig a pond-fed ditch, then plant the sprinkler beside it (sprinklers need flowing water).
+  bare(s, 20, 24, "grass", 0.06);
+  assert.ok(act(s, { type: "dig_ditch", x: 20, z: 24 }).ok);
+  bare(s, 20, 25);
+  assert.ok(act(s, { type: "place_machinery", x: 20, z: 25, machineryId: "sprinkler" }).ok);
+  assert.equal(getTile(s, 20, 25)!.structure!.type, "sprinkler");
   assert.equal(s.inventory.machinery.sprinkler, 0);
-  getTile(s, 13, 15)!.moisture = 0.1; // tomato, within 2 tiles
-  getTile(s, 11, 15)!.moisture = 0.1; // tomato, 4 tiles away
+  const near = bare(s, 20, 26, "soil");
+  const far = bare(s, 20, 30, "soil");
+  near.moisture = far.moisture = 0.1;
   runFor(s, 10, T0, 0.5);
-  assert.ok(getTile(s, 13, 15)!.moisture > 0.5, "sprinkler watered nearby crop");
-  assert.ok(getTile(s, 11, 15)!.moisture < 0.2, "far crop unaffected");
-  const rm = act(s, { type: "remove_structure", x: 15, z: 16 });
+  assert.ok(near.moisture > 0.5, "sprinkler watered nearby crop");
+  assert.ok(far.moisture < 0.2, "far crop unaffected");
+  const rm = act(s, { type: "remove_structure", x: 20, z: 25 });
   assert.ok(rm.ok);
   assert.equal(s.inventory.machinery.sprinkler, 1, "machinery returns to storage");
   assert.equal(act(s, { type: "remove_structure", x: 17, z: 10 }).ok, false, "barn is permanent");
@@ -1331,23 +1336,39 @@ test("Warehouse: animal barrier, buildable, old saves gain one, demolish packs i
 
 /* ---------------------------------------------------------------- */
 console.log("\nFarmer-operated machines");
-test("sprinkler: valve boost waters a 7×7 patch; pressure drains when untended", () => {
+test("sprinkler: valve boost waters a 7×7 patch; needs a flowing ditch; dry without one", () => {
+  const dry = createInitialFarmState(T0);
+  dry.coins = 1000;
+  act(dry, { type: "buy_machinery", machineryId: "sprinkler" });
+  bare(dry, 20, 25);
+  assert.ok(act(dry, { type: "place_machinery", x: 20, z: 25, machineryId: "sprinkler" }).ok);
+  const dryNear = bare(dry, 20, 27, "soil");
+  dryNear.moisture = 0.1;
+  let now = runFor(dry, 5, T0, 0.5);
+  assert.ok(dryNear.moisture < 0.2, "no ditch → no mist");
+  assert.ok(Math.abs(getTile(dry, 20, 25)!.structure!.charge! - (0.6 - 5 / 300)) < 1e-6, "untended pressure drains");
+  assert.equal(act(dry, { type: "operate_machine", x: 20, z: 25, farmerId: ROWAN }, now).ok, false, "valve needs ditch");
+
   const s = createInitialFarmState(T0);
   s.coins = 1000;
+  sunnyNoon(s);
   act(s, { type: "buy_machinery", machineryId: "sprinkler" });
-  assert.ok(act(s, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" }).ok);
-  const sp = getTile(s, 15, 16)!.structure!;
-  const near = getTile(s, 13, 15)!; // 2 tiles away
-  const edge = getTile(s, 12, 15)!; // 3 tiles away
-  const far = getTile(s, 11, 15)!; // 4 tiles away
-  near.moisture = edge.moisture = far.moisture = 0.1;
-  let now = runFor(s, 5, T0, 0.5);
-  assert.ok(near.moisture > 0.3, "passive 5×5 mist");
+  bare(s, 20, 24, "grass", 0.06);
+  assert.ok(act(s, { type: "dig_ditch", x: 20, z: 24 }).ok);
+  bare(s, 20, 25);
+  assert.ok(act(s, { type: "place_machinery", x: 20, z: 25, machineryId: "sprinkler" }).ok);
+  const sp = getTile(s, 20, 25)!.structure!;
+  assert.ok(engine.isDitchFedTile(s, getTile(s, 20, 25)!), "sprinkler sits beside flowing ditch");
+  const near = bare(s, 18, 25, "soil"); // 2 tiles west
+  const edge = bare(s, 17, 25, "soil"); // 3 tiles west
+  near.moisture = edge.moisture = 0.1;
+  now = runFor(s, 10, T0, 0.5);
+  assert.ok(near.moisture > 0.5, `passive 5×5 mist once ditch-fed (${near.moisture})`);
   assert.ok(edge.moisture < 0.2, "edge outside passive range");
-  assert.ok(Math.abs(sp.charge! - (0.6 - 5 / 300)) < 1e-6, `charge drains: ${sp.charge}`);
+  assert.equal(sp.charge, 1, "ditch keeps full pressure");
 
   for (const t of s.tiles) if (t.ground === "soil") t.moisture = 0.1;
-  const op = act(s, { type: "operate_machine", x: 15, z: 16, farmerId: ROWAN }, now);
+  const op = act(s, { type: "operate_machine", x: 20, z: 25, farmerId: ROWAN }, now);
   assert.ok(op.ok, op.message);
   assert.equal(op.sound, "water");
   assert.equal(sp.charge, 1);
@@ -1355,21 +1376,12 @@ test("sprinkler: valve boost waters a 7×7 patch; pressure drains when untended"
   assert.equal(sp.lastOperatedAt, now);
   for (const t of s.tiles) {
     if (t.ground !== "soil") continue;
-    const inRange = Math.abs(t.x - 15) <= 3 && Math.abs(t.z - 16) <= 3;
+    const inRange = Math.abs(t.x - 20) <= 3 && Math.abs(t.z - 25) <= 3;
     assert.equal(t.moisture >= 0.95, inRange, `soil ${t.x},${t.z} watered=${inRange}`);
   }
   edge.moisture = 0.1;
   now = runFor(s, 5, now, 0.5);
   assert.ok(edge.moisture > 0.3, "boosted 7×7 spray while active");
-
-  const dry = createInitialFarmState(T0);
-  dry.coins = 1000;
-  act(dry, { type: "buy_machinery", machineryId: "sprinkler" });
-  act(dry, { type: "place_machinery", x: 15, z: 16, machineryId: "sprinkler" });
-  getTile(dry, 15, 16)!.structure!.charge = 0.05;
-  getTile(dry, 13, 15)!.moisture = 0.1;
-  runFor(dry, 5, T0, 0.5);
-  assert.ok(getTile(dry, 13, 15)!.moisture < 0.2, "drained sprinkler stops misting");
 });
 
 test("windmill grinds carried wheat into 2 Artisan Flour for the Warehouse", () => {
@@ -1882,14 +1894,25 @@ test("computeCropEnvironment: sprinkler, weather, ladybugs, operated windmill & 
   assert.ok(Math.abs(plain - 1.35) < 1e-9, `plain ${plain}`);
 
   assert.ok(act(s, { type: "place_machinery", x: spots[0].x, z: spots[0].z, machineryId: "sprinkler" }).ok);
-  getTile(s, spots[0].x, spots[0].z)!.structure!.charge = 1;
+  const sprinklerTile = getTile(s, spots[0].x, spots[0].z)!;
+  const reserved = new Set(spots.map((n) => `${n.x},${n.z}`));
+  reserved.add(`${t.x},${t.z}`);
+  const ditchSpot = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    .map(([dx, dz]) => getTile(s, sprinklerTile.x + dx, sprinklerTile.z + dz))
+    .find((n) => n && !n.structure && !reserved.has(`${n.x},${n.z}`))!;
+  const feedSprinkler = () => Object.assign(ditchSpot, { hasDitch: true, ditchWet: true, ditchClogged: false });
+  feedSprinkler();
+  sprinklerTile.structure!.charge = 1;
   assert.ok(base().factors.includes("Sprinkler Mist"));
   assert.ok(act(s, { type: "place_machinery", x: spots[1].x, z: spots[1].z, machineryId: "ladybug_box" }).ok);
+  feedSprinkler(); // placement recomputes irrigation and would dry a stub ditch
   assert.ok(base().factors.includes("Ladybug Soil"));
   const mill = siteFor(s, "windmill", (n) => n.parcelId === "homestead" && Math.max(Math.abs(n.x - t.x), Math.abs(n.z - t.z)) <= 3);
   assert.ok(act(s, { type: "place_machinery", x: mill.x, z: mill.z, machineryId: "windmill" }).ok);
+  feedSprinkler();
   assert.ok(base().factors.includes("Windmill Breeze"));
   act(s, { type: "operate_machine", x: mill.x, z: mill.z }, T0 + 1000);
+  feedSprinkler();
   const tuned = base();
   assert.ok(tuned.factors.includes("Windmill Breeze+") && !tuned.factors.includes("Windmill Breeze"));
   assert.ok(Math.abs(tuned.multiplier - 1.35 * 1.18 * 1.1 * 1.35) < 1e-9, `tuned ${tuned.multiplier}`);
@@ -4263,7 +4286,7 @@ function towerFarm() {
   return { s, anchor, east, north, south };
 }
 
-test("a 2×2 Cedar Water Tower far from the pond feeds ditches on every side & keeps nearby sprinklers charged", () => {
+test("a 2×2 Cedar Water Tower far from the pond feeds ditches on every side; sprinklers need those ditches", () => {
   const { s, anchor, east, north, south } = towerFarm();
   assert.equal(enclosureMod.isAnimalBarrier(getTile(s, 15, 24)), true, "tower base blocks animals");
   assert.equal(north.ditchWet, true, "north edge ditch fills");
@@ -4272,17 +4295,17 @@ test("a 2×2 Cedar Water Tower far from the pond feeds ditches on every side & k
 
   const near = bare(s, 19, 21); // 4 tiles from the footprint, no ditch beside it
   assert.ok(act(s, { type: "place_machinery", x: near.x, z: near.z, machineryId: "sprinkler" }).ok);
-  const far = bare(s, 26, 25);
-  assert.ok(act(s, { type: "place_machinery", x: far.x, z: far.z, machineryId: "sprinkler" }).ok);
+  const ditchSide = bare(s, east[0].x, east[0].z - 1); // beside the wet tower ditch
+  assert.ok(act(s, { type: "place_machinery", x: ditchSide.x, z: ditchSide.z, machineryId: "sprinkler" }).ok);
   near.structure!.charge = 0.2;
-  far.structure!.charge = 0.5;
+  ditchSide.structure!.charge = 0.2;
   const seep = bare(s, 17, 26, "soil"); // 2 tiles from the tower, not beside any ditch
   seep.moisture = 0.3;
   s.clock.drySpell = true;
   let now = T0;
   for (let i = 0; i < 4; i++) cropsMod.tickCropsAndFlora(s, 15, (now += 15_000));
-  assert.equal(near.structure!.charge, 1, "sprinkler within radius 5 stays at full pressure");
-  assert.ok(far.structure!.charge! < 0.5, `far sprinkler drains ${far.structure!.charge}`);
+  assert.ok(near.structure!.charge! < 0.2, "tower proximity alone does not charge a dry sprinkler");
+  assert.equal(ditchSide.structure!.charge, 1, "sprinkler beside a tower-fed ditch stays pressurized");
   assert.ok(!engine.isDitchFedTile(s, seep));
   assert.ok(seep.moisture >= 0.79, `tower groundwater (with a wet ditch) refills the bed ${seep.moisture}`);
 
@@ -5039,11 +5062,15 @@ test("Meadow Brushfire: embers spark on dry summer grass away from water; douse_
   assert.equal(doused.sound, "water");
   assert.ok(!fire.onFire && fire.moisture >= 0.5);
   assert.equal(d.clock.brushfire, undefined);
-  // A misting sprinkler auto-extinguishes.
+  // A misting sprinkler auto-extinguishes once ditch-fed.
   fire = cropsMod.sparkEmber(d, T0)!;
   assert.ok(fire);
   const spot = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => getTile(d, fire.x + dx, fire.z + dz)!).find((n) => n && !n.structure && !n.crop && n.ground !== "water")!;
   assert.ok(act(d, { type: "place_machinery", x: spot.x, z: spot.z, machineryId: "sprinkler" }).ok);
+  const feed = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    .map(([dx, dz]) => getTile(d, spot.x + dx, spot.z + dz))
+    .find((n) => n && n !== fire && !n.structure && n.ground !== "water")!;
+  Object.assign(feed, { hasDitch: true, ditchWet: true, ditchClogged: false });
   assert.ok(cropsMod.tickWeatherHazards(d, 0.5, T0 + 1000).embersDoused >= 1);
   assert.ok(!fire.onFire, "sprinkler misted it out");
   // A wet irrigation ditch nearby quenches it.

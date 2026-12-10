@@ -64,7 +64,30 @@ import {
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { isDitchFedTile } from "@/sim/crops";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+
+/** Map mouse-wheel / trackpad input onto horizontal overflow (scrollbar is hidden). */
+function useWheelScrollX(ref: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      event.stopPropagation();
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 1) return;
+      const delta =
+        Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (delta === 0) return;
+      const next = Math.max(0, Math.min(max, el.scrollLeft + delta));
+      if (next === el.scrollLeft) return;
+      el.scrollLeft = next;
+      event.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [ref]);
+}
 
 const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   cow: "Cow",
@@ -434,7 +457,7 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   if (structure?.type === "wild_tree") return withFootprint(structure, "Wild Tree");
   if (structure?.type === "rock") return withFootprint(structure, "Field Stone");
   if (structure && structure.type in MACHINERY_CATALOG) {
-    return withFootprint(structure, machineReadout(state, structure));
+    return withFootprint(structure, machineReadout(state, tile, structure));
   }
 
   if (state.enclosure.openGaps.some((gap) => gap.x === tile.x && gap.z === tile.z)) {
@@ -462,7 +485,7 @@ function storedGoods(state: FarmState): number {
   return total;
 }
 
-function machineReadout(state: FarmState, structure: StructureInstance): string {
+function machineReadout(state: FarmState, tile: FarmTile, structure: StructureInstance): string {
   const machineryId = structure.type as MachineryId;
   const name = MACHINERY_CATALOG[machineryId].name;
   const active = (structure.activeUntil ?? 0) > Date.now();
@@ -504,6 +527,9 @@ function machineReadout(state: FarmState, structure: StructureInstance): string 
       return `${name} · 2×2 · ${tank}% tank · ${pressurized ? "Pressurized" : "Steady flow · Click to pump"}`;
     }
     case "sprinkler":
+      if (!isDitchFedTile(state, tile)) {
+        return `${name} · Needs a flowing irrigation ditch · Dry`;
+      }
       return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
     case "water_pump":
       return `${name} · ${active ? "Irrigation boost on" : "Pressurizes ditches from the pond"}`;
@@ -624,8 +650,13 @@ function FishThumb({ species }: { species: FishSpecies }) {
 }
 
 function PaletteRow({ children }: { children: ReactNode }) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  useWheelScrollX(rowRef);
   return (
-    <div className="ink-panel no-scrollbar flex w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl px-1.5 py-1">
+    <div
+      ref={rowRef}
+      className="ink-panel no-scrollbar flex w-full flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-2xl px-1.5 py-1"
+    >
       {children}
     </div>
   );
@@ -837,6 +868,8 @@ export function Hotbar({
     placingItem && placingFootprint
       ? `${placingItem.name} · ${placingFootprint.w}×${placingFootprint.h} · ${placingCostLabel}`
       : null;
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  useWheelScrollX(toolbarRef);
 
   return (
     <div
@@ -1168,7 +1201,8 @@ export function Hotbar({
       )}
 
       <div
-        className="ink-panel no-scrollbar flex w-full flex-nowrap items-stretch overflow-x-auto rounded-2xl px-1 py-1"
+        ref={toolbarRef}
+        className="ink-panel no-scrollbar flex w-full flex-nowrap items-stretch overflow-x-auto overscroll-x-contain rounded-2xl px-1 py-1"
         role="toolbar"
         aria-label="Farm tools"
       >

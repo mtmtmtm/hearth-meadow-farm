@@ -148,7 +148,7 @@ function prepareMachines(
   towers: WaterTowerInfo[] = []
 ): MachineContext {
   const ctx: MachineContext = { sprinklers: [], activeWindmills: [], boostedGuardians: new Map(), activeGreenhouses: [] };
-  const towerRadius = radiusOf("water_tower");
+  void towers;
   for (const t of state.tiles) {
     const own = t.structure;
     if (!own || !unlocked.has(t.parcelId)) continue;
@@ -157,13 +157,15 @@ function prepareMachines(
     switch (own.type) {
       case "sprinkler": {
         if (own.isPart) break;
-        // A sprinkler fed by a wet irrigation ditch or a nearby water tower never loses pressure.
-        const charge = isDitchFedTile(state, t) || towers.some((tw) => distanceToTower(tw, t.x, t.z) <= towerRadius)
+        // Brass Sprinklers only mist when on/beside a flowing irrigation ditch.
+        const fed = isDitchFedTile(state, t);
+        const charge = fed
           ? 1
           : Math.max(0, (typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE) - dt / SPRINKLER_DRAIN_SECONDS);
         s.charge = charge;
+        if (!fed) break;
         if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
-        else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
+        else ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
         break;
       }
       case "windmill":
@@ -562,10 +564,9 @@ function buildEnvironmentContext(state: FarmState, nowMs: number): CropEnvironme
     const own = t.structure;
     if (!own || !unlocked.has(t.parcelId)) continue;
     const s = liveStructureOf(state, t) ?? own;
-    if (s.type === "sprinkler" && !own.isPart) {
-      const charge = typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE;
+    if (s.type === "sprinkler" && !own.isPart && isDitchFedTile(state, t)) {
       if (isMachineActive(s, nowMs)) ctx.sprinklers.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
-      else if (charge > SPRINKLER_MIN_CHARGE) ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
+      else ctx.sprinklers.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
     } else if (s.type === "windmill" && isMachineActive(s, nowMs)) {
       ctx.activeWindmills.push([t.x, t.z]);
     } else if (s.type === "greenhouse" && isMachineActive(s, nowMs)) {
@@ -1356,9 +1357,9 @@ export function mistingSprinklers(state: FarmState, nowMs: number): Array<{ x: n
   for (const t of state.tiles) {
     const s = t.structure;
     if (s?.type !== "sprinkler" || s.isPart || !unlocked.has(t.parcelId)) continue;
-    const charge = typeof s.charge === "number" ? s.charge : SPRINKLER_DEFAULT_CHARGE;
+    if (!isDitchFedTile(state, t)) continue;
     if (isMachineActive(s, nowMs)) out.push({ x: t.x, z: t.z, r: SPRINKLER_BOOSTED_RADIUS });
-    else if (charge > SPRINKLER_MIN_CHARGE) out.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
+    else out.push({ x: t.x, z: t.z, r: radiusOf("sprinkler") });
   }
   return out;
 }

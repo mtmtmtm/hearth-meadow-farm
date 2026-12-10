@@ -1,8 +1,22 @@
-import type { ActionResult, WeatherType } from "@/lib/types";
+import type { ActionResult, AnimalSpecies, WeatherType } from "@/lib/types";
 
 type EffectName = NonNullable<ActionResult["sound"]>;
+type AnimalVoice = Extract<
+  EffectName,
+  "cow" | "sheep" | "chicken" | "duck" | "pig" | "goat" | "horse" | "goose" | "dog" | "cat"
+>;
 
 const PENTATONIC = [523.25, 587.33, 659.25, 783.99, 880, 1046.5];
+const HERD_VOICES: readonly AnimalSpecies[] = [
+  "cow",
+  "sheep",
+  "chicken",
+  "duck",
+  "pig",
+  "goat",
+  "horse",
+  "goose",
+];
 
 function audioCtor(): (new () => AudioContext) | null {
   if (typeof window === "undefined") return null;
@@ -61,10 +75,12 @@ export class FarmSoundscape {
   private nextThunder = 0;
   private nextDrip = 0;
   private nextHazard = 0;
+  private nextHerd = 0;
   private festiveUntil = 0;
   private nextFestiveChime = 0;
   private lastWeather: WeatherType | null = null;
   private pending: { weather: WeatherType; timeOfDay: number; windStrength: number } | null = null;
+  private herd: Partial<Record<AnimalSpecies, number>> = {};
 
   unlock(): void {
     if (this.disposed) return;
@@ -90,6 +106,13 @@ export class FarmSoundscape {
     this.pending = { weather, timeOfDay, windStrength };
     if (!this.ctx || !this.unlocked) return;
     this.applyAmbient(weather, timeOfDay, windStrength);
+  }
+
+  /** Soft pasture chatter from animals currently on the farm. */
+  updateHerd(animals: ReadonlyArray<{ species: AnimalSpecies }>): void {
+    const next: Partial<Record<AnimalSpecies, number>> = {};
+    for (const animal of animals) next[animal.species] = (next[animal.species] ?? 0) + 1;
+    this.herd = next;
   }
 
   playEffect(sound: EffectName): void {
@@ -136,52 +159,16 @@ export class FarmSoundscape {
         this.tone(1175, 0.48, "sine", 0.016, 0.01);
         break;
       case "cow":
-        this.tone(196, 0.48, "sine", 0.04, 0, 128);
-        this.tone(98, 0.4, "triangle", 0.018, 0.02, 70);
-        break;
       case "sheep":
-        this.tone(360, 0.16, "sine", 0.03, 0, 280);
-        this.tone(410, 0.14, "triangle", 0.02, 0.12, 320);
-        break;
       case "chicken":
-        this.tone(880, 0.06, "sine", 0.02, 0);
-        this.tone(660, 0.07, "sine", 0.022, 0.07);
-        this.tone(940, 0.05, "sine", 0.014, 0.14);
-        break;
       case "duck":
-        this.tone(520, 0.12, "triangle", 0.03, 0, 300);
-        this.tone(480, 0.1, "sine", 0.02, 0.13, 280);
-        break;
       case "pig":
-        this.tone(146, 0.18, "triangle", 0.04, 0, 98);
-        this.tone(118, 0.22, "sine", 0.028, 0.12, 80);
-        this.noiseBurst(0.08, 220, 0.02, "lowpass", 0.06);
-        break;
       case "goat":
-        this.tone(392, 0.1, "triangle", 0.032, 0, 520);
-        this.tone(466, 0.14, "sine", 0.022, 0.09, 340);
-        this.tone(330, 0.12, "triangle", 0.018, 0.2, 240);
-        break;
       case "horse":
-        this.tone(196, 0.16, "sine", 0.03, 0, 150);
-        this.tone(247, 0.2, "triangle", 0.02, 0.14, 180);
-        this.noiseBurst(0.06, 480, 0.012, "bandpass", 0.08);
-        break;
       case "goose":
-        this.tone(523, 0.12, "triangle", 0.036, 0, 360);
-        this.tone(392, 0.16, "sine", 0.024, 0.1, 280);
-        this.tone(494, 0.08, "triangle", 0.016, 0.22);
-        break;
       case "dog":
-        this.tone(310, 0.11, "triangle", 0.04, 0, 148);
-        this.noiseBurst(0.09, 460, 0.026, "bandpass");
-        this.tone(268, 0.13, "triangle", 0.036, 0.15, 124);
-        this.noiseBurst(0.08, 390, 0.022, "bandpass", 0.15);
-        break;
       case "cat":
-        this.tone(430, 0.28, "sine", 0.026, 0, 710);
-        this.tone(680, 0.36, "triangle", 0.02, 0.14, 360);
-        this.tone(320, 0.42, "sine", 0.014, 0.32, 210);
+        this.animalVoice(sound, 1);
         break;
       case "event":
         this.playFestiveEvent();
@@ -349,6 +336,7 @@ export class FarmSoundscape {
       this.nextCricket = now + 1;
       this.nextThunder = now + 4;
       this.nextDrip = now + 0.4;
+      this.nextHerd = now + 2.4;
       this.scheduled = true;
     }
     if (storm && this.lastWeather !== "storm") this.nextThunder = Math.min(this.nextThunder, now + 2.2);
@@ -399,6 +387,76 @@ export class FarmSoundscape {
       this.tone(392, 0.42, "sine", 0.007);
       this.tone(523.25, 0.32, "triangle", 0.005, 0.08);
       this.nextFestiveChime = now + 4.2 + Math.random() * 2.8;
+    }
+
+    const voices = HERD_VOICES.filter((species) => (this.herd[species] ?? 0) > 0);
+    if (voices.length > 0 && day > 0.12 && !blizzard && now >= this.nextHerd) {
+      const voice = voices[Math.floor(Math.random() * voices.length)]!;
+      this.animalVoice(voice as AnimalVoice, storm || brushfire ? 0.42 : 0.58);
+      const crowded = voices.reduce((n, species) => n + (this.herd[species] ?? 0), 0);
+      const gap = storm ? 7.5 : crowded >= 6 ? 3.6 : 5.2;
+      this.nextHerd = now + gap + Math.random() * 4.5;
+    }
+  }
+
+  /** Recognizable meadow animal calls (moo, baa, cluck…). */
+  private animalVoice(kind: AnimalVoice, volume = 1): void {
+    const v = Math.max(0.2, Math.min(1.35, volume));
+    switch (kind) {
+      case "cow":
+        // Long falling moo with a little nasal overtone.
+        this.tone(235, 0.72, "sine", 0.07 * v, 0, 108);
+        this.tone(235, 0.68, "triangle", 0.034 * v, 0.02, 112);
+        this.tone(470, 0.42, "sine", 0.018 * v, 0.06, 190);
+        this.noiseBurst(0.28, 240, 0.016 * v, "lowpass", 0.1);
+        break;
+      case "sheep":
+        this.tone(390, 0.14, "triangle", 0.045 * v, 0, 470);
+        this.tone(455, 0.18, "sine", 0.032 * v, 0.1, 310);
+        this.noiseBurst(0.1, 900, 0.012 * v, "bandpass", 0.05);
+        break;
+      case "chicken":
+        this.tone(920, 0.055, "sine", 0.034 * v);
+        this.tone(700, 0.06, "triangle", 0.028 * v, 0.055);
+        this.tone(1040, 0.05, "sine", 0.022 * v, 0.12);
+        this.tone(780, 0.045, "sine", 0.016 * v, 0.18);
+        break;
+      case "duck":
+        this.tone(540, 0.14, "triangle", 0.045 * v, 0, 320);
+        this.tone(500, 0.12, "sine", 0.03 * v, 0.12, 280);
+        this.noiseBurst(0.08, 700, 0.014 * v, "bandpass", 0.04);
+        break;
+      case "pig":
+        this.tone(160, 0.16, "triangle", 0.05 * v, 0, 110);
+        this.tone(128, 0.24, "sine", 0.036 * v, 0.1, 86);
+        this.noiseBurst(0.12, 260, 0.028 * v, "lowpass", 0.05);
+        break;
+      case "goat":
+        this.tone(420, 0.09, "triangle", 0.04 * v, 0, 560);
+        this.tone(500, 0.12, "sine", 0.03 * v, 0.08, 360);
+        this.tone(340, 0.14, "triangle", 0.022 * v, 0.18, 260);
+        break;
+      case "horse":
+        this.tone(210, 0.14, "sine", 0.04 * v, 0, 160);
+        this.tone(255, 0.2, "triangle", 0.028 * v, 0.12, 190);
+        this.noiseBurst(0.08, 520, 0.016 * v, "bandpass", 0.06);
+        break;
+      case "goose":
+        this.tone(560, 0.12, "triangle", 0.045 * v, 0, 380);
+        this.tone(410, 0.16, "sine", 0.03 * v, 0.09, 290);
+        this.tone(520, 0.08, "triangle", 0.02 * v, 0.2);
+        break;
+      case "dog":
+        this.tone(320, 0.12, "triangle", 0.05 * v, 0, 150);
+        this.noiseBurst(0.1, 480, 0.03 * v, "bandpass");
+        this.tone(275, 0.14, "triangle", 0.042 * v, 0.14, 130);
+        this.noiseBurst(0.09, 400, 0.024 * v, "bandpass", 0.14);
+        break;
+      case "cat":
+        this.tone(460, 0.26, "sine", 0.034 * v, 0, 760);
+        this.tone(720, 0.34, "triangle", 0.024 * v, 0.12, 380);
+        this.tone(340, 0.4, "sine", 0.016 * v, 0.28, 220);
+        break;
     }
   }
 

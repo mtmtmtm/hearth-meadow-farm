@@ -7,6 +7,7 @@ import {
   type WeatherType,
 } from "@/lib/types";
 import { canAnimalOccupy } from "@/sim/animals";
+import { isDitchFedTile } from "@/sim/crops";
 import { isRainbowEventActive } from "@/sim/events";
 import {
   FARMER_CARRY_ANCHOR, FARMER_WALK_CYCLE, FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES,
@@ -2783,8 +2784,9 @@ export class FarmScene {
           this.animateSmoke(figure, droplets, [1, -33], t, phase, wind,
             (structure?.compostCharge ?? 0) >= .5 ? droplets.length : 0, .43);
         } else if (type === "sprinkler" && droplets) {
+          const misting = !!tile && isDitchFedTile(state, tile);
           for (const [i, droplet] of droplets.entries()) {
-            droplet.visible = active || i < 12;
+            droplet.visible = misting && (active || i < 12);
             if (!droplet.visible) continue;
             const rate = active ? 1.32 : .81;
             const age = (t * rate + Math.floor(i / 3) * .132) % 1;
@@ -3200,22 +3202,12 @@ export class FarmScene {
   }
 
   private animateVillage(state: FarmState, t: number, dt: number) {
-    const tier = state.townTier ?? 0;
-    const backdrop = this.atlas.villageHorizon(tier);
-    this.horizon ??= this.makeFigure(backdrop, .031, this.figureRoot, false);
-    this.setArt(this.horizon, backdrop);
-    this.placeFigure(this.horizon, 18.6, WORLD_SIZE + 1.05, -.18);
-    if (tier >= 1) {
-      while (this.horizonSmoke.length < 3) {
-        const source = this.effect(this.atlas.decoration("hearth_smoke"), this.figureRoot);
-        source.material = source.material.clone();
-        this.horizonSmoke.push(source);
-      }
-      this.animateSmoke(this.horizon, this.horizonSmoke, [-53, -60], t, .3,
-        state.clock.windStrength, 3, .5);
-    } else {
-      for (const puff of this.horizonSmoke) puff.visible = false;
+    // Town / village horizon backdrop removed — keep meadow edge clear.
+    if (this.horizon) {
+      this.removeFigure(this.horizon);
+      this.horizon = null;
     }
+    for (const puff of this.horizonSmoke) puff.visible = false;
     const cart = state.merchantCart;
     if (cart) {
       const art = this.atlas.merchantCart(cart.requestItem);
@@ -3407,7 +3399,15 @@ export class FarmScene {
   }
 
   private animateTransit(state: FarmState, t: number) {
-    for (const kind of ["barge", "train"] as const) {
+    // Golden Valley rail siding + steam train removed from the meadow.
+    const trainStop = this.transitStops.get("train");
+    if (trainStop) {
+      this.removeTransitStop(trainStop);
+      this.transitStops.delete("train");
+    }
+    if (this.transitVehicle?.kind === "train") this.removeTransitVehicle();
+
+    for (const kind of ["barge"] as const) {
       const { parcel, dockX, dockZ } = TRANSIT_RESTORE_COST[kind];
       const barge = kind === "barge";
       const restored = (barge ? state.transit?.wharfRestored : state.transit?.railRestored) ?? false;
