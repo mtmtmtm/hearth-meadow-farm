@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: https://hearth-meadow-farm.vercel.app/sitemap.xml
