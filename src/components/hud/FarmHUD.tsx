@@ -114,6 +114,17 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
 
+  // Return from Google OAuth with ?neighbors=1 and reopen the visit sheet.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("neighbors") !== "1") return;
+    setNeighborsOpen(true);
+    params.delete("neighbors");
+    const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", next);
+  }, []);
+
   const modalOpen = shopOpen || neighborsOpen || noteOpen || journalOpen || welcomeBack !== null;
 
   const acceptSuggestion = (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => {

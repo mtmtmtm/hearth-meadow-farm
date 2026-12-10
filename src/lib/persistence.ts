@@ -49,14 +49,23 @@ export async function fetchNeighborDirectory(): Promise<NeighborFarmSummary[]> {
 
 export async function publishFarmSnapshot(
   state: FarmState
-): Promise<{ ok: boolean; id?: string; shareUrl?: string; error?: string }> {
+): Promise<{ ok: boolean; id?: string; shareUrl?: string; ownerName?: string; error?: string }> {
   try {
     const res = await fetch("/api/farms", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
       body: JSON.stringify({ farm: state }),
     });
-    const data = (await res.json()) as { ok?: boolean; id?: string; error?: string };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      id?: string;
+      ownerName?: string;
+      error?: string;
+    };
+    if (res.status === 401) {
+      return { ok: false, error: data.error ?? "Sign in with Google to share your farm." };
+    }
     if (!res.ok || !data.id) {
       return { ok: false, error: data.error ?? "Could not publish farm." };
     }
@@ -64,6 +73,7 @@ export async function publishFarmSnapshot(
     return {
       ok: true,
       id: data.id,
+      ownerName: data.ownerName,
       shareUrl: `${origin}/?visit=${encodeURIComponent(data.id)}`,
     };
   } catch (err) {

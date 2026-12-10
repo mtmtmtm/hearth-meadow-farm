@@ -708,8 +708,19 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
 
   const handlePublishFarm = useCallback(async () => {
     saveFarmToLocal(homeStateRef.current);
-    return publishFarmSnapshot(homeStateRef.current);
-  }, []);
+    const result = await publishFarmSnapshot(homeStateRef.current);
+    if (result.ok && result.id) {
+      homeStateRef.current.id = result.id;
+      if (result.ownerName) homeStateRef.current.ownerName = result.ownerName;
+      if (!isVisitingRef.current) {
+        activeStateRef.current.id = result.id;
+        if (result.ownerName) activeStateRef.current.ownerName = result.ownerName;
+      }
+      saveFarmToLocal(homeStateRef.current);
+      bumpHud();
+    }
+    return result;
+  }, [bumpHud]);
 
   const handleToggleMute = useCallback(() => {
     const soundscape = soundscapeRef.current;

@@ -2,7 +2,23 @@
 
 import { fetchNeighborDirectory } from "@/lib/persistence";
 import type { FarmState, NeighborFarmSummary, WeatherType } from "@/lib/types";
-import { Check, CloudLightning, CloudRain, Copy, Home, MessageCircle, PawPrint, Share2, Sprout, Sun, Wind, X } from "lucide-react";
+import {
+  Check,
+  CloudLightning,
+  CloudRain,
+  Copy,
+  Home,
+  LogIn,
+  LogOut,
+  MessageCircle,
+  PawPrint,
+  Share2,
+  Sprout,
+  Sun,
+  Wind,
+  X,
+} from "lucide-react";
+import { signIn, signOut, useSession } from "next-auth/react";
 import { useEffect, useId, useState } from "react";
 
 export interface NeighborsModalProps {
@@ -76,6 +92,7 @@ async function copyText(text: string): Promise<boolean> {
 
 export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFarm }: NeighborsModalProps) {
   const titleId = useId();
+  const { data: session, status } = useSession();
   const [farms, setFarms] = useState<NeighborFarmSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -85,20 +102,30 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
   const [shareError, setShareError] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [googleConfigured, setGoogleConfigured] = useState(true);
+
+  const signedIn = status === "authenticated" && !!session?.user;
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
     setLoading(true);
-    void fetchNeighborDirectory().then((list) => {
+    void Promise.all([
+      fetchNeighborDirectory(),
+      fetch("/api/auth/session-status", { cache: "no-store" })
+        .then((res) => res.json() as Promise<{ googleConfigured?: boolean }>)
+        .catch(() => ({ googleConfigured: false })),
+    ]).then(([list, authStatus]) => {
       if (cancelled) return;
       setFarms(list);
+      setGoogleConfigured(authStatus.googleConfigured !== false);
       setLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, signedIn]);
 
   useEffect(() => {
     if (!open) return;
@@ -129,6 +156,10 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
   };
 
   const publish = async () => {
+    if (!signedIn) {
+      setShareError("Sign in with Google first so neighbors know whose meadow to visit.");
+      return;
+    }
     setPublishing(true);
     setShareError(null);
     try {
@@ -144,6 +175,26 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
       setShareError(err instanceof Error ? err.message : "Could not share the farm.");
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const googleSignIn = async () => {
+    setAuthBusy(true);
+    setShareError(null);
+    try {
+      await signIn("google", { callbackUrl: "/?neighbors=1" });
+    } catch {
+      setShareError("Google sign-in failed. Check that OAuth credentials are configured.");
+      setAuthBusy(false);
+    }
+  };
+
+  const googleSignOut = async () => {
+    setAuthBusy(true);
+    try {
+      await signOut({ callbackUrl: "/" });
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -170,7 +221,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
             <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
               Visit Other Farms
             </h2>
-            <p className="pt-0.5 text-xs text-[var(--ink-soft)]">Neighbor meadows and farms friends have shared</p>
+            <p className="pt-0.5 text-xs text-[var(--ink-soft)]">Sign in with Google, share your meadow, and visit friends</p>
           </div>
           <button
             type="button"
@@ -183,11 +234,63 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
         </header>
 
         <div className="cozy-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
+          <section className="ink-card animate-pop-in rounded-2xl bg-[var(--jade)]/20! p-3 sm:p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <h3 className="font-serif-cozy text-base leading-tight">Google Neighbor Pass</h3>
+                {signedIn ? (
+                  <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
+                    Signed in as <span className="font-semibold text-[var(--ink)]">{session?.user?.name ?? session?.user?.email}</span>
+                  </p>
+                ) : (
+                  <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
+                    Sign in so your shared farm is tied to you, and neighbors can find it in the directory.
+                  </p>
+                )}
+                {!googleConfigured && (
+                  <p className="pt-1 text-[11px] font-semibold text-[var(--terracotta)]">
+                    Google OAuth is not configured on this deploy yet (AUTH_GOOGLE_ID / AUTH_GOOGLE_SECRET).
+                  </p>
+                )}
+              </div>
+              {signedIn ? (
+                <button
+                  type="button"
+                  className={`${btn} w-full sm:w-auto`}
+                  disabled={authBusy}
+                  onClick={() => void googleSignOut()}
+                >
+                  {session?.user?.image ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={session.user.image} alt="" className="h-5 w-5 rounded-full" />
+                  ) : (
+                    <LogOut className="h-4 w-4" strokeWidth={2.25} aria-hidden />
+                  )}
+                  {authBusy ? "Signing out…" : "Sign out"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`${btn} w-full bg-[var(--forest)] text-[var(--cream)] sm:w-auto`}
+                  disabled={authBusy || !googleConfigured || status === "loading"}
+                  onClick={() => void googleSignIn()}
+                >
+                  <LogIn className="h-4 w-4" strokeWidth={2.25} aria-hidden />
+                  {authBusy || status === "loading" ? "Opening Google…" : "Sign in with Google"}
+                </button>
+              )}
+            </div>
+          </section>
+
           <section className="ink-card animate-pop-in rounded-2xl bg-[var(--wheat-soft)]/60! p-3 sm:p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
                 <h3 className="font-serif-cozy text-base leading-tight">Share Your Farm</h3>
-                <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">Friends can visit with your farm code or link.</p>
+                <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
+                  {signedIn
+                    ? "Publish a live snapshot friends can visit with your link or farm code."
+                    : "Sign in with Google first, then publish your meadow to the neighbor directory."}
+                </p>
                 <span className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--ink)]/25 bg-[var(--cream)] px-2.5 py-0.5 text-[11px]">
                   <span className="text-[var(--ink-soft)]">Farm code</span>
                   <code className="select-text truncate font-semibold tabular-nums">{state.id}</code>
@@ -196,7 +299,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
               <button
                 type="button"
                 className={`${btn} w-full bg-[var(--wheat)] text-sm sm:w-auto`}
-                disabled={publishing}
+                disabled={publishing || !signedIn}
                 onClick={() => void publish()}
               >
                 <Share2 className="h-4 w-4" strokeWidth={2.25} aria-hidden />
@@ -268,7 +371,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
             {loading && <p className="text-sm text-[var(--ink-soft)]">Looking down the lane…</p>}
             {!loading && farms.length === 0 && (
               <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
-                No published meadows yet. Share yours, or try a friend&apos;s farm code.
+                No published meadows yet. Sign in, share yours, or try a friend&apos;s farm code.
               </p>
             )}
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -324,23 +427,25 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
               </p>
             )}
             {notes.length > 0 && (
-            <ol className="relative flex flex-col gap-2.5 border-l-2 border-dashed border-[var(--ink)]/20 pl-4">
-              {notes.map((note) => (
-                <li key={note.id} className="relative rounded-2xl bg-[var(--parchment-deep)] px-3 py-2.5">
-                  <span
-                    className="absolute -left-[1.6rem] top-3 flex h-5 w-5 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-[var(--cream)]"
-                    aria-hidden
-                  >
-                    <MessageCircle className="h-2.5 w-2.5" strokeWidth={2.75} />
-                  </span>
-                  <p className="font-serif-cozy text-sm italic leading-snug">“{note.message}”</p>
-                  <p className="pt-1 text-[11px] text-[var(--ink-soft)]">
-                    <span className="font-semibold text-[var(--ink)]">{note.visitorName}</span> · {formatWhen(note.timestamp)}
-                    {note.helpedWaterCount > 0 ? ` · Watered ${note.helpedWaterCount} crop${note.helpedWaterCount === 1 ? "" : "s"}` : ""}
-                  </p>
-                </li>
-              ))}
-            </ol>
+              <ol className="relative flex flex-col gap-2.5 border-l-2 border-dashed border-[var(--ink)]/20 pl-4">
+                {notes.map((note) => (
+                  <li key={note.id} className="relative rounded-2xl bg-[var(--parchment-deep)] px-3 py-2.5">
+                    <span
+                      className="absolute -left-[1.6rem] top-3 flex h-5 w-5 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-[var(--cream)]"
+                      aria-hidden
+                    >
+                      <MessageCircle className="h-2.5 w-2.5" strokeWidth={2.75} />
+                    </span>
+                    <p className="font-serif-cozy text-sm italic leading-snug">“{note.message}”</p>
+                    <p className="pt-1 text-[11px] text-[var(--ink-soft)]">
+                      <span className="font-semibold text-[var(--ink)]">{note.visitorName}</span> · {formatWhen(note.timestamp)}
+                      {note.helpedWaterCount > 0
+                        ? ` · Watered ${note.helpedWaterCount} crop${note.helpedWaterCount === 1 ? "" : "s"}`
+                        : ""}
+                    </p>
+                  </li>
+                ))}
+              </ol>
             )}
           </section>
         </div>

@@ -4,6 +4,8 @@ import type { FarmState, GuestbookEntry, NeighborFarmSummary } from "./types";
 interface StoredFarmRecord {
   farm: FarmState;
   updatedAt: number;
+  /** Google account subject that published this meadow */
+  ownerUserId?: string;
 }
 
 // In-memory fallback store (persists across requests in a single Node/serverless instance)
@@ -91,11 +93,17 @@ export async function listNeighborFarms(): Promise<NeighborFarmSummary[]> {
   return [...community, ...curated];
 }
 
-export async function saveSharedFarm(farm: FarmState): Promise<string> {
-  const safeId = farm.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || `farm-${Date.now()}`;
+export async function saveSharedFarm(
+  farm: FarmState,
+  options?: { ownerUserId?: string; preferredId?: string }
+): Promise<string> {
+  const preferred = options?.preferredId?.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  const safeId =
+    preferred || farm.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || `farm-${Date.now()}`;
   const record: StoredFarmRecord = {
     farm: { ...farm, id: safeId },
     updatedAt: Date.now(),
+    ownerUserId: options?.ownerUserId,
   };
 
   getMemoryMap().set(safeId, record);
@@ -105,6 +113,9 @@ export async function saveSharedFarm(farm: FarmState): Promise<string> {
     try {
       await kvCommand(["SET", `hearth:farm:${safeId}`, JSON.stringify(record)]);
       await kvCommand(["SADD", "hearth:farms:index", safeId]);
+      if (options?.ownerUserId) {
+        await kvCommand(["SET", `hearth:user:${options.ownerUserId}:farm`, safeId]);
+      }
     } catch {
       // Memory fallback already updated
     }
