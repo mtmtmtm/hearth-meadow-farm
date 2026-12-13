@@ -165,6 +165,7 @@ import {
   tendWorkshop,
   tickFarmerWages,
   tickProgression,
+  unitPrice,
   unlockedScrapbookIds,
   unlockScrapbook,
 } from "./progression";
@@ -673,6 +674,44 @@ function footprintBlocker(state: FarmState, x: number, z: number, type: Structur
 /** Can a `type` structure be anchored at (x,z)? Every footprint tile must be in bounds, unlocked, dry, and empty. */
 export function canPlaceStructureAt(state: FarmState, x: number, z: number, type: StructureType): boolean {
   return footprintBlocker(state, Math.floor(x), Math.floor(z), type) === null;
+}
+
+/**
+ * Checks whether the Farm Warehouse can be relocated to anchor (toX, toZ).
+ * Tiles currently occupied by the Warehouse itself are allowed so the player
+ * can nudge it by a single tile.
+ */
+export function canMoveWarehouseTo(state: FarmState, toX: number, toZ: number): boolean {
+  const ax = Math.floor(toX);
+  const az = Math.floor(toZ);
+  const { w, h } = getStructureFootprint("warehouse");
+  for (const { x, z } of getFootprintTiles(ax, az, w, h)) {
+    const t = getTile(state, x, z);
+    if (!t || !isUnlocked(state, t)) return false;
+    if (t.ground === "water") return false;
+    if (t.crop || t.fish) return false;
+    if (t.structure && t.structure.type !== "warehouse") return false;
+  }
+  return true;
+}
+
+/** Market payout for selling a live pond fish directly from the pond. */
+export function pondFishSellPrice(
+  state: FarmState,
+  species: FishSpecies,
+  growth: number,
+  festival = 1
+): number {
+  const def = FISH_CATALOG[species];
+  if (!def) return 0;
+  const g = Math.max(0, Math.min(1, growth));
+  if (g >= 0.999) {
+    return unitPrice(state, species, "common", festival);
+  }
+  return Math.max(
+    1,
+    Math.round((def.fryCost * 0.7 + Math.max(0, def.sellPrice - def.fryCost) * g * 0.45) * festival)
+  );
 }
 
 /**
@@ -1860,7 +1899,13 @@ export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs:
   if (cleared && result.message) result.message = `${cleared} ${result.message}`;
   const delta = state.coins - coinsBefore;
   if (delta < 0) recordExpense(state, expenseKindFor(action.type), -delta);
-  else if (delta > 0 && (action.type === "sell_harvest" || action.type === "sell_all_harvest" || action.type === "sell_animal")) {
+  else if (
+    delta > 0 &&
+    (action.type === "sell_harvest" ||
+      action.type === "sell_all_harvest" ||
+      action.type === "sell_animal" ||
+      action.type === "sell_pond_fish")
+  ) {
     recordIncome(state, "market", delta);
   }
   // Pumps, ditches & demolitions all reshape the irrigation network.
@@ -2543,6 +2588,8 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
           if (raw.fishSpecies && !FISH_CATALOG[raw.fishSpecies]) continue;
         } else if (raw.kind === "fill_pond") {
           if (fillPondBlocker(state, tile)) continue;
+        } else if (raw.kind === "harvest" && tile.ground === "water") {
+          if (!tile.fish || tile.fish.growth < 0.999) continue;
         } else if (tile.ground === "water") {
           continue;
         }
@@ -3004,6 +3051,85 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const bonus = festival > 1 ? " Festival prices!" : "";
       const prized = heirloom + fine > 0 ? ` (${qualityNote(heirloom, fine)})` : "";
       return { ok: true, message: `Sold ${count} goods at the market for ${total} coins!${prized}${bonus}`, sound: "coin", coinsDelta: total };
+    }
+
+    case "sell_pond_fish": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      const fish = tile.fish;
+      if (tile.ground !== "water" || !fish) return fail("No fish swimming here.");
+      const def = FISH_CATALOG[fish.species];
+      if (!def) return fail("Unknown fish.");
+      const festival = eventSellMultiplier(state, nowMs);
+      const mature = fish.growth >= 0.999;
+      const price = pondFishSellPrice(state, fish.species, fish.growth, festival);
+      tile.fish = null;
+      earn(state, price, nowMs);
+      if (mature) {
+        state.stats.totalHarvested += 1;
+        advanceWish(state, "grow_fish", 1, nowMs);
+        unlockScrapbook(state, "golden_koi_scale", nowMs);
+      }
+      const bonus = festival > 1 ? " (Market Festival bonus!)" : "";
+      return {
+        ok: true,
+        message: `Sold ${mature ? def.name : `young ${def.name}`} for ${price} coins${bonus}.`,
+        sound: "coin",
+        coinsDelta: price,
+      };
+    }
+
+    case "move_warehouse": {
+      const toX = Math.floor(action.toX);
+      const toZ = Math.floor(action.toZ);
+      const anchor = state.tiles.find((t) => t.structure?.type === "warehouse" && !t.structure.isPart);
+      if (!anchor || !anchor.structure) return fail("No Farm Warehouse found to move.");
+      if (anchor.x === toX && anchor.z === toZ) {
+        return { ok: true, message: "The Farm Warehouse is already here." };
+      }
+      const before = snapshotEnclosure(state);
+      const savedTiles = buildingTiles(state, anchor).map((t) => ({ tile: t, structure: t.structure }));
+      const origPlacedAt = anchor.structure.placedAt;
+      const origVariant = anchor.structure.variantSeed;
+      clearBuilding(state, anchor);
+      const blocked = footprintBlocker(state, toX, toZ, "warehouse");
+      if (blocked) {
+        for (const entry of savedTiles) entry.tile.structure = entry.structure;
+        return fail(blocked);
+      }
+      const { w, h } = getStructureFootprint("warehouse");
+      stampStructure(
+        state,
+        toX,
+        toZ,
+        "warehouse",
+        { placedAt: origPlacedAt },
+        nowMs,
+        () => origVariant
+      );
+      // Clear any stale plans under the new footprint.
+      const footprintSet = new Set(getFootprintTiles(toX, toZ, w, h).map((p) => `${p.x},${p.z}`));
+      state.plans = state.plans.filter((p) => !footprintSet.has(`${p.x},${p.z}`));
+      // Gently step any farmer standing inside the new footprint onto a free neighbor tile.
+      for (const farmer of state.farmers) {
+        const fx = Math.floor(farmer.x);
+        const fz = Math.floor(farmer.z);
+        if (!footprintSet.has(`${fx},${fz}`)) continue;
+        const exit = getFootprintTiles(toX - 1, toZ - 1, w + 2, h + 2).find(({ x, z }) => {
+          if (footprintSet.has(`${x},${z}`)) return false;
+          const n = getTile(state, x, z);
+          return !!n && isUnlocked(state, n) && n.ground !== "water" && !n.structure;
+        });
+        if (exit) {
+          farmer.x = exit.x + 0.5;
+          farmer.z = exit.z + 0.5;
+        }
+      }
+      return {
+        ok: true,
+        message: structureChanged(state, before, "Moved the Farm Warehouse!"),
+        sound: "fence",
+      };
     }
 
     case "adopt_companion": {

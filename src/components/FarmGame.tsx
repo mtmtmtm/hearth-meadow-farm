@@ -207,6 +207,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const [hoveredTile, setHoveredTile] = useState<{ x: number; z: number } | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<SelectedTarget | null>(null);
   const [carryingAnimalId, setCarryingAnimalId] = useState<string | null>(null);
+  const [movingWarehouse, setMovingWarehouse] = useState(false);
   const [mapLens, setMapLens] = useState<MapLensMode>("none");
   const [muted, setMuted] = useState(false);
   const [isVisiting, setIsVisiting] = useState(false);
@@ -235,6 +236,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   const selectedMachineryRef = useRef<MachineryId>(selectedMachinery);
   const selectedTargetRef = useRef<SelectedTarget | null>(selectedTarget);
   const carryingAnimalIdRef = useRef<string | null>(carryingAnimalId);
+  const movingWarehouseRef = useRef<boolean>(movingWarehouse);
   const cloudSyncedForUserRef = useRef<string | null>(null);
   const cloudPushingRef = useRef(false);
 
@@ -245,6 +247,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   selectedMachineryRef.current = selectedMachinery;
   selectedTargetRef.current = selectedTarget;
   carryingAnimalIdRef.current = carryingAnimalId;
+  movingWarehouseRef.current = movingWarehouse;
   isVisitingRef.current = isVisiting;
 
   const bumpHud = useCallback(() => {
@@ -266,6 +269,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       setToolMode(mode);
       if (mode !== "none") {
         setCarryingAnimalId(null);
+        setMovingWarehouse(false);
         setSelectedTarget(null);
       }
     },
@@ -536,6 +540,15 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         return;
       }
 
+      if (movingWarehouseRef.current && !isVisitingRef.current) {
+        const res = handleAction({ type: "move_warehouse", toX: x, toZ: z });
+        if (res.ok) {
+          setMovingWarehouse(false);
+          setSelectedTarget({ kind: "building", x, z });
+        }
+        return;
+      }
+
       if (merchantClicked && mode === "none" && !isVisitingRef.current) {
         // Merchant cart retired — ignore stale clicks.
         return;
@@ -652,6 +665,10 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       ensureAudioUnlocked();
       if (carryingAnimalIdRef.current) {
         setCarryingAnimalId(null);
+        return;
+      }
+      if (movingWarehouseRef.current) {
+        setMovingWarehouse(false);
         return;
       }
       if (toolModeRef.current !== "none") {
@@ -1202,6 +1219,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         hoveredTile={hoveredTile}
         selectedTarget={selectedTarget}
         carryingAnimalId={carryingAnimalId}
+        movingWarehouse={movingWarehouse}
         onHoverTile={setHoveredTile}
         onTileClick={handleTileClick}
         onRightClick={handleRightClick}
@@ -1234,7 +1252,18 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         selectedTarget={selectedTarget}
         onSelectTarget={setSelectedTarget}
         carryingAnimalId={carryingAnimalId}
-        onSetCarryingAnimal={setCarryingAnimalId}
+        onSetCarryingAnimal={(id) => {
+          if (id) setMovingWarehouse(false);
+          setCarryingAnimalId(id);
+        }}
+        movingWarehouse={movingWarehouse}
+        onSetMovingWarehouse={(next) => {
+          if (next) {
+            setCarryingAnimalId(null);
+            setToolMode("none");
+          }
+          setMovingWarehouse(next);
+        }}
         muted={muted}
         onToggleMute={handleToggleMute}
         onAction={handleAction}

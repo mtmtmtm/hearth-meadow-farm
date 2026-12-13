@@ -37,6 +37,7 @@ export interface FarmSceneOptions {
   getPlacementMachinery: () => MachineryId;
   selectedTarget?: SelectedTarget | null;
   carryingAnimalId?: string | null;
+  movingWarehouse?: boolean;
   isVisiting: () => boolean;
   onHoverTile: (tile: TilePoint | null) => void;
   onTileClick: (x: number, z: number, animalId?: string, farmerId?: string, companionId?: string, merchantClicked?: boolean) => void;
@@ -4133,14 +4134,17 @@ export class FarmScene {
     this.placeGroundMark(ghost, art, x + .5, z + .5, 1, opacity);
   }
 
-  private placementFootprint(state: FarmState, type: MachineryId, x: number, z: number,
+  private placementFootprint(state: FarmState, type: MachineryId | "warehouse", x: number, z: number,
     frames: GroundMesh[], index: number, lift: number) {
     const { w, h } = getStructureFootprint(type);
     let valid = true;
     for (const cell of getFootprintTiles(x, z, w, h)) {
       const tile = getTile(state, cell.x, cell.z);
+      const structureOk = type === "warehouse"
+        ? (!tile?.structure || tile.structure.type === "warehouse")
+        : (!tile?.structure || isClearableNature(tile));
       const allowed = Boolean(tile && state.unlockedParcels.includes(tile.parcelId) && tile.ground !== "water"
-        && !tile.crop && (!tile.structure || isClearableNature(tile)) && (type !== "tractor" || (tile.enclosureId == null && tile.ground !== "soil")));
+        && !tile.crop && !tile.fish && structureOk && (type !== "tractor" || (tile.enclosureId == null && tile.ground !== "soil")));
       valid &&= allowed;
       const edges = Number(cell.x === x) | (Number(cell.x === x + w - 1) << 1)
         | (Number(cell.z === z) << 2) | (Number(cell.z === z + h - 1) << 3);
@@ -4156,7 +4160,7 @@ export class FarmScene {
     return { w, h, valid, index };
   }
 
-  private placeBuildingGhost(ghost: ArtMesh, type: MachineryId, x: number, z: number, w: number, h: number, valid: boolean) {
+  private placeBuildingGhost(ghost: ArtMesh, type: MachineryId | "warehouse", x: number, z: number, w: number, h: number, valid: boolean) {
     const art = this.atlas.placementBuilding(type);
     const scale = buildingScale(type, w, h);
     const centerX = x + w / 2, centerZ = z + h / 2;
@@ -4354,8 +4358,9 @@ export class FarmScene {
     this.ghost.visible = false;
     let footprintCount = 0;
     const placing = tool === "machinery" || tool === "building";
-    if (hover && !carriedId && placing && !this.options.isVisiting()) {
-      const type = this.options.getPlacementMachinery();
+    const movingWarehouse = Boolean(this.options.movingWarehouse);
+    if (hover && !carriedId && (movingWarehouse || placing) && !this.options.isVisiting()) {
+      const type: MachineryId | "warehouse" = movingWarehouse ? "warehouse" : this.options.getPlacementMachinery();
       const footprint = this.placementFootprint(state, type, hover.x, hover.z, this.placementFrames, 0, .061);
       footprintCount = footprint.index;
       this.hoverMark.visible = false;

@@ -65,6 +65,8 @@ export interface FarmHUDProps {
   onSelectTarget?: (target: SelectedTarget | null) => void;
   carryingAnimalId?: string | null;
   onSetCarryingAnimal?: (animalId: string | null) => void;
+  movingWarehouse?: boolean;
+  onSetMovingWarehouse?: (moving: boolean) => void;
 }
 
 /** Extra top-bar row that notices must clear (mirrors TopBar's status strip). */
@@ -233,6 +235,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     onSelectTarget,
     carryingAnimalId = null,
     onSetCarryingAnimal,
+    movingWarehouse = false,
+    onSetMovingWarehouse,
   } = props;
 
   const layout = useDeviceLayout();
@@ -357,6 +361,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onSetCarryingAnimal?.(null);
         return;
       }
+      if (movingWarehouse) {
+        onSetMovingWarehouse?.(false);
+        return;
+      }
       if (selectedTarget) {
         onSelectTarget?.(null);
         return;
@@ -370,7 +378,9 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     carryingAnimalId,
     lensMenuOpen,
     mapLens,
+    movingWarehouse,
     onMapLensChange,
+    onSetMovingWarehouse,
     toolMode,
     journalOpen,
     neighborsOpen,
@@ -399,11 +409,16 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onSetCarryingAnimal?.(null);
         return;
       }
+      if (movingWarehouse) {
+        event.preventDefault();
+        onSetMovingWarehouse?.(false);
+        return;
+      }
       onToolModeChange("none");
     };
     window.addEventListener("contextmenu", onContext);
     return () => window.removeEventListener("contextmenu", onContext);
-  }, [carryingAnimalId, modalOpen, onSetCarryingAnimal, onToolModeChange]);
+  }, [carryingAnimalId, modalOpen, movingWarehouse, onSetCarryingAnimal, onSetMovingWarehouse, onToolModeChange]);
 
   const carriedAnimal = carryingAnimalId ? state.animals.find((animal) => animal.id === carryingAnimalId) : undefined;
   const startCarryAnimal = (animalId: string) => {
@@ -477,9 +492,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         }}
         coffeeEnabled={coffeeEnabled}
         onCoffeeNotice={setCoffeeNotice}
+        cloudSyncNote={cloudSyncNote}
       />
 
-      {(carriedAnimal || coffeeNotice) && (
+      {(carriedAnimal || movingWarehouse || coffeeNotice) && (
         <div
           className="absolute left-1/2 z-40 flex w-[min(22rem,calc(100vw-1.5rem))] -translate-x-1/2 flex-col items-stretch gap-1.5"
           style={{ top: noticeTop }}
@@ -493,6 +509,22 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               <button
                 type="button"
                 onClick={() => onSetCarryingAnimal?.(null)}
+                className="ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-[11px] font-semibold"
+              >
+                <X className="h-3 w-3" strokeWidth={2.5} />
+                Cancel
+              </button>
+            </div>
+          )}
+          {movingWarehouse && (
+            <div className="pointer-events-auto animate-pop-in flex items-center gap-2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-xs font-medium shadow-[0_3px_0_rgba(73,51,43,0.3)]">
+              <span className="min-w-0 truncate">
+                Moving <strong>Farm Warehouse</strong> ·{" "}
+                {layout.isTouch ? "Tap an open 2×2 spot" : "Click an open 2×2 spot to place"}
+              </span>
+              <button
+                type="button"
+                onClick={() => onSetMovingWarehouse?.(false)}
                 className="ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-[11px] font-semibold"
               >
                 <X className="h-3 w-3" strokeWidth={2.5} />
@@ -708,6 +740,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           onSelectTarget={onSelectTarget ?? (() => undefined)}
           carryingAnimalId={carryingAnimalId}
           onStartCarryAnimal={startCarryAnimal}
+          movingWarehouse={movingWarehouse}
+          onToggleMoveWarehouse={
+            onSetMovingWarehouse ? () => onSetMovingWarehouse(!movingWarehouse) : undefined
+          }
           isVisiting={isVisiting}
           onAction={onAction}
           onOpenShop={() => openShop("market")}

@@ -57,6 +57,8 @@ import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { animalEmotion, animalEmotionLabel, isAnimalNeglected } from "@/sim/animals";
 import { computeCropEnvironment, isDitchFedTile, isParchedBed } from "@/sim/crops";
+import { pondFishSellPrice } from "@/sim/engine";
+import { eventSellMultiplier } from "@/sim/events";
 import { farmerWageBreakdown } from "@/sim/progression";
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -176,6 +178,8 @@ export interface InspectorPanelProps {
   onSelectTarget: (target: SelectedTarget | null) => void;
   carryingAnimalId?: string | null;
   onStartCarryAnimal?: (animalId: string) => void;
+  movingWarehouse?: boolean;
+  onToggleMoveWarehouse?: () => void;
   isVisiting: boolean;
   onAction: (action: PlayerAction) => void;
   onOpenShop?: () => void;
@@ -1068,14 +1072,25 @@ function PondCard({
         <CardSection>
           <Meter label="Growth" value={Math.round(Math.max(0, Math.min(1, fish.growth)) * 100)} tone="#6faaa0" />
           <Meter label="Fed" value={Math.round(Math.max(0, Math.min(1, fish.fedBoost ?? 0)) * 100)} tone="#e6a83a" />
-          {!isVisiting && ready && (
-            <button
-              type="button"
-              className={primaryAction}
-              onClick={() => onAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] })}
-            >
-              Send farmer to net
-            </button>
+          {!isVisiting && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {ready && (
+                <button
+                  type="button"
+                  className={primaryAction}
+                  onClick={() => onAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] })}
+                >
+                  Send farmer to net
+                </button>
+              )}
+              <button
+                type="button"
+                className={sellAction}
+                onClick={() => onAction({ type: "sell_pond_fish", x, z })}
+              >
+                Sell · {pondFishSellPrice(state, fish.species, fish.growth, eventSellMultiplier(state, Date.now()))}c
+              </button>
+            </div>
           )}
         </CardSection>
       )}
@@ -1277,6 +1292,8 @@ function BuildingCard({
   onAction,
   onOpenShop,
   onOpenMarketFeed,
+  movingWarehouse,
+  onToggleMoveWarehouse,
 }: {
   state: FarmState;
   x: number;
@@ -1285,6 +1302,8 @@ function BuildingCard({
   onAction: (action: PlayerAction) => void;
   onOpenShop?: () => void;
   onOpenMarketFeed?: () => void;
+  movingWarehouse?: boolean;
+  onToggleMoveWarehouse?: () => void;
 }) {
   const anchorTile = resolveStructureAnchor(state, hitX, hitZ);
   const x = anchorTile?.x ?? hitX;
@@ -1382,13 +1401,24 @@ function BuildingCard({
           </p>
         )}
         {!isVisiting && (
-          <button
-            type="button"
-            className={shopAction}
-            onClick={() => onOpenMarketFeed?.()}
-          >
-            Open Market & Feed
-          </button>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={shopAction}
+              onClick={() => onOpenMarketFeed?.()}
+            >
+              Open Market &amp; Feed
+            </button>
+            {onToggleMoveWarehouse && (
+              <button
+                type="button"
+                className={movingWarehouse ? primaryAction : secondaryAction}
+                onClick={() => onToggleMoveWarehouse()}
+              >
+                {movingWarehouse ? "Cancel Move" : "Move Warehouse"}
+              </button>
+            )}
+          </div>
         )}
       </div>
     );
@@ -1906,6 +1936,8 @@ export function InspectorPanel({
   onSelectTarget,
   carryingAnimalId,
   onStartCarryAnimal,
+  movingWarehouse,
+  onToggleMoveWarehouse,
   isVisiting,
   onAction,
   onOpenShop,
@@ -1968,6 +2000,8 @@ export function InspectorPanel({
           onAction={onAction}
           onOpenShop={onOpenShop}
           onOpenMarketFeed={onOpenMarketFeed}
+          movingWarehouse={movingWarehouse}
+          onToggleMoveWarehouse={onToggleMoveWarehouse}
         />
       </>
     );

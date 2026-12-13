@@ -40,6 +40,7 @@ import {
   type Season,
 } from "@/lib/types";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
+import { pondFishSellPrice } from "@/sim/engine";
 import { eventSellMultiplier } from "@/sim/events";
 import { farmerWageBreakdown, HARVEST_RUSH_WAGE_MULT, unitPrice } from "@/sim/progression";
 import { currentSeason } from "@/sim/weather";
@@ -350,6 +351,11 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
   const festivalMult = eventSellMultiplier(state, Date.now());
   const festival = festivalMult > 1;
   const sellAllTotal = harvestRows.reduce((sum, id) => sum + stockQuote(state, id, festivalMult), 0);
+  const unlockedSet = new Set(state.unlockedParcels);
+  const livePondFish = state.tiles.filter(
+    (tile): tile is typeof tile & { fish: NonNullable<typeof tile.fish> } =>
+      tile.ground === "water" && !!tile.fish && unlockedSet.has(tile.parcelId)
+  );
 
   return (
     <div
@@ -490,10 +496,57 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
 
               <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               <SellGroup title="Milk, wool, eggs & truffles" rows={goodsRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
-              <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
+              <SellGroup title="Pond fish (netted)" rows={fishRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
-              {harvestRows.length === 0 && (
-                <Notice>Nothing to sell yet. Harvest one ripe bed and it shows up in this list.</Notice>
+              {harvestRows.length === 0 && livePondFish.length === 0 && (
+                <Notice>Nothing to sell yet. Harvest one ripe bed or net a mature fish and it shows up in this list.</Notice>
+              )}
+
+              {livePondFish.length > 0 && (
+                <section className="flex flex-col gap-2">
+                  <SectionHeading hint="Sell live fish straight from your ponds, or let farmhands net them into the Warehouse.">
+                    Swimming in ponds
+                  </SectionHeading>
+                  <ul className={grid}>
+                    {livePondFish.map((tile) => {
+                      const fish = tile.fish;
+                      const def = FISH_CATALOG[fish.species];
+                      const mature = fish.growth >= 0.999;
+                      const pct = Math.round(Math.max(0, Math.min(1, fish.growth)) * 100);
+                      const price = pondFishSellPrice(state, fish.species, fish.growth, festivalMult);
+                      return (
+                        <ShopCard
+                          key={`${tile.x},${tile.z}`}
+                          accent={def.accentColor}
+                          picture={<ItemPicture preview={{ kind: "fish", species: fish.species }} alt={def.name} />}
+                          title={def.name}
+                          badges={
+                            <>
+                              <span className={`${tag} ink-pill bg-[#6FAAA0] text-[var(--ink)]`}>Fish</span>
+                              {mature && <span className={`${tag} bg-[var(--forest)] text-[var(--cream)]`}>Mature</span>}
+                            </>
+                          }
+                          description={`Pond (${tile.x}, ${tile.z}) · ${mature ? "Ready to sell or net" : `${pct}% grown`}`}
+                          pills={
+                            <StatPill>
+                              <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                              {price}c
+                            </StatPill>
+                          }
+                          actions={
+                            <button
+                              type="button"
+                              className={mature ? btnForest : btn}
+                              onClick={() => onAction({ type: "sell_pond_fish", x: tile.x, z: tile.z })}
+                            >
+                              Sell
+                            </button>
+                          }
+                        />
+                      );
+                    })}
+                  </ul>
+                </section>
               )}
 
               <SectionHeading>Raised livestock</SectionHeading>

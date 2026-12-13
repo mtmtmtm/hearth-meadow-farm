@@ -12,6 +12,7 @@ export interface FarmCanvasProps {
   selectedMachinery: MachineryId;
   selectedTarget?: SelectedTarget | null;
   carryingAnimalId?: string | null;
+  movingWarehouse?: boolean;
   isVisiting: boolean;
   hoveredTile: { x: number; z: number } | null;
   onHoverTile: (tile: { x: number; z: number } | null) => void;
@@ -48,6 +49,7 @@ export default function FarmCanvas(props: FarmCanvasProps): React.JSX.Element {
         getPlacementMachinery: () => latest.current.selectedMachinery,
         get selectedTarget() { return latest.current.selectedTarget; },
         get carryingAnimalId() { return latest.current.carryingAnimalId; },
+        get movingWarehouse() { return latest.current.movingWarehouse; },
         isVisiting: () => latest.current.isVisiting,
         onHoverTile: tile => latest.current.onHoverTile(tile),
         onTileClick: (x, z, animalId, farmerId, companionId, merchantClicked) =>

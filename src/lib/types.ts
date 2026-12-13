@@ -997,6 +997,8 @@ export type PlayerAction =
   | { type: "rest_at_bench"; farmerId: string; x: number; z: number }
   | { type: "feed_animal"; animalId: string; farmerId?: string }
   | { type: "move_animal"; animalId: string; x: number; z: number }
+  | { type: "move_warehouse"; toX: number; toZ: number }
+  | { type: "sell_pond_fish"; x: number; z: number }
   | { type: "set_coop_species"; x: number; z: number; species: AnimalSpecies[] }
   | { type: "set_field_crop"; tiles: Array<{ x: number; z: number }>; crop: CropId | "anything" }
   | { type: "set_pond_fish"; tiles: Array<{ x: number; z: number }>; species: FishSpecies | null }

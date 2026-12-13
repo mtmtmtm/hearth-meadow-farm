@@ -14,6 +14,8 @@ import {
   Flame,
   House,
   Locate,
+  LogIn,
+  LogOut,
   PenLine,
   Rainbow,
   SlidersHorizontal,
@@ -29,6 +31,7 @@ import {
   Wind,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { signIn, signOut, useSession } from "next-auth/react";
 import { startBuyMeACoffee } from "@/lib/buyCoffee";
 
 const TIME_PRESETS = [
@@ -180,6 +183,7 @@ export interface TopBarProps {
   /** When true, show Buy Me a Coffee (Stripe configured). */
   coffeeEnabled?: boolean;
   onCoffeeNotice?: (message: string) => void;
+  cloudSyncNote?: string | null;
 }
 
 function clockParts(timeOfDay: number): { name: string; clock: string } {
@@ -460,8 +464,57 @@ export function TopBar({
   onOpenJournal,
   coffeeEnabled = false,
   onCoffeeNotice,
+  cloudSyncNote = null,
 }: TopBarProps) {
   const layout = useDeviceLayout();
+  const { data: session, status: authStatus } = useSession();
+  const signedIn = authStatus === "authenticated" && !!session?.user;
+  const [googleConfigured, setGoogleConfigured] = useState(true);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [accountPos, setAccountPos] = useState<PopoverPos | null>(null);
+  const accountRef = useRef<HTMLDivElement>(null);
+  const accountBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/auth/session-status", { cache: "no-store" })
+      .then((res) => res.json() as Promise<{ googleConfigured?: boolean }>)
+      .then((data) => {
+        if (!cancelled) setGoogleConfigured(data.googleConfigured !== false);
+      })
+      .catch(() => {
+        if (!cancelled) setGoogleConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    if (authBusy || !googleConfigured) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signIn("google", { callbackUrl: "/" });
+    } catch {
+      setAuthError("Could not open Google sign-in.");
+      setAuthBusy(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOut({ callbackUrl: "/" });
+    } catch {
+      setAuthError("Could not sign out.");
+      setAuthBusy(false);
+    }
+  };
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.name);
   const [peekOpen, setPeekOpen] = useState(false);
@@ -522,18 +575,20 @@ export function TopBar({
   }, [editing, state.name]);
 
   useEffect(() => {
-    if (!peekOpen && !menuOpen && !ledgerOpen) return;
+    if (!peekOpen && !menuOpen && !ledgerOpen && !accountOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
       if (peekOpen && !peekRef.current?.contains(target)) setPeekOpen(false);
       if (menuOpen && !menuRef.current?.contains(target)) setMenuOpen(false);
       if (ledgerOpen && !ledgerRef.current?.contains(target)) setLedgerOpen(false);
+      if (accountOpen && !accountRef.current?.contains(target)) setAccountOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       setPeekOpen(false);
       setMenuOpen(false);
       setLedgerOpen(false);
+      setAccountOpen(false);
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKey);
@@ -541,10 +596,10 @@ export function TopBar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [ledgerOpen, menuOpen, peekOpen]);
+  }, [accountOpen, ledgerOpen, menuOpen, peekOpen]);
 
   useLayoutEffect(() => {
-    if (!peekOpen && !menuOpen && !ledgerOpen) return;
+    if (!peekOpen && !menuOpen && !ledgerOpen && !accountOpen) return;
     const place = () => {
       if (peekOpen && peekBtnRef.current) {
         setPeekPos(clampPopover(peekBtnRef.current.getBoundingClientRect(), 320, "start"));
@@ -555,6 +610,9 @@ export function TopBar({
       if (ledgerOpen && ledgerBtnRef.current) {
         setLedgerPos(clampPopover(ledgerBtnRef.current.getBoundingClientRect(), 300, "start"));
       }
+      if (accountOpen && accountBtnRef.current) {
+        setAccountPos(clampPopover(accountBtnRef.current.getBoundingClientRect(), 256, "end"));
+      }
     };
     place();
     window.addEventListener("resize", place);
@@ -563,7 +621,7 @@ export function TopBar({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [ledgerOpen, menuOpen, peekOpen, layout.width, layout.height]);
+  }, [accountOpen, ledgerOpen, menuOpen, peekOpen, layout.width, layout.height]);
 
   const commitName = () => {
     const name = draft.trim();
@@ -971,6 +1029,100 @@ export function TopBar({
   const musicAria = muted ? "Music bed off. Turn meadow music on" : "Music bed on. Turn meadow music off";
   const musicChip = muted ? `${chipBase} bg-[var(--terracotta-soft)]` : chip;
 
+  const userDisplayName = session?.user?.name?.trim() || session?.user?.email?.trim() || "Account";
+  const userShortName = userDisplayName.split(/\s+/)[0] || "Account";
+
+  const accountControl = (compact: boolean) => {
+    if (signedIn) {
+      return (
+        <div className="relative shrink-0" ref={accountRef}>
+          <button
+            ref={accountBtnRef}
+            type="button"
+            className={`${chip} max-w-[9rem]`}
+            aria-expanded={accountOpen}
+            aria-haspopup="dialog"
+            aria-label={`Signed in as ${userDisplayName}`}
+            title={cloudSyncNote ? `${userDisplayName} · ${cloudSyncNote}` : `Signed in as ${userDisplayName}`}
+            onClick={() => {
+              setPeekOpen(false);
+              setLedgerOpen(false);
+              setMenuOpen(false);
+              setAccountOpen((open) => !open);
+            }}
+          >
+            {session?.user?.image ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={session.user.image} alt="" className="h-4 w-4 shrink-0 rounded-full" />
+            ) : (
+              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--forest)] text-[9px] font-bold text-[var(--cream)]">
+                {userShortName.slice(0, 1).toUpperCase()}
+              </span>
+            )}
+            <span className={compact ? "max-[440px]:sr-only truncate" : "truncate"}>{userShortName}</span>
+          </button>
+          {accountOpen && accountPos && (
+            <div
+              role="dialog"
+              aria-label="Account"
+              className="ink-sheet animate-pop-in pointer-events-auto fixed z-50 flex flex-col gap-2 rounded-3xl p-3 text-[var(--ink)]"
+              style={{ left: accountPos.left, top: accountPos.top, width: accountPos.width }}
+            >
+              <div className="flex items-center gap-2">
+                {session?.user?.image ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={session.user.image} alt="" className="h-8 w-8 shrink-0 rounded-full border border-[var(--ink)]/25" />
+                ) : (
+                  <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--forest)] text-xs font-bold text-[var(--cream)]">
+                    {userShortName.slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold">{session?.user?.name ?? "Google user"}</p>
+                  {session?.user?.email && (
+                    <p className="truncate text-[10px] text-[var(--ink-soft)]">{session.user.email}</p>
+                  )}
+                </div>
+              </div>
+              {cloudSyncNote && <p className="text-[11px] font-semibold text-[var(--forest)]">{cloudSyncNote}</p>}
+              {authError && <p className="text-[11px] font-semibold text-[var(--terracotta)]">{authError}</p>}
+              <button
+                type="button"
+                className={`${menuRow} justify-center font-semibold`}
+                disabled={authBusy}
+                onClick={() => void handleGoogleSignOut()}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <LogOut className="h-3.5 w-3.5" strokeWidth={2.25} />
+                  {authBusy ? "Signing out…" : "Sign out"}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        className={`${chipBase} bg-[var(--forest)] font-semibold text-[var(--cream)] disabled:opacity-50`}
+        disabled={authBusy || !googleConfigured || authStatus === "loading"}
+        title={
+          !googleConfigured
+            ? "Google sign-in is currently unavailable"
+            : "Sign in with Google to save your farm across devices"
+        }
+        onClick={() => void handleGoogleSignIn()}
+      >
+        <LogIn className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+        <span className={compact ? "max-[380px]:sr-only" : undefined}>
+          {authBusy ? "Signing in…" : "Sign in"}
+        </span>
+      </button>
+    );
+  };
+
   if (layout.isMobile) {
     const menuNeedsLook = !isVisiting && (feedLow || beat?.kind === "unpaid" || beat?.kind === "payday");
     const hasStatusStrip = enclosureUrgent || activeEvent || fairWeek || transitLive || beat !== null;
@@ -983,6 +1135,7 @@ export function TopBar({
             {seasonControl}
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-1">
+            {accountControl(true)}
             {journalButton(true)}
             {!isVisiting && (
               <button
@@ -1266,7 +1419,8 @@ export function TopBar({
 
         {divider}
 
-        {/* Utilities */}
+        {/* Utilities & Account */}
+        {accountControl(false)}
         <button
           type="button"
           className={musicChip}

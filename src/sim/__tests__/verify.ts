@@ -6830,6 +6830,71 @@ test("crew respects a reserved basket workshop and resumes hauling after switchi
   assert.equal(step(T0 + 8001000), "pickup_workshop_input");
 });
 
+test("pond fish: harvest plan queues on mature water tiles & sell_pond_fish sells directly", () => {
+  const s = createInitialFarmState(T0);
+  const pond = s.tiles.find((t) => t.ground === "water" && s.unlockedParcels.includes(t.parcelId))!;
+  pond.fish = { species: "carp", growth: 0.4, stockedAt: T0, fedBoost: 0, variantSeed: 0.5 };
+  // Immature fish cannot be queued for netting yet.
+  const immPlan = act(s, { type: "add_plans", plans: [{ kind: "harvest", x: pond.x, z: pond.z }] });
+  assert.equal(immPlan.ok, false);
+  // Immature fish can still be sold directly (below fry cost at 0%, prorated at 40%).
+  const beforeYoung = s.coins;
+  const youngRes = act(s, { type: "sell_pond_fish", x: pond.x, z: pond.z });
+  assert.ok(youngRes.ok, youngRes.message);
+  assert.equal(pond.fish, null);
+  assert.ok(s.coins > beforeYoung);
+  assert.ok((youngRes.coinsDelta ?? 0) < FISH_CATALOG.carp.sellPrice);
+
+  // Mature fish can be queued via add_plans OR sold directly for full market price.
+  pond.fish = { species: "koi", growth: 1, stockedAt: T0, fedBoost: 0, variantSeed: 0.5 };
+  const matPlan = act(s, { type: "add_plans", plans: [{ kind: "harvest", x: pond.x, z: pond.z }] });
+  assert.ok(matPlan.ok, matPlan.message);
+  assert.ok(s.plans.some((p) => p.kind === "harvest" && p.x === pond.x && p.z === pond.z));
+
+  const beforeMat = s.coins;
+  const matRes = act(s, { type: "sell_pond_fish", x: pond.x, z: pond.z });
+  assert.ok(matRes.ok, matRes.message);
+  assert.equal(pond.fish, null);
+  assert.equal(s.coins - beforeMat, matRes.coinsDelta);
+  assert.ok((matRes.coinsDelta ?? 0) >= Math.round(FISH_CATALOG.koi.sellPrice * 0.78));
+});
+
+test("move_warehouse: relocates 2x2 Warehouse, allows 1-tile nudge, preserves stock, rejects blocked spots", () => {
+  const s = createInitialFarmState(T0);
+  s.inventory.harvest.turnip = 7;
+  s.inventory.feed = 12;
+  const orig = s.tiles.find((t) => t.structure?.type === "warehouse" && !t.structure.isPart)!;
+  assert.equal(orig.x, engine.STARTER_WAREHOUSE.x);
+  assert.equal(orig.z, engine.STARTER_WAREHOUSE.z);
+
+  // Reject moving onto the farmhouse (blocked).
+  const barn = s.tiles.find((t) => t.structure?.type === "barn" && !t.structure.isPart)!;
+  assert.equal(engine.canMoveWarehouseTo(s, barn.x, barn.z), false);
+  const blocked = act(s, { type: "move_warehouse", toX: barn.x, toZ: barn.z });
+  assert.equal(blocked.ok, false);
+  assert.equal(getTile(s, orig.x, orig.z)?.structure?.type, "warehouse", "failed move leaves original intact");
+
+  // Clear a spot overlapping the old warehouse by 1 tile to test nudging.
+  const nudgeX = orig.x - 1;
+  const nudgeZ = orig.z;
+  for (let dz = 0; dz < 2; dz++) {
+    const t = getTile(s, nudgeX, nudgeZ + dz)!;
+    t.structure = null;
+    t.crop = null;
+    t.ground = "grass";
+  }
+  assert.equal(engine.canMoveWarehouseTo(s, nudgeX, nudgeZ), true);
+  const moved = act(s, { type: "move_warehouse", toX: nudgeX, toZ: nudgeZ });
+  assert.ok(moved.ok, moved.message);
+  assert.equal(getTile(s, nudgeX, nudgeZ)?.structure?.type, "warehouse");
+  assert.equal(getTile(s, nudgeX, nudgeZ)?.structure?.isPart, undefined);
+  assert.equal(getTile(s, nudgeX + 1, nudgeZ + 1)?.structure?.type, "warehouse");
+  assert.equal(getTile(s, nudgeX + 1, nudgeZ + 1)?.structure?.isPart, true);
+  assert.equal(getTile(s, orig.x + 1, orig.z)?.structure, null, "old east column cleared");
+  assert.equal(s.inventory.harvest.turnip, 7, "stored harvest preserved");
+  assert.equal(s.inventory.feed, 12, "stored feed preserved");
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} check(s) failed (${passed} passed):\n  - ${failures.join("\n  - ")}\n`);
   process.exit(1);
