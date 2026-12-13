@@ -25,7 +25,7 @@ import type {
 } from "@/lib/types";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Ship, Sparkles, Star, TrainFront, Truck, Wheat, X, type LucideIcon } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 export interface JournalModalProps {
   open: boolean;
@@ -38,34 +38,33 @@ export interface JournalModalProps {
 type JournalTab = "orders" | "wishes" | "scrapbook" | "fair";
 
 const TABS: Array<{ id: JournalTab; label: string; short: string; icon: LucideIcon }> = [
-  { id: "orders", label: "Orders & Merchant", short: "Orders", icon: ClipboardList },
+  { id: "orders", label: "Village Orders", short: "Orders", icon: ClipboardList },
   { id: "wishes", label: "Pinned Wishes", short: "Wishes", icon: Star },
   { id: "scrapbook", label: "Pocket Scrapbook", short: "Scrapbook", icon: BookOpen },
   { id: "fair", label: "County Fair", short: "Fair", icon: Wheat },
 ];
 
 const ctaBase =
-  "ink-btn touch-target inline-flex w-full items-center justify-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto";
+  "ink-btn touch-target inline-flex min-h-11 w-full items-center justify-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto";
 
-function ProgressBar({ pct, tone = "wheat" }: { pct: number; tone?: "wheat" | "forest" }) {
+function ProgressBar({ pct, label, tone = "wheat" }: { pct: number; label: string; tone?: "wheat" | "forest" }) {
   const clamped = Math.max(0, Math.min(100, pct));
   return (
     <div
       className="h-2 overflow-hidden rounded-full border border-[var(--ink)]/20 bg-[var(--parchment-deep)]"
       role="progressbar"
+      aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(clamped)}
     >
       <div
-        className={`h-full rounded-full transition-[width] duration-300 ${tone === "forest" ? "bg-[var(--forest-soft)]" : "bg-[var(--wheat)]"}`}
+        className={`h-full rounded-full motion-safe:transition-[width] motion-safe:duration-300 ${tone === "forest" ? "bg-[var(--forest-soft)]" : "bg-[var(--wheat)]"}`}
         style={{ width: `${clamped}%` }}
       />
     </div>
   );
 }
-
-const BASKET_WASH = ["#f6e2cf", "#e7f0df", "#f8efd0"];
 
 function formatRemain(ms: number): string {
   if (ms <= 0) return "Leaving now";
@@ -124,14 +123,13 @@ function TransitCard({
   ];
 
   return (
-    <article className="ink-card animate-pop-in rounded-2xl border-2! border-[#6FAAA0]! bg-[#f3f7f4]! p-3 sm:p-4">
+    <article className="ink-card rounded-2xl p-3 sm:p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="inline-flex items-center gap-1 text-[10px] uppercase tracking-[0.16em] text-[#3d6b64]">
+          <h3 className="font-serif-cozy flex items-center gap-1.5 text-lg leading-tight">
             <Ship className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
-            Barge & Steam Train Transit
-          </p>
-          <h3 className="font-serif-cozy pt-0.5 text-lg leading-tight">Bulk cargo from the valley</h3>
+            Barge &amp; steam train
+          </h3>
         </div>
         <span className="ink-pill rounded-full bg-[var(--cream)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums">
           {transit?.completedCount ?? 0} shipped
@@ -145,7 +143,7 @@ function TransitCard({
           const arriving = order?.kind === kind;
           const Icon = kind === "train" ? TrainFront : Ship;
           let status = `Requires ${PARCEL_CATALOG[spec.parcel].name}`;
-          if (unlocked && !restored) status = `Ready to restore · ${spec.cost}c`;
+          if (unlocked && !restored) status = `Restore for ${spec.cost}c`;
           else if (restored && arriving && order) status = `Alongside · ${formatRemain(order.departsAt - now)}`;
           else if (restored && transit && transit.nextArrivalAt > now) status = `Next arrival · ${formatRemain(transit.nextArrivalAt - now)}`;
           else if (restored) status = kind === "train" ? "Siding open" : "Wharf open";
@@ -156,7 +154,7 @@ function TransitCard({
                 {spec.name}
               </p>
               <p className="pt-0.5 text-[10px] text-[var(--ink-soft)]">
-                {spec.cost}c · {status}
+                {status}
               </p>
               {unlocked && !restored && (
                 <button
@@ -239,152 +237,90 @@ function OrdersTab({
   onAction: (action: PlayerAction) => void;
 }) {
   const now = Date.now();
-  const cart = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
   const orders = state.villageOrders ?? [];
-  const owned = cart ? (state.inventory.harvest[cart.requestItem] ?? 0) : 0;
-  const rewards: string[] = [];
-  if (cart) {
-    rewards.push(`${cart.rewardCoins} coins`);
-    if (cart.rewardSeed && (cart.rewardSeedQty ?? 0) > 0) {
-      rewards.push(`${cart.rewardSeedQty} ${CROP_CATALOG[cart.rewardSeed].name} seeds`);
-    }
-    if ((cart.rewardFeed ?? 0) > 0) rewards.push(`${cart.rewardFeed} feed`);
-  }
-
-  const cartPct = cart ? (Math.min(owned, cart.requestQty) / Math.max(1, cart.requestQty)) * 100 : 0;
-  const cartReady = cart ? owned >= cart.requestQty : false;
 
   return (
-    <div className="flex flex-col gap-3">
-      <TransitCard state={state} isVisiting={isVisiting} onAction={onAction} />
-      {cart && (
-        <article className="ink-card animate-pop-in relative overflow-hidden rounded-2xl border-2! border-[var(--ink)]! bg-[#f6e2cf]! p-3 sm:p-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="inline-flex items-center gap-1 text-[10px] uppercase tracking-[0.16em] text-[#8a4638]">
-                <Truck className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
-                Traveling Merchant at the Gate
-              </p>
-              <h3 className="font-serif-cozy pt-0.5 text-lg leading-tight">{cart.traderName}</h3>
-            </div>
-            <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums">
-              <Clock className="h-3 w-3" strokeWidth={2.25} aria-hidden />
-              {formatRemain(cart.departsAt - now)}
-            </span>
-          </div>
-          <div className="mt-2.5 flex items-center gap-2.5">
-            <HarvestThumb id={cart.requestItem} alt={HARVEST_ITEMS[cart.requestItem]?.name ?? "Goods"} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-baseline justify-between gap-2 text-sm">
-                <span className="truncate">Wants {HARVEST_ITEMS[cart.requestItem]?.name ?? "Goods"}</span>
-                <span className={`tabular-nums font-semibold ${cartReady ? "text-[var(--forest)]" : ""}`}>
-                  {owned}/{cart.requestQty}
-                </span>
-              </div>
-              <div className="mt-1">
-                <ProgressBar pct={cartPct} tone={cartReady ? "forest" : "wheat"} />
-              </div>
-            </div>
-          </div>
-          <div className="mt-2 flex flex-wrap gap-1">
-            {rewards.map((reward) => (
-              <span
-                key={reward}
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] tabular-nums"
-              >
-                <Gift className="h-3 w-3" strokeWidth={2.25} aria-hidden />
-                {reward}
-              </span>
-            ))}
-          </div>
-          {cart.tradeQueued && <p className="mt-2 text-[11px] font-semibold text-[var(--forest)]">A farmhand is packing this trade.</p>}
-          <button
-            type="button"
-            className={`${ctaBase} mt-3 bg-[var(--wheat)]`}
-            disabled={isVisiting || cart.tradeQueued || owned < cart.requestQty}
-            onClick={() => onAction({ type: "queue_merchant_trade" })}
-          >
-            <Truck className="h-4 w-4" strokeWidth={2.25} aria-hidden />
-            Send Farmer to Trade
-          </button>
-        </article>
-      )}
-
-      <h3 className="font-serif-cozy pt-1 text-base">Village Orders</h3>
-      {orders.length === 0 ? (
-        <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
-          The village slate is quiet. New baskets will be chalked in soon.
-        </p>
-      ) : (
-        <ul className="grid grid-cols-1 gap-2.5">
-          {orders.map((order, index) => {
-            const ready = orderCanDeliver(state, order, now);
-            const expired = !order.completed && order.expiresAt <= now;
-            return (
-              <li
-                key={order.id}
-                className={`ink-card animate-pop-in rounded-2xl p-3 ${ready ? "ring-2 ring-[var(--forest-soft)]/60" : ""} ${
-                  expired || order.completed ? "opacity-70" : ""
-                }`}
-                style={{ background: BASKET_WASH[index % BASKET_WASH.length] }}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h3 className="font-serif-cozy text-base leading-tight">{order.title}</h3>
-                    <p className="text-[11px] text-[var(--ink-soft)]">for {order.requester}</p>
+    <div className="space-y-5">
+      <section className="space-y-2.5">
+        <h3 className="font-serif-cozy text-lg leading-tight">Village orders</h3>
+        {orders.length === 0 ? (
+          <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+            The slate is clear. Harvest one ripe bed and the village will chalk a basket.
+          </p>
+        ) : (
+          <ul className="grid grid-cols-1 gap-2.5">
+            {orders.map((order) => {
+              const ready = orderCanDeliver(state, order, now);
+              const expired = !order.completed && order.expiresAt <= now;
+              return (
+                <li
+                  key={order.id}
+                  className={`ink-card rounded-2xl p-3 ${ready ? "border-[var(--forest)]!" : ""} ${
+                    expired || order.completed ? "bg-[var(--parchment-warm)]!" : ""
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-serif-cozy text-base leading-tight">{order.title}</h4>
+                      <p className="mt-0.5 text-xs text-[var(--ink-soft)]">For {order.requester}</p>
+                    </div>
+                    <span className="shrink-0 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[10px] tabular-nums text-[var(--ink-soft)]">
+                      {expired ? "Expired" : order.completed ? "Delivered" : formatRemain(order.expiresAt - now)}
+                    </span>
                   </div>
-                  <span className="shrink-0 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[10px] tabular-nums text-[var(--ink-soft)]">
-                    {expired ? "Expired" : order.completed ? "Delivered" : formatRemain(order.expiresAt - now)}
-                  </span>
-                </div>
-                <ul className="mt-2 flex flex-wrap gap-1.5">
-                  {order.items.map((item) => {
-                    const have = state.inventory.harvest[item.itemId] ?? 0;
-                    const name = HARVEST_ITEMS[item.itemId]?.name ?? "Goods";
-                    const enough = have >= item.qty;
-                    return (
-                      <li
-                        key={`${order.id}-${item.itemId}`}
-                        className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-xs ${
-                          enough
-                            ? "border-[var(--forest)] bg-[var(--forest)] text-[var(--cream)]"
-                            : "border-[var(--ink)]/25 bg-[var(--cream)] text-[var(--ink)]"
-                        }`}
+                  <ul className="mt-2 flex flex-wrap gap-1.5">
+                    {order.items.map((item) => {
+                      const have = state.inventory.harvest[item.itemId] ?? 0;
+                      const name = HARVEST_ITEMS[item.itemId]?.name ?? "Goods";
+                      const enough = have >= item.qty;
+                      return (
+                        <li
+                          key={`${order.id}-${item.itemId}`}
+                          className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-xs ${
+                            enough
+                              ? "border-[var(--forest)] bg-[var(--forest)] text-[var(--cream)]"
+                              : "border-[var(--ink)]/25 bg-[var(--cream)] text-[var(--ink)]"
+                          }`}
+                        >
+                          <HarvestThumb id={item.itemId} alt="" size={20} />
+                          <span>{name}</span>
+                          <span className="tabular-nums font-semibold">
+                            {have}/{item.qty}
+                          </span>
+                          {enough && <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden />}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-wrap gap-1">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
+                        <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                        {order.rewardCoins} coins
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
+                        {order.rewardReputation} ★
+                      </span>
+                    </div>
+                    {!order.completed && !expired && (
+                      <button
+                        type="button"
+                        className={`${ctaBase} bg-[var(--forest)] text-[var(--cream)]`}
+                        disabled={isVisiting || !ready}
+                        onClick={() => onAction({ type: "complete_village_order", orderId: order.id })}
                       >
-                        <HarvestThumb id={item.itemId} alt={name} size={20} />
-                        <span>{name}</span>
-                        <span className="tabular-nums font-semibold">
-                          {have}/{item.qty}
-                        </span>
-                        {enough && <Check className="h-3 w-3" strokeWidth={2.75} aria-hidden />}
-                      </li>
-                    );
-                  })}
-                </ul>
-                <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex flex-wrap gap-1">
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
-                      <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
-                      {order.rewardCoins} coins
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--cream)] px-2 py-0.5 text-[11px] font-semibold tabular-nums">
-                      {order.rewardReputation} ★
-                    </span>
+                        {ready ? "Deliver basket" : "Waiting for goods"}
+                      </button>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className={`${ctaBase} bg-[var(--forest)] text-[var(--cream)]`}
-                    disabled={isVisiting || !ready}
-                    onClick={() => onAction({ type: "complete_village_order", orderId: order.id })}
-                  >
-                    Deliver Basket
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <TransitCard state={state} isVisiting={isVisiting} onAction={onAction} />
     </div>
   );
 }
@@ -401,8 +337,8 @@ function WishesTab({
   const wishes = state.wishes ?? [];
   if (wishes.length === 0) {
     return (
-      <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
-        The farmhouse slate is blank. Wishes will be chalked here.
+      <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+        No wish chalked yet. Water a dry bed and the farmhouse slate will fill in.
       </p>
     );
   }
@@ -429,14 +365,14 @@ function WishRow({
   const claimable = wish.completed && !wish.claimed;
   return (
     <li
-      className={`ink-card animate-pop-in rounded-2xl p-3 ${
-        claimable ? "border-2! border-[var(--wheat)]! bg-[#fff4d6]!" : wish.pinned ? "bg-[#f7f0df]!" : ""
+      className={`ink-card rounded-2xl p-3 ${
+        claimable ? "border-[var(--wheat)]! bg-[var(--wheat-soft)]/45!" : wish.pinned ? "bg-[var(--cream)]!" : ""
       }`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="font-serif-cozy text-base leading-tight">{wish.title}</h3>
-          <p className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{wish.description}</p>
+          <p className="pt-1 text-xs leading-snug text-[var(--ink-soft)]">{wish.description}</p>
         </div>
         <button
           type="button"
@@ -451,8 +387,8 @@ function WishRow({
           {wish.pinned ? "Pinned" : "Pin"}
         </button>
       </div>
-      <div className="mt-2.5">
-        <div className="flex items-center justify-between gap-2 pb-1 text-[11px] text-[var(--ink-soft)]">
+      <div className="mt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 text-xs text-[var(--ink-soft)]">
           <span className="tabular-nums">
             {Math.min(wish.progress, wish.target)}/{wish.target}
             {wish.movedBy ? ` · moved by ${wish.movedBy}` : ""}
@@ -462,12 +398,12 @@ function WishRow({
             {wish.rewardCoins} coins
           </span>
         </div>
-        <ProgressBar pct={pct} tone={wish.completed ? "forest" : "wheat"} />
+        <ProgressBar pct={pct} label={`${wish.title} progress`} tone={wish.completed ? "forest" : "wheat"} />
       </div>
       {claimable && (
         <button
           type="button"
-          className={`${ctaBase} mt-3 bg-[var(--wheat)] shadow-[0_0_0_3px_rgba(230,168,58,0.25)]`}
+          className={`${ctaBase} mt-3 bg-[var(--wheat)]`}
           disabled={isVisiting}
           onClick={() => onAction({ type: "claim_wish", wishId: wish.id })}
         >
@@ -498,24 +434,29 @@ function CultivarScrapbook({ state }: { state: FarmState }) {
   const found = new Set(state.discoveredCultivars ?? []);
   const discovered = CULTIVAR_IDS.filter((id) => found.has(id)).length;
   return (
-    <section className="ink-card rounded-2xl bg-[#fff8e8]! p-3">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Rare Cultivars Discovered</p>
-        <span className="rounded-full border border-[#c5963a] bg-[#f3d48a] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
-          {discovered}/{CULTIVAR_IDS.length}
+    <section className="space-y-2.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-serif-cozy text-lg leading-tight">Rare cultivars</h3>
+        <span className="text-xs font-semibold tabular-nums text-[var(--ink-soft)]">
+          {discovered}/{CULTIVAR_IDS.length} discovered
         </span>
       </div>
-      <ul className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+      {discovered === 0 && (
+        <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+          Plant a bed beside a bloom. A rare cultivar may cross when that crop ripens.
+        </p>
+      )}
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {CULTIVAR_IDS.map((id) => {
           const cultivar = CULTIVAR_CATALOG[id];
           const open = found.has(id);
           return open ? (
             <li
               key={id}
-              className="rounded-2xl border-2 border-[#c5963a] bg-[#fff8e8] p-2.5 text-[#6a4a12] shadow-[0_0_16px_rgba(243,212,138,0.85)]"
+              className="ink-card rounded-2xl border-[var(--wheat)]! p-2.5"
             >
-              <p className="font-serif-cozy text-sm font-semibold leading-tight">✦ {cultivar.name}</p>
-              <p className="pt-0.5 text-[11px] leading-snug">
+              <h4 className="font-serif-cozy text-sm font-semibold leading-tight">{cultivar.name}</h4>
+              <p className="pt-1 text-xs leading-snug text-[var(--ink-soft)]">
                 Grown from {CROP_CATALOG[cultivar.parentCrop].name}
               </p>
             </li>
@@ -524,8 +465,8 @@ function CultivarScrapbook({ state }: { state: FarmState }) {
               key={id}
               className="rounded-2xl border-2 border-dashed border-[var(--ink)]/25 bg-[var(--parchment-deep)]/50 p-2.5 text-[var(--ink-soft)]"
             >
-              <p className="text-sm opacity-75">{cultivar.name}</p>
-              <p className="pt-0.5 text-[11px] italic leading-snug">{cultivar.description}</p>
+              <h4 className="font-serif-cozy text-sm font-semibold leading-tight">{cultivar.name}</h4>
+              <p className="pt-1 text-xs leading-snug">{cultivar.description}</p>
             </li>
           );
         })}
@@ -538,23 +479,25 @@ function ScrapbookTab({ state }: { state: FarmState }) {
   const pages = scrapbookPages(state);
   const unlocked = pages.filter((entry) => entry.unlockedAt != null);
   return (
-    <div className="flex flex-col gap-3">
+    <div className="space-y-5">
       <CultivarScrapbook state={state} />
-      <div className="ink-card rounded-2xl bg-[#f8efd0]! p-3">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-[10px] uppercase tracking-[0.16em] text-[#8a6230]">Cozy passive bonuses</p>
-          <span className="rounded-full border border-[#c5963a] bg-[#fff8e8] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#6a4a12]">
-            {unlocked.length}/{pages.length} keepsakes
+      <section className="space-y-2.5 border-t border-[var(--ink)]/20 pt-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="font-serif-cozy text-lg leading-tight">Keepsakes &amp; field sketches</h3>
+          <span className="text-xs font-semibold tabular-nums text-[var(--ink-soft)]">
+            {unlocked.length}/{pages.length} unlocked
           </span>
         </div>
         {unlocked.length === 0 ? (
-          <p className="pt-1 text-sm text-[var(--ink-soft)]">No keepsakes open yet. The meadow is still keeping its secrets.</p>
+          <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+            Your pocket is empty. Complete village orders and farm milestones to unlock keepsakes.
+          </p>
         ) : (
-          <ul className="mt-2 flex flex-wrap gap-1.5">
+          <ul className="flex flex-wrap gap-1.5" aria-label="Active keepsake bonuses">
             {unlocked.map((entry) => (
               <li
                 key={entry.id}
-                className="inline-flex items-center gap-1 rounded-full border border-[#c5963a] bg-[#f3d48a] px-2.5 py-0.5 text-[11px] font-semibold text-[#6a4a12]"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--wheat-soft)] px-2.5 py-0.5 text-[11px] font-semibold"
               >
                 <Sparkles className="h-3 w-3" strokeWidth={2.25} aria-hidden />
                 {entry.passiveLabel}
@@ -562,50 +505,46 @@ function ScrapbookTab({ state }: { state: FarmState }) {
             ))}
           </ul>
         )}
-      </div>
-      <p className="px-1 text-[10px] uppercase tracking-[0.16em] text-[var(--ink-soft)]">Keepsakes & wildlife field sketches</p>
-      <p className="px-1 text-[11px] leading-snug text-[var(--ink-soft)]">
-        New meadow goods — black truffles, goat milk, large goose eggs — can settle into these pages too.
-      </p>
-      <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {pages.map((entry) => {
-          const open = entry.unlockedAt != null;
-          return open ? (
-            <li
-              key={entry.id}
-              className="ink-card animate-pop-in flex gap-2.5 rounded-2xl border-[#c5963a]! bg-[#fff8e8]! p-3 text-[#6a4a12]"
-            >
-              <span
-                className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] shadow-[0_2px_0_rgba(73,51,43,0.25)]"
-                aria-hidden
+        <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {[...unlocked, ...pages.filter((entry) => entry.unlockedAt == null)].map((entry) => {
+            const open = entry.unlockedAt != null;
+            return open ? (
+              <li
+                key={entry.id}
+                className="ink-card flex gap-2.5 rounded-2xl border-[var(--wheat)]! p-3"
               >
-                <Sparkles className="h-4 w-4 text-[var(--ink)]" strokeWidth={2.25} />
-              </span>
-              <span className="min-w-0">
-                <p className="font-serif-cozy text-sm font-semibold leading-tight">{entry.title}</p>
-                <p className="pt-0.5 text-[11px] leading-snug">{entry.description}</p>
-                <span className="mt-1.5 inline-flex rounded-full bg-[#f3d48a] px-2 py-0.5 text-[10px] font-semibold">{entry.passiveLabel}</span>
-              </span>
-            </li>
-          ) : (
-            <li
-              key={entry.id}
-              className="flex gap-2.5 rounded-2xl border-2 border-dashed border-[var(--ink)]/25 bg-[var(--parchment-deep)]/50 p-3 text-[var(--ink-soft)]"
-            >
-              <span
-                className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-dashed border-[var(--ink)]/40 bg-[var(--parchment)]"
-                aria-hidden
+                <span
+                  className="flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--ink)]/25 bg-[var(--wheat-soft)]"
+                  aria-hidden
+                >
+                  <Sparkles className="h-4 w-4 text-[var(--ink)]" strokeWidth={2.25} />
+                </span>
+                <div className="min-w-0">
+                  <h4 className="font-serif-cozy text-sm font-semibold leading-tight">{entry.title}</h4>
+                  <p className="pt-1 text-xs leading-snug text-[var(--ink-soft)]">{entry.description}</p>
+                  <p className="pt-1 text-xs font-semibold">{entry.passiveLabel}</p>
+                </div>
+              </li>
+            ) : (
+              <li
+                key={entry.id}
+                className="flex gap-2.5 rounded-2xl border-2 border-dashed border-[var(--ink)]/25 bg-[var(--parchment-deep)]/50 p-3 text-[var(--ink-soft)]"
               >
-                <Lock className="h-4 w-4 opacity-60" strokeWidth={2.25} />
-              </span>
-              <span className="min-w-0">
-                <p className="text-sm opacity-75">Locked keepsake</p>
-                <p className="pt-0.5 text-[11px] italic leading-snug">{entry.description}</p>
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+                <span
+                  className="flex size-8 shrink-0 items-center justify-center rounded-full border border-dashed border-[var(--ink)]/40 bg-[var(--parchment)]"
+                  aria-hidden
+                >
+                  <Lock className="h-4 w-4 opacity-60" strokeWidth={2.25} />
+                </span>
+                <div className="min-w-0">
+                  <h4 className="font-serif-cozy text-sm font-semibold leading-tight">Locked keepsake</h4>
+                  <p className="pt-1 text-xs leading-snug">{entry.description}</p>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
     </div>
   );
 }
@@ -677,11 +616,11 @@ function CountyFairTab({
   });
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="space-y-5">
       <section
         className={`ink-card flex flex-col gap-2 rounded-2xl p-3 ${fairDay ? "bg-[var(--wheat)]!" : ""}`}
       >
-        <p className="font-serif-cozy text-base font-semibold">{fairDay ? "County Fair Day!" : "Fair Countdown"}</p>
+        <h3 className="font-serif-cozy text-lg leading-tight">{fairDay ? "County fair day" : "Fair countdown"}</h3>
         <p className="text-xs">
           Day <span className="tabular-nums">{day}</span> of 4
           {fairDay ? " · The grounds are open" : " · Pin a showcase, then hold the fair"}
@@ -702,12 +641,12 @@ function CountyFairTab({
       </section>
 
       <section className="flex flex-col gap-2">
-        <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+        <h3 className="font-serif-cozy text-lg leading-tight">
           Showcase Entries <span className="tabular-nums">({entries.length}/3)</span>
-        </p>
+        </h3>
         {entries.length === 0 ? (
-          <p className="text-xs text-[var(--ink-soft)]">
-            Pin up to three warehouse goods or happy animals — truffles, goat milk, and the horse included.
+          <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+            Nothing pinned. Pin one warehouse good below and the ribbon table opens.
           </p>
         ) : (
           <ul className="flex flex-col gap-1.5">
@@ -715,7 +654,7 @@ function CountyFairTab({
               <li key={entry.id} className="ink-card flex items-center justify-between gap-2 rounded-2xl px-3 py-2">
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-semibold">{entry.label}</span>
-                  <span className="text-[11px] text-[var(--ink-soft)]">{entry.kind === "animal" ? "Happy animal" : "Warehouse goods"}</span>
+                    <span className="text-xs text-[var(--ink-soft)]">{entry.kind === "animal" ? "Happy animal" : "Warehouse goods"}</span>
                 </span>
                 <button
                   type="button"
@@ -760,9 +699,11 @@ function CountyFairTab({
       </section>
 
       <section className="flex flex-col gap-2">
-        <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Ribbon Wall</p>
+        <h3 className="font-serif-cozy text-lg leading-tight">Ribbon wall</h3>
         {ribbons.length === 0 && bonuses.length === 0 ? (
-          <p className="text-xs text-[var(--ink-soft)]">Blue, red, and white ribbons will hang here.</p>
+          <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 bg-[var(--parchment-deep)]/50 px-3 py-3 text-sm leading-snug text-[var(--ink)]">
+            No ribbons yet. Hold the fair with one pinned entry and the first one hangs here.
+          </p>
         ) : (
           <ul className="flex flex-col gap-1.5">
             {ribbons.map((ribbon) => (
@@ -797,14 +738,14 @@ function CountyFairTab({
       </section>
 
       <section className="ink-card flex flex-col gap-2.5 rounded-2xl p-3">
-        <p className="font-serif-cozy text-base font-semibold">Homestead & Village Growth</p>
+        <h3 className="font-serif-cozy text-lg leading-tight">Homestead &amp; village growth</h3>
         <div>
           <p className="text-xs font-semibold">{house?.name ?? "Timber Cottage"}</p>
           <p className="text-[11px] text-[var(--ink-soft)]">
             {nextHouse ? `Next: ${nextHouse.name} · ${nextHouse.requirement}` : "The farmhouse has reached its storybook peak."}
           </p>
           <div className="mt-1.5">
-            <ProgressBar pct={housePct} tone="wheat" />
+            <ProgressBar pct={housePct} label="Farmhouse growth" tone="wheat" />
           </div>
         </div>
         <div>
@@ -813,7 +754,7 @@ function CountyFairTab({
             {nextVillage ? `Next: ${nextVillage.name} · ${nextVillage.requirement}` : "The village is a bustling fair town."}
           </p>
           <div className="mt-1.5">
-            <ProgressBar pct={townPct} tone="forest" />
+            <ProgressBar pct={townPct} label="Village growth" tone="forest" />
           </div>
         </div>
       </section>
@@ -823,6 +764,9 @@ function CountyFairTab({
 
 export function JournalModal({ open, state, isVisiting = false, onClose, onAction }: JournalModalProps) {
   const titleId = useId();
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const dragStartY = useRef<number | null>(null);
+  const panelId = `${titleId}-panel`;
   const [tab, setTab] = useState<JournalTab>("orders");
 
   useEffect(() => {
@@ -838,12 +782,10 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
 
   const now = Date.now();
   const readyOrders = (state.villageOrders ?? []).filter((order) => orderCanDeliver(state, order, now)).length;
-  const cart = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
-  const cartReady = cart && !cart.tradeQueued && (state.inventory.harvest[cart.requestItem] ?? 0) >= cart.requestQty ? 1 : 0;
   const claimableWishes = (state.wishes ?? []).filter((wish) => wish.completed && !wish.claimed).length;
   const unlockedKeepsakes = scrapbookPages(state).filter((entry) => entry.unlockedAt != null).length;
   const badges: Record<JournalTab, { value: number; alert: boolean }> = {
-    orders: { value: readyOrders + cartReady, alert: true },
+    orders: { value: readyOrders, alert: true },
     wishes: { value: claimableWishes, alert: true },
     scrapbook: { value: unlockedKeepsakes, alert: false },
     fair: { value: state.countyFair?.entries?.length ?? 0, alert: false },
@@ -851,42 +793,81 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[rgba(73,51,43,0.34)] p-0 sm:items-center sm:p-4"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[var(--ink)]/35 px-[max(var(--safe-left),var(--safe-right))] sm:items-center sm:px-[max(1rem,var(--safe-left),var(--safe-right))] sm:py-4"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
+        ref={sheetRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,46rem)] sm:rounded-3xl"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <div className="flex justify-center pt-2 sm:hidden" aria-hidden>
-          <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
+        <div className="flex shrink-0 justify-center sm:hidden" aria-hidden>
+          <span
+            className="flex h-5 w-20 touch-none items-center justify-center"
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return;
+              dragStartY.current = event.clientY;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId) || dragStartY.current === null) return;
+              const offset = Math.max(0, event.clientY - dragStartY.current);
+              sheetRef.current?.style.setProperty("translate", `0 ${offset}px`);
+            }}
+            onPointerUp={(event) => {
+              if (!event.isPrimary || dragStartY.current === null) return;
+              if (event.clientY - dragStartY.current >= 56) {
+                dragStartY.current = null;
+                onClose();
+              }
+            }}
+            onLostPointerCapture={() => {
+              dragStartY.current = null;
+              sheetRef.current?.style.removeProperty("translate");
+            }}
+          >
+            <span className="h-1 w-10 rounded-full bg-[var(--ink)]/30" />
+          </span>
         </div>
-        <header className="flex items-start justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
+        <header className="flex shrink-0 items-center justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
           <div className="min-w-0">
-            <p className="text-[10px] uppercase tracking-[0.18em] text-[#8a6230]">Farmhouse journal</p>
             <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
-              Hearth notes
+              Farm Journal
             </h2>
-            {isVisiting && <p className="pt-0.5 text-[11px] italic text-[var(--ink-soft)]">Reading a neighbor&apos;s journal — actions are paused.</p>}
+            {isVisiting && <p className="pt-1 text-xs text-[var(--ink-soft)]">Read-only while visiting a neighbor.</p>}
           </div>
           <button
             type="button"
-            className="ink-btn touch-target flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
+            className="ink-btn touch-target flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
             aria-label="Close journal"
             onClick={onClose}
           >
-            <X className="h-4.5 w-4.5" strokeWidth={2.5} />
+            <X className="size-[18px]" strokeWidth={2.5} aria-hidden />
           </button>
         </header>
         <div
-          className="no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--ink)]/15 px-4 pb-2.5 pt-1 sm:px-5"
+          className="grid shrink-0 grid-cols-4 gap-1.5 border-b border-[var(--ink)]/20 px-4 pb-3 pt-1 sm:px-5"
           role="tablist"
           aria-label="Journal sections"
+          onKeyDown={(event) => {
+            const index = TABS.findIndex((item) => item.id === tab);
+            let next: number;
+            switch (event.key) {
+              case "ArrowLeft": next = (index + TABS.length - 1) % TABS.length; break;
+              case "ArrowRight": next = (index + 1) % TABS.length; break;
+              case "Home": next = 0; break;
+              case "End": next = TABS.length - 1; break;
+              default: return;
+            }
+            event.preventDefault();
+            setTab(TABS[next].id);
+            event.currentTarget.querySelectorAll("button")[next]?.focus();
+          }}
         >
           {TABS.map((item) => {
             const active = tab === item.id;
@@ -897,36 +878,47 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
                 key={item.id}
                 type="button"
                 role="tab"
+                id={`${titleId}-${item.id}`}
                 aria-selected={active}
-                className={`ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${
-                  active ? "bg-[var(--ink)] text-[var(--parchment)]" : "bg-[var(--cream)]"
+                aria-controls={panelId}
+                tabIndex={active ? 0 : -1}
+                title={item.label}
+                className={`ink-btn touch-target flex min-h-11 min-w-0 flex-wrap items-center justify-center gap-x-1 rounded-xl px-0.5 py-1.5 text-xs font-semibold leading-tight ${
+                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => setTab(item.id)}
               >
-                <Icon className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+                <Icon className="hidden size-3.5 shrink-0 sm:block" strokeWidth={2.25} aria-hidden />
+                <span>{item.short}</span>
                 {item.id === "fair" && state.countyFair?.fairWeekActive && (
-                  <span className="relative h-2.5 w-2.5 shrink-0" aria-hidden>
-                    <span className="absolute inset-0 rounded-full bg-[var(--wheat)]" />
-                    <span className="absolute inset-[3px] rounded-full bg-[#3d6f9a]" />
+                  <span className="size-2 shrink-0 rounded-full bg-[var(--wheat)]">
+                    <span className="sr-only">Fair week active</span>
                   </span>
                 )}
-                <span className="sm:hidden">{item.short}</span>
-                <span className="hidden sm:inline">{item.label}</span>
                 {badge.value > 0 && (
                   <span
                     className={`rounded-full px-1.5 text-[10px] leading-4 tabular-nums ${
                       badge.alert ? "bg-[var(--terracotta)] text-[var(--cream)]" : active ? "bg-[var(--parchment)]/25" : "bg-[var(--wheat-soft)]"
                     }`}
-                    aria-label={badge.alert ? `${badge.value} ready` : `${badge.value} unlocked`}
                   >
-                    {badge.value}
+                    <span aria-hidden>{badge.value}</span>
+                    <span className="sr-only">
+                      {badge.value} {badge.alert ? "ready" : item.id === "fair" ? "entries" : "unlocked"}
+                    </span>
                   </span>
                 )}
               </button>
             );
           })}
         </div>
-        <div className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
+        <div
+          key={tab}
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={`${titleId}-${tab}`}
+          tabIndex={0}
+          className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--forest)] sm:px-5 sm:pb-5"
+        >
           {tab === "orders" && <OrdersTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "wishes" && <WishesTab state={state} isVisiting={isVisiting} onAction={onAction} />}
           {tab === "scrapbook" && <ScrapbookTab state={state} />}

@@ -1,13 +1,15 @@
 "use client";
 
-import { FARM_EVENTS_CATALOG, HEARTH_MEALS, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
+import { FARM_EVENTS_CATALOG, FISH_CATALOG, HEARTH_MEALS, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
 import type { FarmEventType, FarmState, ForecastDay, PlayerAction, SeasonLedgerState, VillageOrder, WeatherType } from "@/lib/types";
+import { farmerWageBreakdown } from "@/sim/progression";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import {
   BookOpen,
   CloudFog,
   CloudLightning,
   CloudRain,
+  Coffee,
   Coins,
   Flame,
   House,
@@ -27,6 +29,7 @@ import {
   Wind,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { startBuyMeACoffee } from "@/lib/buyCoffee";
 
 const TIME_PRESETS = [
   { label: "Morning", time: 0.32 },
@@ -62,7 +65,17 @@ const WORLD_EVENT_PEEKS: Array<{ id: FarmEventType; label: string }> = [
   { id: "harvest_bonfire", label: "Bonfire" },
   { id: "solstice_lanterns", label: "Lanterns" },
   { id: "double_rainbow", label: "Double Rainbow" },
+  { id: "pest_raid", label: "Pest Raid" },
+  { id: "fox_scare", label: "Fox Scare" },
+  { id: "crow_flock", label: "Crow Flock" },
 ];
+
+/** Short face for a live thrill. The longer effect stays on the tooltip. */
+const THRILL_FACE: Partial<Record<FarmEventType, string>> = {
+  pest_raid: "Pest raid — spray the beds",
+  fox_scare: "Fox at the fence — mind the pen",
+  crow_flock: "Crows overhead — shoo the grain",
+};
 
 const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
   rainbow_bloom: "Crops & pond fish grow +40% faster",
@@ -76,7 +89,68 @@ const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
   harvest_bonfire: "Artisan workshops simmer +25% faster",
   solstice_lanterns: "Gentle warmth shields every field from frost",
   double_rainbow: "Two arches over the valley — crops, fish & crew all glow",
+  pest_raid: "A thrilling swarm of aphids, slugs & beetles hits the beds",
+  fox_scare: "A sly fox prowls the fence — the herd may bolt",
+  crow_flock: "A noisy crow flock dives the grain and orchard",
 };
+
+export interface NextBeat {
+  kind: "unpaid" | "payday" | "fish";
+  label: string;
+  title: string;
+  /** World-space point to frame, when the beat lives on the meadow. */
+  focus?: { x: number; z: number };
+}
+
+/**
+ * One next beat, highest urgency first, so the bar never stacks a dashboard of chips.
+ * Unpaid crew wins, then a wage that is due, then a pond fish ready to net.
+ * Merchant phase and live thrills stay on their own existing controls.
+ */
+export function readNextBeat(state: FarmState, now = Date.now()): NextBeat | null {
+  const hired = state.farmers
+    .map((farmer) => ({ farmer, wage: farmerWageBreakdown(state, farmer).wage }))
+    .filter((row) => row.wage > 0);
+  const unpaid = hired.filter((row) => Math.max(0, Math.floor(row.farmer.missedPaydays ?? 0)) > 0);
+  if (unpaid.length > 0) {
+    const label = unpaid.length === 1 ? `${unpaid[0].farmer.name} unpaid` : `${unpaid.length} hands unpaid`;
+    return {
+      kind: "unpaid",
+      label,
+      title: "Wages were missed. Open the crew and keep coins ready before someone walks off.",
+    };
+  }
+  const due = hired.filter((row) => typeof row.farmer.nextPaydayAt === "number" && row.farmer.nextPaydayAt <= now);
+  if (due.length > 0) {
+    const coins = due.reduce((sum, row) => sum + row.wage, 0);
+    return {
+      kind: "payday",
+      label: due.length === 1 ? `Payday due · ${due[0].wage}c` : `Payday due · ${coins}c`,
+      title: "A wage is due. Open the crew so the purse can cover it.",
+    };
+  }
+  const unlocked = new Set(state.unlockedParcels);
+  let ripe = 0;
+  let focus: { x: number; z: number } | undefined;
+  let name = "Fish";
+  for (const tile of state.tiles) {
+    if (!tile.fish || tile.fish.growth < 0.999 || !unlocked.has(tile.parcelId)) continue;
+    ripe += 1;
+    if (!focus) {
+      focus = { x: tile.x + 0.5, z: tile.z + 0.5 };
+      name = FISH_CATALOG[tile.fish.species]?.name ?? "Fish";
+    }
+  }
+  if (ripe > 0 && focus) {
+    return {
+      kind: "fish",
+      label: ripe === 1 ? `${name} ready to net` : `${ripe} fish ready to net`,
+      title: "Center on a pond tile that is ready to net.",
+      focus,
+    };
+  }
+  return null;
+}
 
 function formatEventRemaining(ms: number): string {
   const total = Math.max(0, Math.ceil(ms / 1000));
@@ -86,6 +160,8 @@ function formatEventRemaining(ms: number): string {
 }
 
 export interface TopBarProps {
+  penWarning?: string;
+  onInspectPens?: () => void;
   state: FarmState;
   muted: boolean;
   isVisiting: boolean;
@@ -101,6 +177,9 @@ export interface TopBarProps {
   onOpenFarmers: () => void;
   onOpenFeed: () => void;
   onOpenJournal: () => void;
+  /** When true, show Buy Me a Coffee (Stripe configured). */
+  coffeeEnabled?: boolean;
+  onCoffeeNotice?: (message: string) => void;
 }
 
 function clockParts(timeOfDay: number): { name: string; clock: string } {
@@ -347,8 +426,19 @@ function clampPopover(anchor: DOMRect, preferredWidth: number, align: "start" | 
   return { left, top: anchor.bottom + 6, width };
 }
 
-const chip =
-  "ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]";
+/** Chip shape without a fill, so variants can set their own background without class conflicts. */
+const chipBase =
+  "ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ink)]";
+const chip = `${chipBase} bg-[var(--cream)]`;
+
+/** Fence-gap pulse, only when the player allows motion. */
+const alarmPulse = "motion-safe:animate-[fence-gap-pulse_1.6s_ease-out_infinite]";
+
+/** Tertiary, deliberately quiet control (e.g. the coffee tip): no ink border until hovered. */
+const quietBtn =
+  "touch-target inline-flex shrink-0 items-center justify-center gap-1 rounded-full border border-transparent px-1.5 py-1 text-[11px] text-[var(--ink-muted)] transition-colors hover:border-[var(--ink)]/25 hover:bg-[var(--cream)] hover:text-[var(--ink)] disabled:opacity-60 motion-reduce:transition-none";
+
+const sectionLabel = "px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]";
 
 export function TopBar({
   state,
@@ -361,17 +451,32 @@ export function TopBar({
   onOpenNeighbors,
   onCenterCamera,
   onFocusCoord,
+  penWarning,
+  onInspectPens,
   onReturnHome,
   onLeaveNote,
   onOpenFarmers,
   onOpenFeed,
   onOpenJournal,
+  coffeeEnabled = false,
+  onCoffeeNotice,
 }: TopBarProps) {
   const layout = useDeviceLayout();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(state.name);
   const [peekOpen, setPeekOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [coffeeBusy, setCoffeeBusy] = useState(false);
+
+  const buyCoffee = async () => {
+    if (coffeeBusy) return;
+    setCoffeeBusy(true);
+    const result = await startBuyMeACoffee();
+    if (!result.ok) {
+      onCoffeeNotice?.(result.error);
+      setCoffeeBusy(false);
+    }
+  };
   const [ledgerOpen, setLedgerOpen] = useState(false);
   const [peekPos, setPeekPos] = useState<PopoverPos | null>(null);
   const [menuPos, setMenuPos] = useState<PopoverPos | null>(null);
@@ -403,8 +508,8 @@ export function TopBar({
   const seasonDay = state.clock.dayInSeason ?? state.clock.dayCount;
   const reputation = state.reputation ?? 0;
   const journalAlert = journalNeedsAttention(state, now);
-  const merchant = state.merchantCart && !state.merchantCart.fulfilled ? state.merchantCart : null;
-  const enclosureUrgent = alarm || damaged > 0;
+  const beat = isVisiting ? null : readNextBeat(state, now);
+  const enclosureUrgent = alarm || damaged > 0 || !!penWarning;
   const fairWeek = state.countyFair?.fairWeekActive === true;
   const windLabel = state.clock.windDirection ?? "E";
   const hearthBuff = state.hearthKitchen?.activeBuff;
@@ -474,6 +579,7 @@ export function TopBar({
     }
     const spot = state.enclosure.openGaps[0] ?? state.enclosure.damagedFences[0];
     if (spot) onFocusCoord?.(spot.x + 0.5, spot.z + 0.5);
+    else onInspectPens?.();
   };
 
   let penLabel = "Open Meadow";
@@ -481,6 +587,7 @@ export function TopBar({
   else if (escaped > 0) penLabel = `${escaped} Escaped!`;
   else if (gaps > 0) penLabel = "Fence Gap";
   else if (damaged > 0) penLabel = "Damaged Fence";
+  else if (penWarning) penLabel = penWarning;
   else if (secure) penLabel = "Pens Secure";
 
   const penClass = enclosureUrgent
@@ -526,7 +633,7 @@ export function TopBar({
       aria-label={journalAlert ? "Farm Journal, needs attention" : "Farm Journal"}
     >
       <BookOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
-      <span className={compact ? "max-[380px]:sr-only" : undefined}>Journal</span>
+      <span className={compact ? "sr-only" : undefined}>Journal</span>
       {journalAlert && (
         <span
           className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border border-[var(--cream)] bg-[var(--terracotta)]"
@@ -550,13 +657,30 @@ export function TopBar({
           setLedgerOpen(false);
           setPeekOpen((open) => !open);
         }}
-        title="Peek at the time, weather, and world events"
+        title={`${seasonLabel} · Day ${seasonDay} · ${clock.name} ${clock.clock} · ${weatherWord(state.clock.weather)}`}
       >
         <WeatherGlyph weather={state.clock.weather} />
-        {layout.isMobile || layout.isCompact ? (
-          <span className="tabular-nums">
-            {seasonLabel.slice(0, 3)} {seasonDay}
-            <span className="ml-1 font-sans font-semibold tabular-nums tracking-normal">{weatherWord(state.clock.weather)}</span>
+        {layout.isMobile ? (
+          <span className="whitespace-nowrap">
+            <span className="tabular-nums">
+              {seasonLabel.slice(0, 3)} {seasonDay}
+            </span>
+            <span className="opacity-60" aria-hidden>
+              {" · "}
+            </span>
+            <span className="font-semibold">{clock.name}</span>
+            <span className="sr-only">, {weatherWord(state.clock.weather)}</span>
+          </span>
+        ) : layout.isCompact ? (
+          <span className="whitespace-nowrap">
+            <span className="tabular-nums">
+              {seasonLabel.slice(0, 3)} {seasonDay}
+            </span>
+            <span className="opacity-60" aria-hidden>
+              {" · "}
+            </span>
+            {clock.name}
+            <span className="ml-1 font-semibold">{weatherWord(state.clock.weather)}</span>
           </span>
         ) : (
           <>
@@ -635,7 +759,7 @@ export function TopBar({
                 <button
                   key={preset.id}
                   type="button"
-                  className={`${chip} px-2 py-0.5 text-[10px]`}
+                  className={`${chipBase} bg-[var(--cream)] px-2 py-0.5 text-[10px]`}
                   style={active ? { background: "var(--forest)", color: "var(--cream)" } : undefined}
                   onClick={() => onAction({ type: "trigger_event_debug", eventType: preset.id })}
                 >
@@ -649,24 +773,17 @@ export function TopBar({
               );
             })}
           </div>
-          <button
-            type="button"
-            className={`${chip} mt-2 w-full justify-center bg-[var(--wheat)]`}
-            onClick={() => onAction({ type: "spawn_merchant_debug" })}
-          >
-            Call Merchant Cart
-          </button>
           <div className="mt-1 flex gap-1">
             <button
               type="button"
-              className={`${chip} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
+              className={`${chipBase} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
               onClick={() => onAction({ type: "spawn_transit_debug", kind: "barge" })}
             >
               Call Barge
             </button>
             <button
               type="button"
-              className={`${chip} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
+              className={`${chipBase} flex-1 justify-center bg-[var(--wheat)] px-2 text-[10px]`}
               onClick={() => onAction({ type: "spawn_transit_debug", kind: "train" })}
             >
               Call Train
@@ -743,43 +860,123 @@ export function TopBar({
     </button>
   ) : null;
 
+  const thrillFace = activeEvent ? THRILL_FACE[activeEvent.type] : undefined;
   const eventPill = activeEvent ? (
-    <div className="ink-panel pointer-events-none inline-flex max-w-full shrink-0 items-center gap-2 rounded-full px-3 py-1 text-xs text-[var(--ink)]">
+    <div
+      className="ink-panel pointer-events-none inline-flex max-w-[16rem] shrink-0 items-center gap-2 rounded-full px-3 py-1 text-xs text-[var(--ink)]"
+      title={EVENT_PILL_EFFECT[activeEvent.type]}
+      style={thrillFace ? { borderColor: "var(--terracotta)" } : undefined}
+    >
       <span
         className="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--ink)]/40"
         style={{ background: FARM_EVENTS_CATALOG[activeEvent.type].accentColor }}
         aria-hidden
       />
-      <span className="min-w-0 leading-tight">
-        <span aria-hidden>✦ </span>
-        {activeEvent.title || FARM_EVENTS_CATALOG[activeEvent.type].title}
-        <span className="text-[var(--ink-soft)]">
-          {" "}
-          · {EVENT_PILL_EFFECT[activeEvent.type]} · <span className="tabular-nums">{formatEventRemaining(eventRemaining)}</span>
-        </span>
+      <span className="min-w-0 truncate font-semibold leading-tight">
+        {thrillFace ?? (activeEvent.title || FARM_EVENTS_CATALOG[activeEvent.type].title)}
       </span>
+      <span className="shrink-0 tabular-nums text-[var(--ink-soft)]">{formatEventRemaining(eventRemaining)}</span>
     </div>
   ) : null;
 
+  const beatButton = beat ? (
+    <button
+      type="button"
+      className={`ink-btn touch-target pointer-events-auto inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-semibold ${
+        beat.kind === "unpaid"
+          ? "bg-[var(--terracotta)] text-[var(--cream)]"
+          : beat.kind === "payday"
+            ? "bg-[var(--wheat)] text-[var(--ink)]"
+            : "bg-[#6FAAA0] text-[var(--ink)]"
+      }`}
+      title={beat.title}
+      onClick={() => {
+        if (beat.focus) {
+          onFocusCoord?.(beat.focus.x, beat.focus.z);
+          return;
+        }
+        onOpenFarmers();
+      }}
+    >
+      {beat.label}
+    </button>
+  ) : null;
+
+  /**
+   * Visiting banner — the single primary chrome element while on a neighbor's farm.
+   * Forest ink plate so it cannot be mistaken for an ordinary status chip.
+   */
   const visitingBar = isVisiting ? (
-    <div className="ink-panel pointer-events-auto flex w-fit max-w-full shrink-0 flex-wrap items-center gap-1.5 rounded-full px-2.5 py-1 text-xs">
-      <span className="font-medium">Visiting {ownerLabel}&apos;s Farm</span>
-      <button type="button" className={chip} onClick={onLeaveNote}>
-        Leave Guestbook Note
+    <div
+      role="region"
+      aria-label={`Visiting ${ownerLabel}'s farm`}
+      className="animate-pop-in pointer-events-auto flex w-full max-w-md items-center gap-2 rounded-2xl border-2 border-[var(--ink)] bg-[var(--forest)] py-1.5 pl-1.5 pr-1.5 text-[var(--cream)] shadow-[inset_0_1px_0_rgba(255,235,188,0.22),0_3px_0_rgba(81,54,43,0.3),0_10px_24px_rgba(81,54,43,0.18)]"
+    >
+      <span
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-[1.5px] border-[var(--ink)] bg-[var(--wheat)] text-[var(--ink)]"
+        aria-hidden
+      >
+        <Users className="h-4 w-4" strokeWidth={2.25} />
+      </span>
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="block text-[9px] font-semibold uppercase tracking-[0.16em] text-[var(--wheat-soft)]">Visiting</span>
+        <span className="font-serif-cozy block truncate text-sm font-semibold">{ownerLabel}&apos;s Farm</span>
+      </span>
+      <button
+        type="button"
+        className="ink-btn touch-target inline-flex shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]"
+        onClick={onLeaveNote}
+        title="Leave Guestbook Note"
+        aria-label="Leave Guestbook Note"
+      >
+        <PenLine className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+        <span className="max-[400px]:sr-only">Note</span>
       </button>
-      <button type="button" className={`${chip} bg-[var(--wheat)]`} onClick={onReturnHome}>
-        <House className="h-3.5 w-3.5" strokeWidth={2.25} />
+      <button
+        type="button"
+        className="ink-btn touch-target inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--wheat)] px-3 py-1 text-xs font-bold text-[var(--ink)]"
+        onClick={onReturnHome}
+      >
+        <House className="h-3.5 w-3.5 shrink-0" strokeWidth={2.5} />
         Return Home
       </button>
     </div>
   ) : null;
 
-  const menuRow =
-    "ink-btn touch-target flex w-full items-center justify-between gap-2 rounded-2xl bg-[var(--cream)] px-3 py-2 text-left text-xs font-medium";
+  const coffeeQuiet = coffeeEnabled ? (
+    <button
+      type="button"
+      className={quietBtn}
+      disabled={coffeeBusy}
+      onClick={() => void buyCoffee()}
+      title="Enjoying the meadow? Tip the maker a coffee (Stripe)"
+      aria-label={coffeeBusy ? "Opening coffee checkout" : "Buy me a coffee"}
+    >
+      <Coffee className="h-3.5 w-3.5" strokeWidth={2} />
+      {coffeeBusy && <span aria-hidden>…</span>}
+    </button>
+  ) : null;
+
+  const menuRowBase =
+    "ink-btn touch-target flex w-full items-center gap-2 rounded-2xl px-3 py-2 text-left text-xs font-medium";
+  const menuRow = `${menuRowBase} justify-between bg-[var(--cream)]`;
+
+  const muteIcon = muted ? (
+    <VolumeX className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+  ) : (
+    <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+  );
+  const musicLabel = muted ? "Music off" : "Music on";
+  const musicTitle = muted ? "Music bed off" : "Music bed on";
+  const musicAria = muted ? "Music bed off. Turn meadow music on" : "Music bed on. Turn meadow music off";
+  const musicChip = muted ? `${chipBase} bg-[var(--terracotta-soft)]` : chip;
 
   if (layout.isMobile) {
+    const menuNeedsLook = !isVisiting && (feedLow || beat?.kind === "unpaid" || beat?.kind === "payday");
+    const hasStatusStrip = enclosureUrgent || activeEvent || fairWeek || transitLive || beat !== null;
     return (
       <div className="safe-top safe-x pointer-events-none absolute inset-x-0 top-0 z-30">
+        {/* Row 1 — vital status left, primary actions right */}
         <div className="no-scrollbar pointer-events-auto flex items-center gap-1 overflow-x-auto">
           <div className="flex min-w-0 items-center gap-1">
             {purse}
@@ -788,19 +985,30 @@ export function TopBar({
           <div className="ml-auto flex shrink-0 items-center gap-1">
             {journalButton(true)}
             {!isVisiting && (
-              <button type="button" className={chip} onClick={onOpenShop} aria-label="Shop">
+              <button
+                type="button"
+                className={`${chipBase} bg-[var(--wheat)] font-semibold`}
+                onClick={onOpenShop}
+                aria-label="Shop"
+              >
                 <Store className="h-3.5 w-3.5" strokeWidth={2.25} />
-                <span className="max-[380px]:sr-only">Shop</span>
+                <span className="max-[400px]:sr-only">Shop</span>
               </button>
             )}
             <div className="relative shrink-0" ref={menuRef}>
               <button
                 ref={menuBtnRef}
                 type="button"
-                className="ink-btn touch-target inline-flex items-center justify-center rounded-full bg-[var(--parchment)] px-2.5 text-[var(--ink)]"
+                className="ink-btn touch-target relative inline-flex items-center justify-center rounded-full bg-[var(--parchment)] px-2.5 py-1 text-[var(--ink)]"
                 aria-expanded={menuOpen}
                 aria-haspopup="dialog"
-                aria-label="Farm Menu"
+                aria-label={
+                  beat?.kind === "unpaid" || beat?.kind === "payday"
+                    ? "Farm Menu, a wage needs attention"
+                    : feedLow
+                      ? "Farm Menu, feed is running low"
+                      : "Farm Menu"
+                }
                 title="Farm Menu"
                 onClick={() => {
                   setPeekOpen(false);
@@ -809,163 +1017,195 @@ export function TopBar({
                 }}
               >
                 <SlidersHorizontal className="h-4 w-4" strokeWidth={2.25} />
+                {menuNeedsLook && (
+                  <span
+                    className={`absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border border-[var(--cream)] ${
+                      beat?.kind === "unpaid" || beat?.kind === "payday" ? "bg-[var(--terracotta)]" : "bg-[var(--wheat)]"
+                    }`}
+                    aria-hidden
+                  />
+                )}
               </button>
               {menuOpen && menuPos && (
                 <div
                   role="dialog"
                   aria-label="Farm Menu"
-                  className="ink-sheet cozy-scroll pointer-events-auto fixed z-50 flex max-h-[min(72dvh,28rem)] flex-col gap-1.5 overflow-y-auto rounded-3xl p-2.5"
+                  className="ink-sheet animate-pop-in cozy-scroll pointer-events-auto fixed z-50 flex max-h-[min(72dvh,30rem)] flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-3xl p-2.5"
                   style={{ left: menuPos.left, top: menuPos.top, width: menuPos.width }}
                 >
-                  <p className="font-serif-cozy px-1 text-sm font-semibold">Farm Menu</p>
-                  <div className="ink-card rounded-2xl px-3 py-2">
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Farm Name</p>
-                    <div className="mt-1">{nameControl}</div>
-                    {mealPill && <div className="mt-1.5">{mealPill}</div>}
-                  </div>
-                  <div className="ink-card flex items-center justify-between rounded-2xl px-3 py-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <Star className="h-3.5 w-3.5 fill-[#e6a83a] text-[#8a6230]" strokeWidth={2.25} />
-                      Reputation
-                    </span>
-                    <span className="tabular-nums font-semibold">{reputation}</span>
-                  </div>
-                  {!isVisiting && (
+                  {/* Farm */}
+                  <section className="flex flex-col gap-1" aria-label="Farm">
+                    <p className={sectionLabel}>Farm</p>
+                    <div className="ink-card rounded-2xl px-3 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">{nameControl}</div>
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold"
+                          title="Village reputation"
+                          aria-label={`Reputation ${reputation}`}
+                        >
+                          <Star className="h-3.5 w-3.5 fill-[#e6a83a] text-[#8a6230]" strokeWidth={2.25} />
+                          <span className="tabular-nums">{reputation}</span>
+                        </span>
+                      </div>
+                      {mealPill && <div className="mt-1.5">{mealPill}</div>}
+                    </div>
+                    {!isVisiting && (
+                      <button
+                        type="button"
+                        className={menuRow}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenFarmers();
+                        }}
+                        title={crewCount < MAX_FARMERS ? "Open Farmhands and hire help" : "Your farm crew"}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
+                          <span className="tabular-nums">{crewLabel}</span>
+                        </span>
+                        {crewCount < MAX_FARMERS && <span className="font-semibold text-[var(--forest)]">Hire</span>}
+                      </button>
+                    )}
+                    {!isVisiting && (
+                      <button
+                        type="button"
+                        className={menuRow}
+                        style={feedLow ? { background: "#f6c453" } : undefined}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenFeed();
+                        }}
+                        title="Buy or craft warehouse feed"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Wheat className="h-3.5 w-3.5" strokeWidth={2.25} />
+                          <span className="tabular-nums">{feedCount} Feed</span>
+                          {feedLow && <span className="text-[10px] font-semibold">· running low</span>}
+                        </span>
+                        <span className="font-semibold text-[var(--forest)]">Supply</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`${menuRowBase} justify-between ${penClass} ${enclosureUrgent ? alarmPulse : ""}`}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        focusAlarm();
+                      }}
+                      title={alarm ? "Center on the gap or escaped animal" : "Enclosure"}
+                    >
+                      <span>{penLabel}</span>
+                      {(alarm || damaged > 0) && <Locate className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} aria-hidden />}
+                    </button>
+                  </section>
+
+                  {/* Social */}
+                  <section className="flex flex-col gap-1" aria-label="Social">
+                    <p className={sectionLabel}>Social</p>
                     <button
                       type="button"
                       className={menuRow}
                       onClick={() => {
                         setMenuOpen(false);
-                        onOpenFarmers();
+                        onOpenNeighbors();
                       }}
-                      title={crewCount < MAX_FARMERS ? "Open Farmhands and hire help" : "Your farm crew"}
                     >
                       <span className="inline-flex items-center gap-1.5">
                         <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
-                        <span className="tabular-nums">{crewLabel}</span>
+                        Neighbors / Visit
                       </span>
-                      {crewCount < MAX_FARMERS && <span className="font-semibold text-[var(--forest)]">Hire</span>}
                     </button>
-                  )}
-                  {!isVisiting && (
+                  </section>
+
+                  {/* Audio + Camera, side by side */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <section className="flex min-w-0 flex-col gap-1" aria-label="Music bed">
+                      <p className={sectionLabel}>Music</p>
+                      <button
+                        type="button"
+                        className={`${menuRowBase} justify-start ${muted ? "bg-[var(--terracotta-soft)]" : "bg-[var(--cream)]"}`}
+                        onClick={onToggleMute}
+                        aria-pressed={muted}
+                        aria-label={musicAria}
+                        title={musicTitle}
+                      >
+                        {muteIcon}
+                        <span className="truncate">{musicLabel}</span>
+                      </button>
+                    </section>
+                    <section className="flex min-w-0 flex-col gap-1" aria-label="Camera">
+                      <p className={sectionLabel}>Camera</p>
+                      <button
+                        type="button"
+                        className={`${menuRowBase} justify-start bg-[var(--cream)]`}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onCenterCamera();
+                        }}
+                      >
+                        <Locate className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+                        <span className="truncate">Center</span>
+                      </button>
+                    </section>
+                  </div>
+
+                  {coffeeEnabled && (
                     <button
                       type="button"
-                      className={menuRow}
-                      style={feedLow ? { background: "#f6c453" } : undefined}
+                      className="touch-target inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-transparent px-3 py-1.5 text-[11px] text-[var(--ink-muted)] transition-colors hover:border-[var(--ink)]/25 hover:bg-[var(--cream)] hover:text-[var(--ink)] disabled:opacity-60 motion-reduce:transition-none"
+                      disabled={coffeeBusy}
                       onClick={() => {
                         setMenuOpen(false);
-                        onOpenFeed();
+                        void buyCoffee();
                       }}
-                      title="Buy or craft warehouse feed"
+                      title="Tip the meadow via Stripe"
                     >
-                      <span className="inline-flex items-center gap-1.5">
-                        <Wheat className="h-3.5 w-3.5" strokeWidth={2.25} />
-                        <span className="tabular-nums">{feedCount} Feed</span>
-                      </span>
-                      <span className="font-semibold text-[var(--forest)]">Supply</span>
+                      <Coffee className="h-3.5 w-3.5" strokeWidth={2} />
+                      {coffeeBusy ? "Opening checkout…" : "Enjoying the meadow? Buy me a coffee"}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={menuRow}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenNeighbors();
-                    }}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
-                      Neighbors / Visit
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={menuRow}
-                    onClick={onToggleMute}
-                    aria-pressed={muted}
-                    aria-label={muted ? "Unmute meadow sounds" : "Audio Mute"}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {muted ? (
-                        <VolumeX className="h-3.5 w-3.5" strokeWidth={2.25} />
-                      ) : (
-                        <Volume2 className="h-3.5 w-3.5" strokeWidth={2.25} />
-                      )}
-                      {muted ? "Unmute" : "Audio Mute"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={menuRow}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onCenterCamera();
-                    }}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <Locate className="h-3.5 w-3.5" strokeWidth={2.25} />
-                      Center Camera
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${menuRow} ${penClass}`}
-                    style={enclosureUrgent ? { animation: "fence-gap-pulse 1.6s ease-out infinite" } : undefined}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      focusAlarm();
-                    }}
-                    title={alarm ? "Center on the gap or escaped animal" : "Enclosure"}
-                  >
-                    <span>{penLabel}</span>
-                  </button>
                 </div>
               )}
             </div>
           </div>
         </div>
 
-        {(enclosureUrgent || merchant || activeEvent || isVisiting || fairWeek || transitLive) && (
+        {/* Row 2 — visiting banner owns its own line, always first */}
+        {visitingBar && <div className="mt-1.5 flex max-w-[calc(100%-2.75rem)]">{visitingBar}</div>}
+
+        {/* Row 3 — transient status (alarms, visitors, events) */}
+        {hasStatusStrip && (
           <div className="no-scrollbar pointer-events-auto mt-1.5 flex max-w-[calc(100%-2.75rem)] items-center gap-1.5 overflow-x-auto">
             {enclosureUrgent && (
               <button
                 type="button"
                 onClick={focusAlarm}
-                className={`ink-btn pointer-events-auto inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-semibold ${penClass}`}
-                style={{ animation: "fence-gap-pulse 1.6s ease-out infinite" }}
-                title="Center on the gap or escaped animal"
+                className={`ink-btn touch-target pointer-events-auto inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-semibold ${penClass} ${alarmPulse}`}
+                title={alarm ? "Center on the gap or escaped animal" : "Inspect pen health"}
               >
                 {penLabel}
               </button>
             )}
-            {merchant && (
-              <button
-                type="button"
-                className="ink-btn pointer-events-auto inline-flex shrink-0 items-center rounded-full bg-[var(--terracotta)] px-2.5 py-1 text-xs font-semibold text-[var(--wheat)]"
-                onClick={() => {
-                  onFocusCoord?.(merchant.x, merchant.z);
-                  onOpenJournal();
-                }}
-              >
-                Merchant at Gate
-              </button>
-            )}
+            {beatButton}
             {transitPill}
             {eventPill}
             {fairPill}
-            {visitingBar}
           </div>
         )}
       </div>
     );
   }
 
+  const divider = <span className="mx-0.5 h-5 w-px shrink-0 bg-[var(--ink)]/20" aria-hidden />;
+
   return (
     <div className="safe-top safe-x pointer-events-none absolute inset-x-0 top-0 z-30">
       <div className="ink-panel no-scrollbar pointer-events-auto flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-full px-1.5 py-1">
+        {/* Status */}
         {nameControl}
         {purse}
-        <span className={chip} title="Village reputation">
+        <span className={chip} title="Village reputation" aria-label={`Reputation ${reputation}`}>
           <Star className="h-3.5 w-3.5 fill-[#e6a83a] text-[#8a6230]" strokeWidth={2.25} />
           <span className="tabular-nums">{reputation}</span>
         </span>
@@ -974,30 +1214,24 @@ export function TopBar({
         <button
           type="button"
           onClick={focusAlarm}
-          className={`ink-btn touch-target inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-medium ${penClass}`}
-          style={enclosureUrgent ? { animation: "fence-gap-pulse 1.6s ease-out infinite" } : undefined}
+          className={`ink-btn touch-target inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-medium ${penClass} ${
+            enclosureUrgent ? alarmPulse : ""
+          }`}
           title={alarm ? "Center on the gap or escaped animal" : "Enclosure"}
         >
           {penLabel}
         </button>
-        {merchant && (
-          <button
-            type="button"
-            className="ink-btn touch-target inline-flex shrink-0 items-center rounded-full bg-[var(--terracotta)] px-2.5 py-1 text-xs font-semibold text-[var(--wheat)]"
-            onClick={() => {
-              onFocusCoord?.(merchant.x, merchant.z);
-              onOpenJournal();
-            }}
-          >
-            Merchant
-          </button>
-        )}
+        {beatButton}
         {transitPill}
-        <span className="mx-0.5 h-5 w-px shrink-0 bg-[var(--ink)]/20" aria-hidden />
+        {fairPill}
+
+        {divider}
+
+        {/* Farm & social actions — Shop is the one primary */}
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-xs font-medium"
+            className={chip}
             onClick={onOpenFarmers}
             title={crewCount < MAX_FARMERS ? "Open Farmhands and hire help" : "Your farm crew"}
           >
@@ -1009,43 +1243,48 @@ export function TopBar({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
-            style={{ background: feedLow ? "#f6c453" : "var(--cream)" }}
+            className={chip}
+            style={feedLow ? { background: "#f6c453" } : undefined}
             onClick={onOpenFeed}
-            title="Buy or craft warehouse feed"
+            title={feedLow ? "Feed is running low — buy or craft more" : "Buy or craft warehouse feed"}
           >
             <Wheat className="h-3.5 w-3.5" strokeWidth={2.25} />
             <span className="tabular-nums">{feedCount} Feed</span>
           </button>
         )}
-        {fairPill}
         {journalButton(false)}
-        {!isVisiting && (
-          <button type="button" className={chip} onClick={onOpenShop}>
-            <Store className="h-3.5 w-3.5" strokeWidth={2.25} />
-            Shop
-          </button>
-        )}
         <button type="button" className={chip} onClick={onOpenNeighbors}>
           <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
           Neighbors
         </button>
+        {!isVisiting && (
+          <button type="button" className={`${chipBase} bg-[var(--wheat)] font-semibold`} onClick={onOpenShop}>
+            <Store className="h-3.5 w-3.5" strokeWidth={2.25} />
+            Shop
+          </button>
+        )}
+
+        {divider}
+
+        {/* Utilities */}
         <button
           type="button"
-          className={chip}
+          className={musicChip}
           onClick={onToggleMute}
           aria-pressed={muted}
-          aria-label={muted ? "Unmute meadow sounds" : "Audio Mute"}
-          title={muted ? "Unmute" : "Audio Mute"}
+          aria-label={musicAria}
+          title={musicTitle}
         >
-          {muted ? <VolumeX className="h-3.5 w-3.5" strokeWidth={2.25} /> : <Volume2 className="h-3.5 w-3.5" strokeWidth={2.25} />}
+          {muteIcon}
+          <span>{musicLabel}</span>
         </button>
+        {coffeeQuiet}
       </div>
 
       {(activeEvent || isVisiting) && (
         <div className="mt-1.5 flex max-w-[calc(100%-3.25rem)] flex-col items-start gap-1.5">
-          {eventPill}
           {visitingBar}
+          {eventPill}
         </div>
       )}
     </div>

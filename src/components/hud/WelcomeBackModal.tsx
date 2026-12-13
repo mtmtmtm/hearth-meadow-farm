@@ -4,6 +4,7 @@ import type { WelcomeBackSummary } from "@/lib/types";
 import {
   ArrowRight,
   Baby,
+  CableCar,
   BookOpen,
   Bug,
   CloudRain,
@@ -19,7 +20,7 @@ import {
   Wand2,
   type LucideIcon,
 } from "lucide-react";
-import { useId } from "react";
+import { useEffect, useId } from "react";
 
 export interface WelcomeBackModalProps {
   summary: WelcomeBackSummary;
@@ -58,11 +59,30 @@ const plural = (count: number, one: string, many: string) => (count === 1 ? one 
 
 export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: WelcomeBackModalProps) {
   const titleId = useId();
+  const bodyId = useId();
+
+  // Escape behaves like Continue.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onDismiss();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDismiss]);
   const author = summary.letterAuthor ?? "Rowan";
   const suggestion = summary.letterSuggestion;
   const keepsakes = summary.scrapbookUnlocked ?? [];
 
   const stats: AwayStat[] = [];
+  if (summary.basketDeliveries) {
+    stats.push({
+      key: "baskets",
+      icon: CableCar,
+      value: summary.basketDeliveries.toLocaleString(),
+      label: "goods delivered by basket",
+      tone: "bg-[#e7f0df]!",
+    });
+  }
   if (summary.cropsRipened > 0) {
     stats.push({
       key: "crops",
@@ -155,13 +175,18 @@ export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: Wel
     });
   }
 
+  const away = formatAway(summary.elapsedMs);
+  const body = summary.letterNote?.trim() || (stats.length > 0 ? "Here’s what the meadow got up to while you were out." : "The meadow stayed peaceful while you were gone.");
+  const suggestionText = suggestion?.label ? `Try: ${suggestion.label}` : "Use my suggestion";
+
   return (
-    <div className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[rgba(73,51,43,0.36)] p-0 sm:items-center sm:p-4">
+    <div className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-[rgba(73,51,43,0.36)] pt-[max(1rem,var(--safe-top))] sm:items-center sm:p-4">
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="animate-sheet-in font-ui relative flex max-h-[86dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[1.75rem] border-2 border-b-0 border-[#8a6230] bg-[#f6ead2] text-[var(--ink)] shadow-[0_-6px_24px_rgba(73,51,43,0.18)] sm:rotate-[-0.6deg] sm:rounded-[1.6rem] sm:border-b-2 sm:shadow-[0_10px_0_rgba(73,51,43,0.16),0_18px_42px_rgba(73,51,43,0.22)]"
+        aria-describedby={bodyId}
+        className="ink-sheet animate-sheet-in font-ui relative flex max-h-[min(88dvh,40rem)] w-full max-w-md flex-col overflow-hidden rounded-t-[1.75rem] border-b-0 text-[var(--ink)] sm:rotate-[-0.6deg] sm:rounded-[1.6rem] sm:border-b-2"
       >
         {/* Inked postcard border + postage stamp */}
         <div className="pointer-events-none absolute inset-2.5 rounded-[1.3rem] border border-dashed border-[#c4a882]" aria-hidden />
@@ -177,20 +202,37 @@ export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: Wel
           <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
         </div>
 
-        <div className="cozy-scroll relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 pb-3 pt-4 sm:px-7 sm:pt-6">
-          <p className="text-[11px] uppercase tracking-[0.18em] text-[#8a6230]">Away Letter</p>
-          <h2 id={titleId} className="font-serif-cozy pr-14 pt-1 text-2xl leading-snug">
-            A Letter from {author}
-          </h2>
-          <p className="font-serif-cozy pt-2 text-sm italic text-[var(--ink-soft)]">
-            While you were away for {formatAway(summary.elapsedMs)}...
+        <div className="cozy-scroll relative min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3 pl-[max(1.5rem,calc(var(--safe-left)+1rem))] pr-[max(1.5rem,calc(var(--safe-right)+1rem))] pt-4 sm:px-7 sm:pt-6">
+          {/* Eyebrow: who wrote, how long you were gone */}
+          <p className="pr-14 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#8a6230]">
+            Letter from {author} <span aria-hidden>·</span> away {away}
           </p>
-          {summary.letterNote && (
-            <p className="font-serif-cozy mt-3 border-l-2 border-[#c4a882] pl-3 text-[15px] leading-relaxed">{summary.letterNote}</p>
+          {/* One headline */}
+          <h2 id={titleId} className="font-serif-cozy pr-14 pt-1 text-[1.65rem] font-semibold leading-tight">
+            Welcome back
+          </h2>
+          {/* One short body */}
+          <p id={bodyId} className="font-serif-cozy mt-2 border-l-2 border-[#c4a882] pl-3 text-[15px] leading-relaxed">
+            {body}
+          </p>
+
+          {summary.animalsEscaped > 0 && (
+            <div
+              role="alert"
+              className="mt-3 flex items-start gap-2 rounded-2xl border-2 border-[var(--ink)] bg-[var(--terracotta)] px-3 py-2.5 text-sm text-[var(--cream)] shadow-[0_2px_0_rgba(73,51,43,0.3)]"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden />
+              <p>
+                <strong className="tabular-nums">
+                  {summary.animalsEscaped} animal{summary.animalsEscaped === 1 ? "" : "s"}
+                </strong>{" "}
+                slipped a fence gap. Herd them home before night.
+              </p>
+            </div>
           )}
 
-          {stats.length > 0 ? (
-            <ul className="mt-4 grid grid-cols-2 gap-2">
+          {stats.length > 0 && (
+            <ul className="mt-4 grid grid-cols-2 gap-2" aria-label="While you were away">
               {stats.map((stat) => {
                 const Icon = stat.icon;
                 return (
@@ -209,45 +251,30 @@ export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: Wel
                 );
               })}
             </ul>
-          ) : (
-            <p className="font-serif-cozy mt-4 text-sm">The meadow stayed peaceful while you were gone.</p>
           )}
 
-          {summary.animalsEscaped > 0 && (
-            <div className="mt-3 flex items-start gap-2 rounded-2xl border-2 border-[var(--ink)] bg-[var(--terracotta)] px-3 py-2.5 text-sm text-[var(--cream)] shadow-[0_2px_0_rgba(73,51,43,0.3)]">
-              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden />
-              <p>
-                <strong className="tabular-nums">
-                  {summary.animalsEscaped} animal{summary.animalsEscaped === 1 ? "" : "s"}
-                </strong>{" "}
-                slipped a fence gap. Herd them home before night.
-              </p>
-            </div>
-          )}
-
-          <p className="font-serif-cozy pt-4 text-right text-base italic text-[#8a6230]">— {author}</p>
+          <p className="font-serif-cozy pt-3 text-right text-sm italic text-[#8a6230]">— {author}</p>
         </div>
 
-        <footer className="relative flex flex-col gap-2 border-t border-dashed border-[#c4a882] bg-[#f2e1be]/80 px-6 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:flex-row-reverse sm:px-7 sm:pb-5">
+        <footer className="relative flex flex-col gap-2 border-t border-dashed border-[#c4a882] bg-[#f2e1be]/80 pb-[max(1rem,calc(var(--safe-bottom)+0.5rem))] pl-[max(1.5rem,calc(var(--safe-left)+1rem))] pr-[max(1.5rem,calc(var(--safe-right)+1rem))] pt-3 sm:flex-row-reverse sm:px-7 sm:pb-5">
           <button
             type="button"
-            className="ink-btn touch-target inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--wheat)] px-4 py-2.5 text-sm font-bold"
+            className="ink-btn touch-target inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-full bg-[var(--wheat)] px-4 py-2.5 text-sm font-bold"
             onClick={onDismiss}
             autoFocus
           >
-            Step back outside
+            Continue
             <ArrowRight className="h-4 w-4" strokeWidth={2.5} aria-hidden />
           </button>
           {suggestion && (
             <button
               type="button"
-              className="ink-btn touch-target inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--forest)] px-4 py-2.5 text-sm font-semibold text-[var(--cream)]"
+              className="ink-btn touch-target inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-4 py-2.5 text-sm font-semibold text-[var(--forest)]"
               onClick={() => onAcceptSuggestion?.(suggestion)}
+              title={suggestion.label ? `Accept plan suggestion: ${suggestion.label}` : "Accept plan suggestion"}
             >
               <Wand2 className="h-4 w-4 shrink-0" strokeWidth={2.25} aria-hidden />
-              <span className="min-w-0">
-                Accept Plan Suggestion{suggestion.label ? ` · ${suggestion.label}` : ""}
-              </span>
+              <span className="min-w-0 truncate">{suggestionText}</span>
             </button>
           )}
         </footer>

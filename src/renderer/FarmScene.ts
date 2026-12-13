@@ -1,4 +1,7 @@
 import * as THREE from "three";
+import { BasketRoutes } from "./BasketRoutes";
+import { logisticsSites, connection } from "@/sim/logistics";
+import { penReports, type CrowdingTier } from "@/sim/animals";
 import { ANIMAL_CATALOG, CROP_CATALOG, CULTIVAR_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, TRANSIT_RESTORE_COST, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
 import {
   WORLD_SIZE, getTile, resolveStructureAnchor, tileIndex,
@@ -6,12 +9,16 @@ import {
   type MachineryId, type MapLensMode, type PondFishInstance, type Season, type SelectedTarget, type StructureInstance, type StructureType, type ToolMode, type TransitKind,
   type WeatherType,
 } from "@/lib/types";
-import { canAnimalOccupy } from "@/sim/animals";
+import { animalEmotion, buildPenOccupancy, canAnimalOccupy, crowdingForAnimal, type AnimalEmotion } from "@/sim/animals";
+import { companionHopHeight } from "@/sim/companions";
 import { isDitchFedTile } from "@/sim/crops";
+import { isClearableNature, structureBlocksDitch } from "@/sim/engine";
 import { isRainbowEventActive } from "@/sim/events";
+import { VILLAGE_ENTRANCE } from "@/sim/progression";
 import {
   FARMER_CARRY_ANCHOR, FARMER_WALK_CYCLE, FARMHOUSE_FLUE, FISHING_BOOTH_LANTERN, WORKSHOP_FLUES,
-  WINDMILL_HUB, WINDMILL_SPAN, WAREHOUSE_LANTERN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU, farmerWorkStroke, seededInk,
+  WINDMILL_HUB, WINDMILL_SPAN, SPRINKLER_HUB, SPRINKLER_SPAN, WATER_TOWER_OUTLET, StyleBAtlas, STYLE_B, TAU,
+  farmerWorkStroke, seededInk, wildTreeForm,
   type AnimalPose, type CarryKind, type FarmerPose, type GrowthStage, type StyleBSprite, type WorkshopArt,
 } from "./styleBAtlas";
 
@@ -66,6 +73,7 @@ const FARMER_WORK_MOTION: Record<FarmerWorkKind, { bob: number; roll: number; st
 const DEFAULT_FISH: FishSpecies = "carp";
 const FISH_SURFACE_HEIGHT = .032;
 const CAMERA_KEYS = new Set(["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
+
 const RIGHT_DRAG_THRESHOLD = 6;
 const MOUSE_DRAG_THRESHOLD = 7;
 const TOUCH_DRAG_THRESHOLD = 9;
@@ -78,6 +86,12 @@ const BUILDING_SCALE: Partial<Record<StructureType, number>> = {
 };
 const ANIMAL_SCALE: Record<AnimalSpecies, number> = {
   cow: .023, sheep: .022, chicken: .021, duck: .021, pig: .020, goat: .019, horse: .022, goose: .017,
+};
+const ANIMAL_POSTURE: Record<AnimalEmotion, { height: number; lean: number; breath: number; pace: number }> = {
+  blissful: { height: 1.06, lean: .038, breath: .026, pace: 3.4 },
+  content: { height: 1, lean: 0, breath: .019, pace: 2.6 },
+  unhappy: { height: .935, lean: -.044, breath: .013, pace: 2.15 },
+  miserable: { height: .85, lean: -.082, breath: .009, pace: 1.55 },
 };
 const WIND_VECTOR = { N: [0, -1], E: [1, 0], S: [0, 1], W: [-1, 0] } as const;
 const STRUCTURE_SCALE: Partial<Record<StructureType, number>> = {
@@ -153,10 +167,17 @@ function weatherArt(weather: WeatherType): WeatherArt {
 }
 
 const MEADOW_PIGMENTS: Record<Season, readonly [base: string, sun: string, hollow: string]> = {
-  spring: ["#9da571", "#b9bf86", "#718456"],
-  summer: ["#9da15a", "#cabd73", "#6b7a4b"],
-  autumn: ["#b0a06e", "#d1b480", "#8d7953"],
-  winter: ["#bdc2a5", "#e5e2c5", "#919c83"],
+  spring: ["#9da974", "#bbc990", "#718856"],
+  summer: ["#9da35f", "#c8bd77", "#68794a"],
+  autumn: ["#b29b72", "#d2b583", "#8e7554"],
+  winter: ["#c5bda4", "#e9dfc4", "#9c8d77"],
+};
+
+const MEADOW_COVER: Record<Season, { grass: number; flowers: number; inkTufts: number; shoulderBlades: number; spriteScale: number }> = {
+  spring: { grass: .38, flowers: .86, inkTufts: 1080, shoulderBlades: 2, spriteScale: 1.05 },
+  summer: { grass: .45, flowers: .73, inkTufts: 1280, shoulderBlades: 2, spriteScale: 1.11 },
+  autumn: { grass: .12, flowers: .26, inkTufts: 250, shoulderBlades: 1, spriteScale: .93 },
+  winter: { grass: .021, flowers: 0, inkTufts: 0, shoulderBlades: 0, spriteScale: 1 },
 };
 
 function isWorkshop(type: string): type is WorkshopArt {
@@ -343,7 +364,7 @@ function elevationBand(tile: FarmTile) {
 
 function paintMapLens(g: CanvasRenderingContext2D, mode: MapLensMode, tile: FarmTile,
   edges: (FarmTile | null)[], moisture: number, gap: boolean, rand: () => number,
-  corners: readonly number[]) {
+  corners: readonly number[], crowd?: CrowdingTier) {
   switch (mode) {
     case "moisture": {
       const sheen = tile.ditchWet && !tile.ditchClogged;
@@ -405,7 +426,7 @@ function paintMapLens(g: CanvasRenderingContext2D, mode: MapLensMode, tile: Farm
     }
     case "enclosure": {
       if (tile.enclosureId != null) {
-        g.fillStyle = "#4a744867";
+        g.fillStyle = crowd === "packed" ? "#d6402abb" : crowd === "crowded" ? "#f6a22fa8" : "#4ba86699";
         g.fillRect(0, 0, 1, 1);
         g.save();
         g.setLineDash([.10, .065]);
@@ -456,17 +477,31 @@ class GroundPaint {
     g.fillStyle = base;
     g.fillRect(0, 0, WORLD_SIZE, WORLD_SIZE);
     for (let i = 0; i < 330; i++) {
-      wash(g, rand() * WORLD_SIZE, rand() * WORLD_SIZE, .28 + rand() * 3.2, i % 3 ? sun : hollow,
-        season === "winter" && i % 3 ? "a0" : i % 4 ? "38" : "60");
+      wash(g, rand() * WORLD_SIZE, rand() * WORLD_SIZE, .28 + rand() * 3.2, i % 3 ? sun : hollow, i % 4 ? "38" : "60");
     }
     for (let i = 0; i < 4900; i++) {
       const x = rand() * WORLD_SIZE, z = rand() * WORLD_SIZE, r = rand();
-      inkStroke(g, i % 3 ? hollow + "66" : P.cream + "65", .008 + r * .008, x, z, .026 + r * .081, -.018 - r * .053);
-      if (i % 9 === 0) inkStroke(g, P.grassEdge + "4b", .013, x + .033, z + .031, .047, -.11);
+      inkStroke(g, i % 3 ? hollow + "60" : P.cream + "45", .008 + r * .008, x, z, .026 + r * .081, -.018 - r * .053);
+    }
+    for (let i = 0; i < MEADOW_COVER[season].inkTufts; i++) {
+      const x = rand() * WORLD_SIZE, z = rand() * WORLD_SIZE;
+      const reach = (.07 + rand() * .11) * (season === "autumn" ? .70 : 1);
+      inkStroke(g, hollow + "88", .021, x, z, -.40 * reach, -reach);
+      inkStroke(g, sun + "a0", .018, x + .017, z, .55 * reach, -.78 * reach);
+    }
+    if (season === "winter") {
+      for (let i = 0; i < 430; i++) {
+        const x = rand() * WORLD_SIZE, z = rand() * WORLD_SIZE, reach = .06 + rand() * .16;
+        if (i % 5 === 0) wash(g, x, z, .20 + reach * 2.4, sun, "ad");
+        inkStroke(g, P.cream + "be", .032, x, z, reach, -.29 * reach);
+        if (i % 3 === 0) inkStroke(g, sun + "d0", .024, x + .08, z + .055, .078, -.017);
+      }
     }
   }
 
   update(state: FarmState, lens: MapLensMode) {
+    const sites = lens === "logistics" ? logisticsSites(state) : null;
+    const pens = lens === "enclosure" ? new Map(penReports(state).map(pen => [pen.id, pen.tier])) : null;
     const gaps = lens === "enclosure" ? new Set([...(state.enclosure.openGaps ?? []), ...(state.enclosure.damagedFences ?? [])]
       .map(({ x, z }) => tileIndex(x, z))) : null;
     const season = state.clock.season ?? "spring";
@@ -513,18 +548,21 @@ class GroundPaint {
         }
         return sum / count;
       }) : [];
-      const lensKey = lens === "moisture" ? [moisture, tile.ditchWet, tile.ditchClogged]
+      const route = sites && !locked ? connection(sites, tile) : null;
+      const coverage = route?.hub ? (route.boosted ? 2 : 1) : 0;
+      const crowd = tile.enclosureId === null ? undefined : pens?.get(tile.enclosureId);
+      const lensKey = lens === "logistics" ? [coverage] : lens === "moisture" ? [moisture, tile.ditchWet, tile.ditchClogged]
         : lens === "fertility" ? [soilTone]
           : lens === "elevation" ? [tile.elevation, tile.ditchWet, tile.ditchClogged, tile.structure?.type, ...corners,
             ...edges.map(edge => edge && `${edge.elevation},${edge.hasDitch},${edge.ditchWet},${edge.ditchClogged},${edge.structure?.type === "water_tower"}`)]
-            : lens === "enclosure" ? [gap, ...edges.map(edge => edge?.enclosureId)] : [];
+            : lens === "enclosure" ? [gap, crowd, ...edges.map(edge => edge?.enclosureId)] : [];
       const key = [lens, ground, ground === "soil" && moisture, ground === "soil" && wet, ground === "soil" && soilTone, graze, locked, tile.enclosureId,
         tile.hasDitch, tile.hasDitch && tile.ditchWet, tile.hasDitch && tile.ditchClogged, ditchLinks, ditchSource(tile), traffic, vertical,
         ...lensKey, ...joins, ...borders, Boolean(tile.crop || tile.structure), ...shoulders, ...shore.map(cell => `${cell.x},${cell.z}`)].join("/");
       if (this.keys.get(id) === key) continue;
       this.keys.set(id, key);
       this.paintTile(tile, moisture / 7, wet, soilTone, graze / 5, locked, joins, borders, shoulders, shore,
-        lens, edges, gap, ditchLinks, traffic, vertical, corners);
+        lens, edges, gap, ditchLinks, traffic, vertical, corners, coverage, crowd);
       changed = true;
     }
     if (changed) this.texture.needsUpdate = true;
@@ -557,7 +595,7 @@ class GroundPaint {
 
   private paintTile(tile: FarmTile, moisture: number, wet: boolean, soilTone: "rich" | "dry" | "balanced",
     graze: number, locked: boolean, joins: boolean[], borders: boolean[], shoulders: boolean[], shore: TilePoint[],
-    lens: MapLensMode, edges: (FarmTile | null)[], gap: boolean, ditchLinks: number, traffic: number, vertical: boolean, corners: readonly number[]) {
+    lens: MapLensMode, edges: (FarmTile | null)[], gap: boolean, ditchLinks: number, traffic: number, vertical: boolean, corners: readonly number[], coverage: number, crowd?: CrowdingTier) {
     const { context: g, canvas } = this.surface;
     const { x, z, ground } = tile;
     const scale = canvas.width / WORLD_SIZE;
@@ -706,7 +744,7 @@ class GroundPaint {
       const along = .25 + rand() * .44;
       const px = .5 + dx * .38 + Math.abs(dz) * (along - .5);
       const pz = .5 + dz * .38 + Math.abs(dx) * (along - .5);
-      for (let j = 0; j < 3; j++) {
+      for (let j = 0; j <= MEADOW_COVER[this.season].shoulderBlades; j++) {
         const u = px + (rand() - .5) * .17, v = pz + (rand() - .5) * .13;
         if (j === 0) {
           g.fillStyle = "#b69b767d";
@@ -714,8 +752,9 @@ class GroundPaint {
           g.ellipse(u, v, .047, .024, -.27, 0, TAU);
           g.fill();
         } else {
-          inkStroke(g, "#66734d88", .014, u, v, -.028, -.075);
-          inkStroke(g, "#a5a371a0", .013, u, v, .037, -.054);
+          const [, sun, hollow] = MEADOW_PIGMENTS[this.season];
+          inkStroke(g, hollow + "a0", .014, u, v, -.028, -.075);
+          inkStroke(g, sun + "b0", .013, u, v, .037, -.054);
         }
       }
     });
@@ -729,7 +768,15 @@ class GroundPaint {
         wash(g, startX - dx * .25, startZ - dz * .25, .14, "#6faaa0", "86");
       });
     }
-    if (lens !== "none") paintMapLens(g, lens, tile, edges, moisture, gap, rand, corners);
+    if (lens === "logistics") {
+      g.fillStyle = coverage === 2 ? "#ffb234aa" : coverage ? "#44cebab0" : "#342e405e";
+      g.fillRect(0, 0, 1, 1);
+      if (coverage) {
+        g.strokeStyle = "#fff5ca75";
+        g.lineWidth = .025;
+        g.strokeRect(.02, .02, .96, .96);
+      }
+    } else if (lens !== "none") paintMapLens(g, lens, tile, edges, moisture, gap, rand, corners, crowd);
     if (tile.hasDitch) {
       paintDitch(g, tile, ditchLinks, seededInk(x * 7417 + z * 3137 + this.seed));
       if (lens === "elevation") edges.forEach((edge, i) => {
@@ -1023,6 +1070,7 @@ const CAST_FRAGMENT = /* glsl */`
   uniform vec3 uShadowTint;
   uniform float uCastOpacity;
   uniform float uContactOpacity;
+  uniform float uOpacity;
   uniform float uPenumbra;
   uniform float uFacing;
   uniform bool uHasCast;
@@ -1055,7 +1103,7 @@ const CAST_FRAGMENT = /* glsl */`
       silhouette = coverage * mix(1.0, 0.38, tip) * uCastOpacity;
     }
     float contact = max(contactAt(uContact), contactAt(uAnnexContact)) * uContactOpacity;
-    float opacity = silhouette + contact * (1.0 - silhouette);
+    float opacity = (silhouette + contact * (1.0 - silhouette)) * uOpacity;
     if (opacity < 0.002) discard;
     gl_FragColor = vec4(uShadowTint * (1.0 - 0.42 * contact), opacity);
     #include <colorspace_fragment>
@@ -1081,8 +1129,9 @@ interface Figure {
   mesh: ArtMesh;
   art: StyleBSprite;
   shadow: GroundMesh | null;
+  fadeMaterial?: THREE.MeshBasicMaterial;
   pad?: FoundationArt;
-  contact: "base" | "foundation" | "warehouse" | "shelter" | "pier" | "workshop" | "stand" | "bench" | "cart" | "giant" | null;
+  contact: "base" | "foundation" | "warehouse" | "shelter" | "pier" | "workshop" | "stand" | "bench" | "cart" | "giant" | "tree" | null;
   billboard: boolean;
   scale: number;
 }
@@ -1121,6 +1170,17 @@ interface GateArt {
   placedAt: number;
 }
 
+/** Visual-only swim state: fish roam their whole connected pond while the sim keeps their home tile. */
+interface FishSwim {
+  key: string;
+  x: number;
+  z: number;
+  tx: number;
+  tz: number;
+  heading: number;
+  restUntil: number;
+}
+
 interface PondArt {
   swimmer: ArtMesh;
   shimmer: ArtMesh;
@@ -1147,6 +1207,8 @@ interface TileArt {
 
 interface AnimalArt {
   figure: Figure;
+  postureHeight: number;
+  postureLean: number;
   product?: ArtMesh;
   alert: ArtMesh;
   heart: ArtMesh;
@@ -1171,6 +1233,7 @@ interface CompanionArt {
   x: number;
   z: number;
   lean: number;
+  clearance: number;
 }
 
 interface VisitorArt {
@@ -1178,6 +1241,7 @@ interface VisitorArt {
   reaction: ArtMesh;
   state: NonNullable<FarmState["visitors"]>[number]["state"];
   changedAt: number;
+  stride: number;
 }
 
 interface BeeRoute {
@@ -1231,31 +1295,38 @@ function gateAxis(state: FarmState, x: number, z: number) {
   return east + west >= south + north ? 0 : 1;
 }
 
-function markerArt(base: string, kind: "tile" | "step" | "target" | "inspect" | "frame" | "ring") {
+function markerArt(base: string, kind: "tile" | "step" | "target" | "inspect" | "frame" | "ring" | "hover_ring" | "focus") {
   const { canvas, context: g } = makeCanvas(128);
   g.scale(128, 128);
   g.strokeStyle = base;
   g.fillStyle = base;
+  g.lineCap = g.lineJoin = "round";
+  const stroke = (path: Path2D, outer: number, inner: number, ink = base) => {
+    g.strokeStyle = P.ink;
+    g.lineWidth = outer;
+    g.stroke(path);
+    g.strokeStyle = ink;
+    g.lineWidth = inner;
+    g.stroke(path);
+  };
   if (kind === "tile" || kind === "frame" || kind === "ring") {
     const outline = new Path2D(kind === "ring"
       ? "M.09 .51 C.09 .25 .29 .1 .51 .1 C.75 .1 .91 .27 .91 .51 C.91 .75 .72 .9 .49 .9 C.25 .9 .09 .75 .09 .51Z"
       : "M.07 .15 Q.08 .06 .17 .07 L.84 .06 Q.94 .07 .94 .17 L.93 .85 Q.9 .94 .82 .94 L.16 .92 Q.065 .91 .06 .83Z");
-    g.globalAlpha = kind === "frame" ? .05 : kind === "ring" ? .14 : .24;
+    g.globalAlpha = kind === "tile" ? .19 : .08;
     g.fill(outline);
     g.globalAlpha = 1;
-    g.lineWidth = kind === "tile" ? .032 : .066;
-    g.strokeStyle = "#49332bdd";
-    g.stroke(outline);
-    g.strokeStyle = base;
-    g.lineWidth = kind === "tile" ? .015 : .041;
-    g.stroke(outline);
+    stroke(outline, kind === "tile" ? .075 : .089, kind === "tile" ? .035 : .047);
     if (kind === "ring") {
-      inkStroke(g, base, .017, .22, .23, .11, -.068);
-      inkStroke(g, base, .017, .77, .76, -.11, .067);
+      const brush = new Path2D("M.11 .40 Q.15 .22 .33 .14 M.66 .87 Q.84 .80 .89 .62");
+      stroke(brush, .091, .038, P.cream);
     } else {
-      inkStroke(g, base, .016, .11, .31, .007, -.15);
-      inkStroke(g, base, .02, .87, .69, 0, .17);
+      const corners = new Path2D("M.066 .26 L.07 .15 Q.08 .06 .17 .07 L.28 .068 M.74 .062 L.84 .06 Q.94 .07 .94 .17 L.939 .28 M.931 .74 L.93 .85 Q.9 .94 .82 .94 L.71 .937 M.27 .923 L.16 .92 Q.065 .91 .06 .83 L.061 .72");
+      stroke(corners, .084, kind === "tile" ? .037 : .058, P.cream);
     }
+  } else if (kind === "hover_ring") {
+    const arcs = new Path2D("M.11 .55 C.09 .34 .24 .16 .43 .12 M.60 .13 Q.79 .16 .88 .36 M.88 .58 C.85 .77 .69 .87 .51 .88 M.34 .85 Q.18 .79 .13 .66");
+    stroke(arcs, .088, .038);
   } else if (kind === "step") {
     for (const [x, z] of [[.37, .67], [.63, .38]]) {
       g.beginPath();
@@ -1265,14 +1336,15 @@ function markerArt(base: string, kind: "tile" | "step" | "target" | "inspect" | 
       g.ellipse(x - .02, z + .2, .067, .07, -.24, 0, TAU);
       g.fill();
     }
-  } else if (kind === "inspect") {
-    const ring = new Path2D("M.22 .54 C.2 .32 .34 .23 .51 .24 C.7 .24 .79 .36 .78 .52 C.77 .7 .62 .78 .47 .77 C.3 .77 .23 .67 .22 .54Z");
-    g.strokeStyle = "#49332b66";
-    g.lineWidth = .042;
-    g.stroke(ring);
-    g.strokeStyle = base;
-    g.lineWidth = .021;
-    g.stroke(ring);
+  } else if (kind === "inspect" || kind === "focus") {
+    const corners = new Path2D(kind === "inspect"
+      ? "M.10 .33 L.10 .18 Q.10 .10 .19 .10 L.34 .10 M.66 .10 H.81 Q.90 .10 .90 .19 V.34 M.90 .66 V.81 Q.90 .90 .81 .90 H.66 M.34 .90 H.19 Q.10 .90 .10 .81 V.66"
+      : "M.19 .34 Q.24 .23 .35 .18 M.66 .18 Q.77 .23 .82 .34 M.82 .65 Q.77 .76 .65 .82 M.34 .82 Q.23 .77 .18 .65");
+    stroke(corners, .085, .044);
+    if (kind === "focus") {
+      const ticks = new Path2D("M.50 .13 V.26 M.50 .74 V.87 M.13 .50 H.26 M.74 .50 H.87");
+      stroke(ticks, .087, .043);
+    }
   } else {
     g.lineWidth = .028;
     for (const radius of [.24, .42]) {
@@ -1308,6 +1380,7 @@ export class FarmScene {
   private readonly atlas = new StyleBAtlas();
   private readonly tileArt = new Map<number, TileArt>();
   private readonly gateAngles = new Map<number, number>();
+  private readonly fishSwims = new Map<number, FishSwim>();
   private readonly animalArt = new Map<string, AnimalArt>();
   private readonly farmers = new Map<string, FarmerArt>();
   private readonly companionArt = new Map<string, CompanionArt>();
@@ -1318,6 +1391,7 @@ export class FarmScene {
   private mapLens: MapLensMode = "none";
   private readonly figureRoot = new THREE.Group();
   private readonly overlayRoot = new THREE.Group();
+  private readonly basketRoutes = new BasketRoutes();
   private readonly solidMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly effectMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly geometries = new Map<number, THREE.PlaneGeometry>();
@@ -1381,20 +1455,23 @@ export class FarmScene {
   private readonly placementFrames: GroundMesh[] = [];
   private readonly planFrames: GroundMesh[] = [];
   private readonly planGhosts: ArtMesh[] = [];
-  private readonly hoverMark: ArtMesh;
+  private readonly hoverMark: GroundMesh;
   private readonly ghost: ArtMesh;
   private readonly selectionMark: GroundMesh;
+  private readonly focusMark: GroundMesh;
   private readonly dropMark: GroundMesh;
   private readonly carriedAnimal: ArtMesh;
   private readonly carryShadow: GroundMesh;
   private readonly pathArt = markerArt("#fff2c2d9", "step");
   private readonly activeArt = markerArt("#ffeaa6f7", "target");
-  private readonly hoverArt = markerArt("#fff0ad", "tile");
-  private readonly inspectArt = markerArt("#fff0adc7", "inspect");
+  private readonly hoverArt = markerArt(P.paper, "tile");
+  private readonly inspectArt = markerArt(P.cream, "inspect");
+  private readonly hoverRingArt = markerArt(P.cream, "hover_ring");
   private readonly dragArt = markerArt("#f8c962", "tile");
   private readonly gapArt = markerArt("#e9704d", "target");
-  private readonly selectionRingArt = markerArt("#ffcf61", "ring");
-  private readonly selectionFrameArt = markerArt("#ffcf61", "frame");
+  private readonly selectionRingArt = markerArt(P.wheat, "ring");
+  private readonly selectionFrameArt = markerArt(P.wheat, "frame");
+  private readonly focusArt = markerArt(P.cream, "focus");
   private readonly dropArt = {
     pen: markerArt("#4E8A52", "ring"),
     open: markerArt("#E6A83A", "ring"),
@@ -1406,6 +1483,8 @@ export class FarmScene {
   private readonly reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   private readonly lifecycle = new AbortController();
   private hoverTile: TilePoint | null = null;
+  private hoverPick: Pick | null = null;
+  private focusCue: (TilePoint & { startedAt: number; farm: string }) | null = null;
   private lastHoverId: number | null = null;
   private pointerOver = false;
   private lastHoverRefresh = 0;
@@ -1429,6 +1508,7 @@ export class FarmScene {
   private elapsed = 0;
   private worldKey = "";
   private penKey = "";
+  private penOccupancy?: ReturnType<typeof buildPenOccupancy>;
   private previousTiles = new Set<number>();
   private previousTime = 0;
   private lastWorldUpdate = -1;
@@ -1450,18 +1530,18 @@ export class FarmScene {
     this.rainbow = this.effect(this.atlas.rainbow(), this.scene);
     // An upright bow over the far meadow stays in place as the camera pans and zooms.
     this.rainbow.position.set(WORLD_SIZE * .30, 1.9, WORLD_SIZE * .30);
-    this.rainbow.rotation.y = Math.PI / 4;
     this.rainbow.scale.set(16, 7, 1);
+    this.rainbow.rotation.y = Math.PI / 4;
     this.terrain = new Terrain(this.scene);
-    this.scene.add(this.figureRoot, this.overlayRoot, this.penTint);
-    this.hoverMark = this.effect(this.hoverArt, this.overlayRoot);
-    this.hoverMark.renderOrder = 5;
+    this.scene.add(this.figureRoot, this.overlayRoot, this.penTint, this.basketRoutes);
+    this.hoverMark = this.makeGroundMark(this.hoverArt, .053, 5);
     this.ghost = this.effect(this.atlas.crop("turnip", 0, 0), this.overlayRoot);
     this.ghost.material = new THREE.MeshBasicMaterial({
       map: this.ghost.material.map, transparent: true, opacity: .68, alphaTest: .13, depthWrite: false, side: THREE.DoubleSide,
     });
     this.ghost.renderOrder = 6;
     this.selectionMark = this.makeGroundMark(this.selectionRingArt, .065, 6);
+    this.focusMark = this.makeGroundMark(this.focusArt, .082, 7);
     this.dropMark = this.makeGroundMark(this.dropArt.open, .075, 7);
     this.carriedAnimal = this.effect(this.atlas.animal("chicken", "idle", 0), this.overlayRoot);
     this.carriedAnimal.material = this.carriedAnimal.material.clone();
@@ -1522,10 +1602,14 @@ export class FarmScene {
 
   focusOn(x: number, z: number) {
     this.target.set(clamp(x, 0, WORLD_SIZE), 0, clamp(z, 0, WORLD_SIZE));
+    this.panVelocity.set(0, 0);
+    const state = this.options.getState();
+    this.focusCue = { x: this.target.x, z: this.target.z, startedAt: this.elapsed, farm: state.id + "/" + state.seed };
   }
 
   resetCamera() {
     this.panVelocity.set(0, 0);
+    this.focusCue = null;
     this.target.copy(HOME_CENTER);
     this.targetSpan = this.homeSpan();
   }
@@ -1541,6 +1625,7 @@ export class FarmScene {
   }
 
   setHoveredTile(tile: TilePoint | null) {
+    if (tile?.x !== this.hoverTile?.x || tile?.z !== this.hoverTile?.z) this.hoverPick = null;
     this.hoverTile = tile;
   }
 
@@ -1675,7 +1760,7 @@ export class FarmScene {
       ...this.shadowLight,
       uMap: { value: art.texture }, uShadowUv: { value: new THREE.Matrix3() },
       uContact: { value: new THREE.Vector4() }, uAnnexContact: { value: new THREE.Vector4() },
-      uFacing: { value: 1 }, uHasCast: { value: false },
+      uFacing: { value: 1 }, uHasCast: { value: false }, uOpacity: { value: 1 },
     }) : null;
     return { mesh, art, shadow, contact, billboard, scale };
   }
@@ -1688,10 +1773,26 @@ export class FarmScene {
     if (figure.shadow) figure.shadow.material.uniforms.uMap.value = art.texture;
   }
 
-  private removeFigure({ mesh, shadow }: Figure) {
+  private setFigureOpacity(figure: Figure, opacity: number) {
+    const { mesh, art, shadow } = figure;
+    mesh.visible = opacity > .02;
+    if (opacity < 1) {
+      const fade = figure.fadeMaterial ??= this.effectMaterial(art).clone();
+      fade.map = art.texture;
+      fade.color.copy(this.tint);
+      fade.opacity = opacity;
+      mesh.material = fade;
+    } else {
+      mesh.material = this.solidMaterial(art);
+    }
+    if (shadow) shadow.material.uniforms.uOpacity.value = opacity;
+  }
+
+  private removeFigure({ mesh, shadow, fadeMaterial }: Figure) {
     mesh.removeFromParent();
     shadow?.removeFromParent();
     shadow?.material.dispose();
+    fadeMaterial?.dispose();
   }
 
   private removeFarmer({ figure, cargo, hitch, chatter, workRing }: FarmerArt) {
@@ -1825,13 +1926,14 @@ export class FarmScene {
     });
   }
 
-  private placeGroundMark(mark: GroundMesh, art: StyleBSprite, x: number, z: number, size: number, opacity: number, outside = false) {
-    const left = x - size / 2, top = z - size / 2;
+  private placeGroundMark(mark: GroundMesh, art: StyleBSprite, x: number, z: number, width: number, opacity: number,
+    outside = false, depth = width) {
+    const left = x - width / 2, top = z - depth / 2;
     const uniforms = mark.material.uniforms;
     uniforms.uMap.value = art.texture;
-    uniforms.uBounds.value.set(left, top, size, size);
+    uniforms.uBounds.value.set(left, top, width, depth);
     uniforms.uOpacity.value = opacity;
-    this.placeGroundDecal(mark, left, top, x + size / 2, z + size / 2, outside);
+    this.placeGroundDecal(mark, left, top, x + width / 2, z + depth / 2, outside);
   }
 
   private applyFoundation(mesh: GroundMesh, pad?: FoundationArt) {
@@ -1887,10 +1989,11 @@ export class FarmScene {
     const workshop = contact === "workshop";
     const wide = contact === "stand" || contact === "bench" || contact === "cart" || contact === "giant";
     const contactZ = figure.pad ? z : foundation ? z + .78 : warehouse ? z + .22 : pier ? z + .26 : shelter ? z + .35 : workshop ? z + .15 : z;
-    const across = figure.pad ? (figure.pad.w + figure.pad.h) * .30 : contact ? width * (pier ? .25 : workshop || wide ? .35 : .29) : 0;
+    const across = figure.pad ? (figure.pad.w + figure.pad.h) * .30 : contact === "tree" ? Math.min(.32, width * .29)
+      : contact ? width * (pier ? .25 : workshop || wide ? .35 : .29) : 0;
     const along = figure.pad ? Math.min(figure.pad.w, figure.pad.h) * .52 : contact
       ? (foundation ? .91 : warehouse || workshop ? .68 : shelter ? .60
-        : contact === "bench" ? .21 : contact === "giant" ? .52 : Math.min(.44, width * .15 + .045))
+        : contact === "bench" ? .21 : contact === "giant" ? .52 : Math.min(contact === "tree" ? .24 : .44, width * .15 + .045))
       : 0;
     uniforms.uContact.value.set(contactX, contactZ, across, along);
     const reach = Math.hypot(across, along) * Math.SQRT1_2;
@@ -1989,14 +2092,14 @@ export class FarmScene {
       if (!isFence(neighbor)) return "-";
       return neighbor?.structure?.type === "gate" ? "g" + gateAxis(state, x + dx, z + dz) : "f";
     }).join("") : "";
-    const seasonal = structure?.type === "wild_tree" || crop?.id === "blueberry" || crop?.id === "cherry_tree"
-      || Boolean(crop && CROP_CATALOG[crop.id].isTree && growthStage(crop.growth) >= 2)
+    const seasonal = structure?.type === "wild_tree" || crop?.id === "blueberry" || Boolean(crop && CROP_CATALOG[crop.id].isTree)
       || (!crop && !structure && (tile.ground === "grass" || tile.ground === "meadow_flower"));
     return [tile.ground, tile.elevation, tile.wildflower > .49, tile.grazed > .52, seasonal && (state.clock.season ?? "spring"),
       crop?.id, crop && growthStage(crop.growth), crop?.nibbled, crop?.variantSeed, crop?.isGiant,
       structure?.type, structure?.isPart, structure?.footprintW, structure?.footprintH, crop?.quality, crop?.cultivar, crop && crop.growth >= 1, structure?.type === "gate" ? structure.placedAt : null, structure?.damaged, structure?.variantSeed,
       structure?.type === "trough" && (structure.feedLevel ?? .5) < .25,
       structure?.type === "barn" && state.farmhouseTier, structure?.type === "farm_stand" && fairStand(state),
+      structure?.type === "wild_tree" && wildTreeForm(structure.treeAge, structure.treeDead),
       structure?.type === "hedgerow" && this.hedgeLinks(state, x, z), structure?.overgrown,
       tile.ground === "water" && Boolean(tile.fish), connections, pest?.type,
       tile.onFire === true, tile.flooded === true ? floodedBank(state, tile) : ""].join("/");
@@ -2207,7 +2310,7 @@ export class FarmScene {
       const art = this.atlas.crop(crop.id, stage, tileVariant(crop.variantSeed), season, cultivar, giant);
       const scale = (tree ? (stage === 2 ? .0165 : .020) : crop.id === "wheat" ? .0192 : .021)
         * (giant ? (crop.id === "honeydew" ? 1.23 : 1.72) : crop.nibbled ? .87 : 1);
-      const figure = add(art, scale, stage >= 2 || (tree && stage === 1), x, z, 0, giant ? "giant" : "base");
+      const figure = add(art, scale, stage >= 2 || (tree && stage === 1), x, z, 0, giant ? "giant" : tree ? "tree" : "base");
       const detail = giant ? addEffect(this.atlas.decoration("machine_sparkle"), 2, true) : undefined;
       animated.push({ figure, type: giant ? "giant" : "foliage", x, z, phase, detail });
       if (cultivar) {
@@ -2234,11 +2337,13 @@ export class FarmScene {
         const lowFeed = type === "trough" && (structure.feedLevel ?? .5) < .25;
         const contact = type === "barn" ? "foundation" : type === "warehouse" ? "warehouse"
           : type === "coop" ? "shelter" : type === "fishing_booth" ? "pier" : isWorkshop(type) ? "workshop"
-            : type === "farm_stand" ? "stand" : type === "bench" ? "bench" : "base";
+            : type === "farm_stand" ? "stand" : type === "bench" ? "bench" : type === "wild_tree" ? "tree" : "base";
+        const treeForm = type === "wild_tree" ? wildTreeForm(structure.treeAge, structure.treeDead) : undefined;
         const figure = add(this.atlas.structure(type, false, lowFeed, season, {
           farmhouseTier: state.farmhouseTier, fair: type === "farm_stand" && fairStand(state),
           hedgeLinks: type === "hedgerow" ? this.hedgeLinks(state, tile.x, tile.z) : 0,
           overgrown: structure.overgrown,
+          treeForm, treeVariant: tileVariant(structure.variantSeed),
         }), scale * (type === "wild_tree" ? .86 + rand() * .23 : 1),
           true, x, z, rise, contact);
         if (BUILDING_SCALE[type]) {
@@ -2248,7 +2353,7 @@ export class FarmScene {
             if (figure.shadow) this.applyFoundation(figure.shadow, pad);
           }
         }
-        if (type === "wild_tree") animated.push({ figure, type: "foliage", x, z, phase });
+        if (type === "wild_tree" && treeForm !== "stump") animated.push({ figure, type: "foliage", x, z, phase });
         if (type === "windmill") {
           const rotor = this.makeFigure(this.atlas.decoration("windmill_sails"), 1, group, true, null);
           if (pad && rotor.shadow) this.applyFoundation(rotor.shadow, pad);
@@ -2266,11 +2371,11 @@ export class FarmScene {
           animated.push({ figure, type, x, z, phase, droplets });
         }
         if (type === "lantern" || type === "warehouse") {
-          const detail = addEffect(this.atlas.decoration("glow"), 2, true);
+          const detail = addEffect(this.atlas.lanternLights(type), 2, true);
           detail.material.blending = THREE.AdditiveBlending;
           const spill = type === "warehouse"
-            ? this.lightPool(group, x, z, w * .83, h * .69, "#ffc078", pad)
-            : this.lightPool(group, x + .19, z + .13, 1.7, 1.42, "#f6b960");
+            ? this.lightPool(group, x + w * .26, z + h * .41, w * .97, h * .76, "#ffc078", pad)
+            : this.lightPool(group, x + .23, z + .15, 1.86, 1.58, "#edb66d");
           materials.push(spill.material);
           animated.push({ figure, type, x, z, phase, detail, spill });
         }
@@ -2312,15 +2417,13 @@ export class FarmScene {
           const output = workshop ? addEffect(this.atlas.workshopOutput(type), 3, true) : undefined;
           const droplets = workshop ? Array.from({ length: 6 }, () =>
             addEffect(this.atlas.decoration(type === "smokehouse" ? "hearth_smoke" : "workshop_steam"), 3, true)) : undefined;
-          if (type === "smokehouse") {
-            animated.push({ figure, type, x, z, phase, output, droplets });
-          } else {
-            const detail = addEffect(this.atlas.workshopLights(type), 2, true);
-            detail.material.blending = THREE.AdditiveBlending;
-            const spill = this.lightPool(group, x, z, w * .82, h * .76, "#f6b960", pad);
-            materials.push(spill.material);
-            animated.push({ figure, type, x, z, phase, detail, spill, output, droplets });
-          }
+          const detail = addEffect(this.atlas.workshopLights(type), 2, true);
+          detail.material.blending = THREE.AdditiveBlending;
+          const stand = type === "farm_stand", smokehouse = type === "smokehouse";
+          const spill = this.lightPool(group, x + w * (stand || smokehouse ? .27 : -.13), z + h * .44,
+            w * (smokehouse ? .62 : stand ? 1.02 : .92), Math.max(1.15, h * .84), "#f2b873", pad);
+          materials.push(spill.material);
+          animated.push({ figure, type, x, z, phase, detail, spill, output, droplets });
         }
         if (type === "greenhouse") {
           const detail = addEffect(this.atlas.greenhouseLights(), 2, true);
@@ -2337,18 +2440,21 @@ export class FarmScene {
           animated.push({ figure, type, x, z, phase, detail, droplets });
         }
         if (type === "sprinkler") {
+          const rotor = this.makeFigure(this.atlas.decoration("sprinkler_arm"), 1, group, true, null);
+          figures.push(rotor);
           const droplets = Array.from({ length: 24 }, () => addEffect(this.atlas.decoration("mist"), 2));
-          animated.push({ figure, type, x, z, phase, droplets });
+          animated.push({ figure, type, x, z, phase, rotor, angle: phase, droplets });
         }
       }
     }
     if (!crop && !structure && tile.grazed <= .52 && (tile.ground === "grass" || tile.ground === "meadow_flower")) {
-      const flowers = tile.ground === "meadow_flower" || tile.wildflower > .49;
-      if ((flowers && rand() < .58) || (!flowers && rand() < .21)) {
+      const cover = MEADOW_COVER[season];
+      const flowers = cover.flowers > 0 && (tile.ground === "meadow_flower" || tile.wildflower > .49);
+      if (rand() < (flowers ? cover.flowers : cover.grass)) {
         const px = x + (rand() - .5) * .63, pz = z + (rand() - .5) * .63;
         const figure = add(this.atlas.decoration(flowers ? "wildflowers" : "grass", Math.floor(rand() * 3), season),
-          .012 + rand() * .005, false, px, pz);
-        animated.push({ figure, type: "foliage", x: px, z: pz, phase });
+          (.012 + rand() * .005) * cover.spriteScale, false, px, pz);
+        if (season !== "winter") animated.push({ figure, type: "foliage", x: px, z: pz, phase });
       }
     }
     if (pest) {
@@ -2373,6 +2479,7 @@ export class FarmScene {
     const newFarm = this.worldKey !== identity;
     if (newFarm) {
       this.worldKey = identity;
+      this.hoverPick = null;
       for (const tile of this.tileArt.values()) this.removeTile(tile);
       this.tileArt.clear();
       this.gateAngles.clear();
@@ -2395,6 +2502,8 @@ export class FarmScene {
       this.penKey = "";
     }
     const reshaped = this.terrain.update(state, this.mapLens);
+    this.basketRoutes.sync(state, this.mapLens === "logistics", (x, z) => this.terrain.height(x, z));
+    this.penOccupancy = state.animals.length ? buildPenOccupancy(state) : undefined;
     const present = new Set<number>();
     let rippleIndex = 0, pondCount = 0;
     this.soilTiles.length = this.waterTiles.length = 0;
@@ -2411,20 +2520,25 @@ export class FarmScene {
       if (tile.ground === "soil") this.soilTiles.push(tile);
       if (tile.ground === "water") this.waterTiles.push(tile);
       const narrow = Boolean(tile.hasDitch && tile.ditchWet && !tile.ditchClogged);
-      const pond = tile.ground === "water" && !tile.fish && (tile.x + 2 * tile.z) % 7 === 0 && pondCount < 80
-        && DIRECTIONS.some(([dx, dz]) => getTile(state, tile.x + dx, tile.z + dz)?.ground !== "water");
+      const pond = !narrow && tile.ground === "water" && !tile.fish && (tile.x + 2 * tile.z) % 5 === 0 && pondCount < 80;
       if (narrow || pond) {
         if (pond) pondCount++;
         const arm = narrow && tile.ground === "path" ? DIRECTIONS.find(([dx, dz]) => {
           const neighbor = getTile(state, tile.x + dx, tile.z + dz);
           return neighbor?.hasDitch || ditchSource(neighbor);
         }) : undefined;
-        const x = tile.x + (narrow ? .5 + (arm?.[0] ?? 0) * .26 : .29 + .43 * ((index * .418) % 1));
-        const z = tile.z + (narrow ? .5 + (arm?.[1] ?? 0) * .26 : .31 + .35 * ((index * .659) % 1));
+        const x = tile.x + (narrow ? .5 + (arm?.[0] ?? 0) * .26 : .38 + .24 * ((index * .418) % 1));
+        const z = tile.z + (narrow ? .5 + (arm?.[1] ?? 0) * .26 : .39 + .22 * ((index * .659) % 1));
         let entry = this.pondRipples[rippleIndex];
         if (!entry) {
-          entry = { x, z, mesh: this.effect(this.atlas.decoration("ripple"), this.overlayRoot), phase: index * .387, narrow };
+          const art = this.atlas.decoration(narrow ? "ripple" : "pond_surface");
+          entry = { x, z, mesh: this.effect(art, this.overlayRoot), phase: index * .387, narrow };
+          if (!narrow) entry.mesh.material = entry.mesh.material.clone();
           this.pondRipples.push(entry);
+        } else if (entry.narrow !== narrow) {
+          if (!entry.narrow) entry.mesh.material.dispose();
+          const material = this.effectMaterial(this.atlas.decoration(narrow ? "ripple" : "pond_surface"));
+          entry.mesh.material = narrow ? material : material.clone();
         }
         entry.x = x;
         entry.z = z;
@@ -2441,7 +2555,11 @@ export class FarmScene {
       this.gateAngles.delete(index);
     }
     this.previousTiles = present;
-    while (this.pondRipples.length > rippleIndex) this.pondRipples.pop()?.mesh.removeFromParent();
+    while (this.pondRipples.length > rippleIndex) {
+      const entry = this.pondRipples.pop()!;
+      entry.mesh.removeFromParent();
+      if (!entry.narrow) entry.mesh.material.dispose();
+    }
 
     const penKey = state.tiles.flatMap(tile => tile.enclosureId == null ? [] : [tileIndex(tile.x, tile.z)]).join(",");
     if (reshaped || penKey !== this.penKey) {
@@ -2595,8 +2713,13 @@ export class FarmScene {
       }
       if (pond) {
         const fish = tile?.ground === "water" ? tile.fish : null;
-        if (fish) this.animateFish(pond, tile.x + .5, tile.z + .5, fish, t);
-        else for (const mesh of [pond.swimmer, pond.shimmer, ...pond.feed]) mesh.visible = false;
+        if (fish) {
+          const swim = this.swimFish(state, index, tile.x, tile.z, fish, t, dt);
+          this.animateFish(pond, swim.x, swim.z, fish, t, swim.heading);
+        } else {
+          this.fishSwims.delete(index);
+          for (const mesh of [pond.swimmer, pond.shimmer, ...pond.feed]) mesh.visible = false;
+        }
       }
       for (const entry of animated) {
         const { figure, type, x, z, phase, detail, rotor, droplets, spill, output } = entry;
@@ -2665,21 +2788,14 @@ export class FarmScene {
           }
         } else if ((type === "lantern" || type === "warehouse") && detail && spill) {
           const warehouse = type === "warehouse";
-          const pulse = Math.sin(t * 5.5 + phase);
-          const light = this.nightAmount * ((active ? 1.15 : .67) + (winter ? .32 : 0)) + (active ? .15 : 0)
-            + this.blizzardAmount * (warehouse ? .21 : .40);
-          detail.visible = spill.visible = light > .055;
+          const night = THREE.MathUtils.smoothstep(this.nightAmount + this.rainAmount * .07, winter ? .015 : .035, .54);
+          const flicker = this.reducedMotion ? 1 : .97 + .03 * Math.sin(t * 4.7 + phase);
+          const light = clamp(night + this.blizzardAmount * (warehouse ? .19 : .33) + (active ? .21 : 0), 0, 1);
+          detail.visible = spill.visible = light > .008;
           if (detail.visible) {
-            const radius = (warehouse ? .74 : active ? 1.18 : .82) + .05 * pulse;
-            const [lampX, lampY] = warehouse ? WAREHOUSE_LANTERN : [10, -20];
-            detail.position.copy(figure.mesh.position)
-              .addScaledVector(this.cameraRight, lampX * figure.scale)
-              .addScaledVector(this.cameraUp, -lampY * figure.scale)
-              .addScaledVector(this.cameraToward, .04);
-            detail.quaternion.copy(this.camera.quaternion);
-            detail.scale.set(radius, radius, 1);
-            detail.material.opacity = Math.min(.95, light) * (.88 + pulse * .09);
-            spill.material.uniforms.uIntensity.value = light * (.45 + pulse * .055);
+            this.alignBuildingLight(figure, detail);
+            detail.material.opacity = light * flicker;
+            spill.material.uniforms.uIntensity.value = light * flicker * (warehouse ? .57 : active ? .82 : .74);
           }
         } else if (type === "eco" && detail && spill) {
           detail.visible = spill.visible = active;
@@ -2702,7 +2818,7 @@ export class FarmScene {
         } else if (isWorkshop(type) || type === "farm_stand") {
           const processing = structure?.batchState === "processing";
           if (output) {
-            output.visible = structure?.batchState === "ready";
+            output.visible = structure?.batchState === "ready" && !structure.line?.trip;
             if (output.visible) {
               const size = .68;
               output.position.copy(figure.mesh.position)
@@ -2719,15 +2835,17 @@ export class FarmScene {
               processing ? droplets.length : 0, type === "creamery" ? .61 : .82);
           }
           if (detail && spill) {
-            const night = THREE.MathUtils.smoothstep(this.nightAmount, winter ? .035 : .09, .62);
-            const pulse = .5 + .5 * Math.sin(t * 4.3 + phase);
-            const light = type === "farm_stand" ? .20 + night * (winter ? .89 : .70)
-              : processing ? .62 + night * .34 : 0;
+            const night = THREE.MathUtils.smoothstep(this.nightAmount + this.rainAmount * .06, winter ? .025 : .045, .57);
+            const stand = type === "farm_stand";
+            const smokehouse = type === "smokehouse";
+            const flicker = this.reducedMotion ? 1 : .97 + .03 * Math.sin(t * 4.3 + phase);
+            const light = smokehouse ? (processing ? lerp(.22, .83, night) : 0)
+              : stand ? lerp(.13, 1, night) : processing ? lerp(.49, 1, night) : night * .87;
             detail.visible = spill.visible = light > .008;
             if (detail.visible) {
               this.alignBuildingLight(figure, detail);
-              detail.material.opacity = light * (.85 + pulse * .13);
-              spill.material.uniforms.uIntensity.value = light * (.30 + pulse * .07);
+              detail.material.opacity = light * flicker;
+              spill.material.uniforms.uIntensity.value = light * flicker * (smokehouse ? .34 : stand ? .65 : .57) * lerp(.4, 1, night);
             }
           }
         } else if ((type === "coop" || type === "fishing_booth") && detail && spill) {
@@ -2785,12 +2903,26 @@ export class FarmScene {
             (structure?.compostCharge ?? 0) >= .5 ? droplets.length : 0, .43);
         } else if (type === "sprinkler" && droplets) {
           const misting = !!tile && isDitchFedTile(state, tile);
+          const spinRate = misting ? (active ? 5.4 : 2.8) * motion : .35 * motion;
+          entry.angle = (entry.angle ?? phase) + dt * spinRate;
+          if (rotor) {
+            const span = SPRINKLER_SPAN * figure.scale;
+            rotor.mesh.position.copy(figure.mesh.position)
+              .addScaledVector(this.cameraUp, SPRINKLER_HUB * figure.scale)
+              .addScaledVector(this.cameraToward, .055);
+            rotor.mesh.quaternion.copy(this.camera.quaternion);
+            rotor.mesh.rotateZ(entry.angle);
+            rotor.mesh.scale.set(span, span, 1);
+            rotor.mesh.visible = true;
+          }
           for (const [i, droplet] of droplets.entries()) {
             droplet.visible = misting && (active || i < 12);
             if (!droplet.visible) continue;
             const rate = active ? 1.32 : .81;
             const age = (t * rate + Math.floor(i / 3) * .132) % 1;
-            const spin = (t - age / rate) * (active ? 6.8 : 4.2) + phase + i % 3 * TAU / 3;
+            // Mist jets trail the rotating brass arms (two arms → half-turn offset).
+            const arm = entry.angle! + (i % 2) * Math.PI + (Math.floor(i / 2) % 3) * .18;
+            const spin = arm - age * (active ? 1.1 : .7);
             const reach = age * (active ? 1.92 : 1.36);
             const dx = Math.cos(spin) * reach, dz = Math.sin(spin) * reach;
             const rise = age * (1 - age) * (active ? 2.32 : 1.12) - age * age * .26;
@@ -2814,11 +2946,92 @@ export class FarmScene {
     }
   }
 
-  private animateFish(pond: PondArt, x: number, z: number, fish: PondFishInstance, t: number) {
+  /** Is (x, z) open pond water? */
+  private isWaterAt(state: FarmState, x: number, z: number) {
+    return getTile(state, Math.floor(x), Math.floor(z))?.ground === "water";
+  }
+
+  /** A straight swim from a to b stays over water the whole way (with a small bank margin). */
+  private swimLaneClear(state: FarmState, ax: number, az: number, bx: number, bz: number) {
+    const steps = Math.max(2, Math.ceil(Math.hypot(bx - ax, bz - az) / .2));
+    for (let i = 1; i <= steps; i++) {
+      const k = i / steps;
+      if (!this.isWaterAt(state, ax + (bx - ax) * k, az + (bz - az) * k)) return false;
+    }
+    return true;
+  }
+
+  /** Pick a fresh spot somewhere in the fish's connected pond it can swim to directly. */
+  private pickSwimTarget(state: FarmState, swim: FishSwim) {
+    const start = { x: Math.floor(swim.x), z: Math.floor(swim.z) };
+    const seen = new Set<number>([tileIndex(start.x, start.z)]);
+    const queue = [start];
+    for (let head = 0; head < queue.length && queue.length < 64; head++) {
+      const cell = queue[head];
+      for (const [dx, dz] of DIRECTIONS) {
+        const nx = cell.x + dx, nz = cell.z + dz;
+        const key = tileIndex(nx, nz);
+        if (seen.has(key) || getTile(state, nx, nz)?.ground !== "water") continue;
+        seen.add(key);
+        queue.push({ x: nx, z: nz });
+      }
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const cell = queue[Math.floor(Math.random() * queue.length)];
+      const tx = cell.x + .22 + Math.random() * .56;
+      const tz = cell.z + .22 + Math.random() * .56;
+      if (this.swimLaneClear(state, swim.x, swim.z, tx, tz)) {
+        swim.tx = tx;
+        swim.tz = tz;
+        return;
+      }
+    }
+    // Nowhere clear: drift around the middle of the current tile.
+    swim.tx = start.x + .3 + Math.random() * .4;
+    swim.tz = start.z + .3 + Math.random() * .4;
+  }
+
+  private swimFish(state: FarmState, index: number, homeX: number, homeZ: number, fish: PondFishInstance, t: number, dt: number) {
+    const key = `${fish.species}:${fish.stockedAt}:${fish.variantSeed}`;
+    let swim = this.fishSwims.get(index);
+    if (!swim || swim.key !== key || !this.isWaterAt(state, swim.x, swim.z)) {
+      swim = { key, x: homeX + .5, z: homeZ + .5, tx: homeX + .5, tz: homeZ + .5, heading: fish.variantSeed * TAU, restUntil: 0 };
+      this.fishSwims.set(index, swim);
+    }
+    if (this.reducedMotion) return swim;
+    const dx = swim.tx - swim.x, dz = swim.tz - swim.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance < .08) {
+      if (!swim.restUntil) swim.restUntil = t + .6 + Math.random() * 2.2;
+      if (t >= swim.restUntil) {
+        swim.restUntil = 0;
+        this.pickSwimTarget(state, swim);
+      }
+      return swim;
+    }
+    // Small fry dart quicker; grown fish cruise. Ease in as they arrive.
+    const cruise = (fish.species === "trout" ? .62 : .46) * lerp(1.25, .85, clamp(fish.growth, 0, 1));
+    const step = Math.min(distance, cruise * Math.min(1, distance / .35 + .35) * Math.min(dt, .1));
+    const nx = swim.x + dx / distance * step, nz = swim.z + dz / distance * step;
+    if (this.isWaterAt(state, nx, nz)) {
+      swim.x = nx;
+      swim.z = nz;
+    } else {
+      this.pickSwimTarget(state, swim);
+    }
+    // Turn smoothly toward the direction of travel (same convention as the old figure-eight).
+    const want = Math.atan2(-dz, dx);
+    let turn = want - swim.heading;
+    turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    swim.heading += turn * Math.min(1, dt * 5);
+    return swim;
+  }
+
+  private animateFish(pond: PondArt, x: number, z: number, fish: PondFishInstance, t: number, swimHeading: number) {
     const { swimmer, shimmer, feed } = pond;
     const time = t * (fish.species === "trout" ? 1.57 : 1.28) + fish.variantSeed * TAU;
-    const dx = .18 * Math.sin(time), dz = .13 * Math.sin(time * 2);
-    const heading = Math.atan2(-.26 * Math.cos(time * 2), .18 * Math.cos(time)) + .10 * Math.sin(t * 8 + time);
+    const dx = .03 * Math.sin(time), dz = .025 * Math.sin(time * 2);
+    const heading = swimHeading + .10 * Math.sin(t * 8 + time);
     const size = lerp(.42, 1, clamp(fish.growth, 0, 1));
     const tail = Math.round(2 * Math.sin(t * 9 + time));
     swimmer.material.map = this.atlas.fish(fish.species, tail).texture;
@@ -2883,10 +3096,11 @@ export class FarmScene {
     const ripple = this.effect(this.atlas.decoration("ripple"), this.overlayRoot);
     const splash = lovesWater ? this.effect(this.atlas.decoration("splash"), this.overlayRoot) : undefined;
     for (const icon of [product, alert, heart, sleep]) if (icon) icon.renderOrder = 4;
-    return { figure, product, alert, heart, sleep, ripple, splash };
+    const posture = ANIMAL_POSTURE[animalEmotion(animal)];
+    return { figure, postureHeight: posture.height, postureLean: posture.lean, product, alert, heart, sleep, ripple, splash };
   }
 
-  private animateAnimals(state: FarmState, t: number, carriedId: string | null) {
+  private animateAnimals(state: FarmState, t: number, dt: number, carriedId: string | null) {
     const present = new Set<string>();
     const now = Date.now();
     for (const animal of state.animals) {
@@ -2901,13 +3115,17 @@ export class FarmScene {
       const y = this.terrain.height(x, z);
       const baby = animal.isBaby;
       const size = baby ? lerp(.56, .76, clamp(animal.maturity ?? 0, 0, 1)) : 1;
-      const phase = t * (baby ? 11 : 8) + animal.variantSeed * TAU;
       const napping = animal.state === "napping";
       const moving = !napping && Math.hypot(animal.vx, animal.vz) > .10;
       const swimming = (species === "duck" || species === "goose") && getTile(state,
         clamp(Math.floor(x), 0, WORLD_SIZE - 1), clamp(Math.floor(z), 0, WORLD_SIZE - 1))?.ground === "water";
       const splashing = animal.state === "splashing";
       const prancing = animal.state === "prancing" && (species === "horse" || species === "goat");
+      const emotion = animalEmotion(animal);
+      const posture = ANIMAL_POSTURE[emotion];
+      const crowding = this.penOccupancy ? crowdingForAnimal(animal, this.penOccupancy) : "ok";
+      const tightness = crowding === "packed" ? 1 : crowding === "crowded" ? .55 : 0;
+      const phase = t * (baby ? 11 : 8) + animal.variantSeed * TAU;
       const stride = Math.sin(phase);
       let pose: AnimalPose = "idle";
       if (napping) pose = "nap";
@@ -2916,15 +3134,27 @@ export class FarmScene {
       else if (splashing && (species === "goose" || species === "pig" || species === "duck")) pose = "splashing";
       else if (prancing && (this.reducedMotion || stride > -.45)) pose = "prancing";
       else if (moving && !swimming) pose = stride > 0 ? "walk1" : "walk2";
+      const usesPosture = !swimming && !napping && !splashing && !prancing && pose !== "rooting" && pose !== "honking";
+      const shuffleAge = (t * lerp(.28, .46, tightness) + animal.variantSeed) % 1;
+      const shuffling = !this.reducedMotion && tightness > 0 && usesPosture && !moving && shuffleAge < .28;
+      const shuffle = shuffling ? Math.sin(shuffleAge / .28 * TAU) * tightness : 0;
+      if (shuffling) pose = shuffle > 0 ? "walk1" : "walk2";
       this.setArt(art.figure, this.atlas.animal(species, pose, tileVariant(animal.variantSeed), baby));
-      const breath = 1 + Math.sin(t * (napping ? 2 : 3.7) + animal.variantSeed * 6) * .025;
+      art.postureHeight = damp(art.postureHeight, usesPosture ? posture.height : 1, 8, dt);
+      art.postureLean = damp(art.postureLean, usesPosture ? posture.lean : 0, 8, dt);
+      const breathing = Math.sin(t * (usesPosture ? posture.pace : 2) + animal.variantSeed * TAU);
+      const breath = art.postureHeight + (this.reducedMotion ? 0 : breathing * (usesPosture ? posture.breath : .018));
+      const idleLift = emotion === "blissful"
+        ? size * .072 * Math.max(0, breathing) ** 3 : emotion === "content" ? .009 * breathing : 0;
       const bob = prancing ? Math.max(0, stride) ** 1.5 * (baby ? .18 : .26)
-        : moving || splashing ? Math.abs(stride) * (baby ? .14 : .09) : .008 * Math.sin(phase * .4);
+        : moving || splashing ? Math.abs(stride) * (baby ? .14 : .09) * (usesPosture ? 1 - .48 * tightness : 1)
+          : !this.reducedMotion && usesPosture ? idleLift * (1 - tightness) + .018 * Math.abs(shuffle) : 0;
       const screenDirection = animal.vx - animal.vz;
       const facing = Math.abs(screenDirection) > .045 ? Math.sign(screenDirection) : animal.facing;
       const rise = swimming ? -.074 * size + bob * .43 : bob;
-      this.placeFigure(art.figure, x, z, rise, pose === "rooting" ? -.055 : prancing ? -stride * .077
-        : moving || splashing ? stride * .035 : 0, facing, breath, size);
+      const actionLean = pose === "rooting" ? -.055 * facing : prancing ? -stride * .077
+        : moving || splashing ? stride * .035 : shuffle * .07;
+      this.placeFigure(art.figure, x, z, rise, art.postureLean * facing + actionLean, facing, breath, size);
       art.figure.mesh.visible = animal.id !== carriedId;
       if (!art.figure.mesh.visible) {
         if (art.figure.shadow) art.figure.shadow.visible = false;
@@ -2938,9 +3168,7 @@ export class FarmScene {
       if (art.product) art.product.visible = animal.productReady;
       art.alert.visible = animal.escaped;
       art.sleep.visible = napping && !art.alert.visible;
-      const recentPet = animal.lastPetAt > 0 && now - animal.lastPetAt < 4500;
-      const happy = animal.happiness >= 95 && (t + animal.variantSeed * 20) % 12 < 2.5;
-      art.heart.visible = recentPet || happy;
+      art.heart.visible = animal.lastPetAt > 0 && now - animal.lastPetAt < 4500;
       art.ripple.visible = swimming || splashing;
       if (art.product?.visible) this.placeBillboard(art.product, x, iconY + idleBob, z, .38, .35);
       if (art.alert.visible) this.placeBillboard(art.alert, x + (art.product?.visible ? .34 : 0), iconY + .11 + idleBob, z - .07, .46, .42);
@@ -2986,11 +3214,43 @@ export class FarmScene {
     const sleep = this.effect(this.atlas.status("zzz"), this.figureRoot);
     sleep.material = sleep.material.clone();
     sleep.renderOrder = 4;
-    return { figure, sleep, x: companion.x, z: companion.z, lean: 0 };
+    return { figure, sleep, x: companion.x, z: companion.z, lean: 0, clearance: 0 };
+  }
+
+  private companionClearance(state: FarmState, x: number, z: number, dx: number, dz: number) {
+    const reach = .43;
+    let clearance = 0;
+    for (let tz = Math.floor(z - reach); tz <= Math.floor(z + reach); tz++) {
+      for (let tx = Math.floor(x - reach); tx <= Math.floor(x + reach); tx++) {
+        const tile = getTile(state, tx, tz);
+        if (!isFence(tile)) continue;
+        const art = this.tileArt.get(tileIndex(tx, tz));
+        if (!art) continue;
+        if (!art.gate) {
+          // An isolated fence has a post but no rails to cross.
+          const post = Math.hypot(x - tx - .5, z - tz - .5) / reach;
+          clearance = Math.max(clearance, 1 - post * post);
+        }
+        for (const figure of art.figures) {
+          if (figure.billboard) continue;
+          const { position, quaternion, scale } = figure.mesh;
+          const axis = this.projectedRight.set(1, 0, 0).applyQuaternion(quaternion);
+          const normalSpeed = axis.x * dz - axis.z * dx;
+          if (Math.abs(normalSpeed) < .13) continue;
+          // Signed travel to the real rail keeps the apex above it in either direction.
+          const travel = ((x - position.x) * axis.z - (z - position.z) * axis.x) / normalSpeed;
+          if (Math.abs(travel) >= reach) continue;
+          const along = (x + dx * travel - position.x) * axis.x + (z + dz * travel - position.z) * axis.z;
+          if (Math.abs(along) <= scale.x * .5) clearance = Math.max(clearance, 1 - (travel / reach) ** 2);
+        }
+      }
+    }
+    return clearance;
   }
 
   private animateCompanions(state: FarmState, t: number, dt: number) {
     const present = new Set<string>();
+    const now = Date.now();
     for (const companion of state.companions ?? []) {
       present.add(companion.id);
       let entry = this.companionArt.get(companion.id);
@@ -3007,16 +3267,21 @@ export class FarmScene {
 
       const dog = species === "dog";
       const moving = distance > .014 && distance <= 2;
+      const railClearance = moving ? this.companionClearance(state, entry.x, entry.z, dx / distance, dz / distance) : 0;
+      const clearance = Math.max(railClearance, companionHopHeight(companion, now));
+      const lastClearance = entry.clearance;
+      entry.clearance = distance > 2 ? 0 : damp(lastClearance, clearance, 38, dt);
+      const jumping = entry.clearance > .06;
       // The simulation chooses a resting spot before the companion walks there.
       const approaching = moving && Math.hypot(x - companion.targetX, z - companion.targetZ) > .065;
-      const napping = companion.state === "napping" && !approaching;
-      const watching = companion.state === "watching_pond" && !approaching;
+      const napping = companion.state === "napping" && !approaching && !jumping;
+      const watching = companion.state === "watching_pond" && !approaching && !jumping;
       const bounding = companion.state === "herding" || companion.state === "chasing_pest" || companion.state === "playing";
       const walking = moving && !napping && !watching;
-      const pose = napping ? "nap" : bounding ? "active" : walking ? "walk" : "idle";
+      const pose = jumping ? "hop" : napping ? "nap" : bounding ? "active" : walking ? "walk" : "idle";
       const phase = t * (bounding ? 13 : walking ? 10 : 4.8) + variantSeed * TAU;
       const step = Math.sin(phase) >= 0 ? 0 : 1;
-      this.setArt(figure, this.atlas.companion(species, pose, tileVariant(variantSeed), watching ? 0 : step));
+      this.setArt(figure, this.atlas.companion(species, pose, tileVariant(variantSeed), jumping || watching ? 0 : step));
 
       let bearing = moving ? dx - dz : 0;
       if (watching) {
@@ -3026,8 +3291,10 @@ export class FarmScene {
       }
       const facing = Math.abs(bearing) > .025 ? Math.sign(bearing) : companion.facing;
       const hop = Math.abs(Math.sin(phase));
-      const bob = bounding ? (dog ? .245 : .18) * hop ** 1.5 : walking ? .067 * hop : 0;
-      const tilt = watching ? -.125 + Math.sin(phase * .48) * .025
+      const gaitBob = bounding ? (dog ? .245 : .18) * hop ** 1.5 : walking ? .067 * hop : 0;
+      const bob = lerp(gaitBob, dog ? 1.04 : .98, entry.clearance);
+      const tilt = jumping ? clamp((clearance - lastClearance) * .85, -.19, .19)
+        : watching ? -.125 + Math.sin(phase * .48) * .025
         : bounding ? Math.cos(phase) * .12 : walking ? Math.sin(phase) * .037 : 0;
       entry.lean = damp(entry.lean, tilt * facing, 14, dt);
       const breath = Math.sin(t * (napping ? 2.2 : 3.5) + variantSeed * TAU);
@@ -3085,14 +3352,16 @@ export class FarmScene {
       const paintedWorkPhase = this.reducedMotion ? (workKind === "build" ? .33 : .5) : workPhase;
 
       let { x, z } = farmer;
-      let travel = 0, gap = 0;
+      let travel = 0, gap = 0, moveDx = 0, moveDz = 0;
       if (entry) {
         const previous = entry.figure.mesh.position;
         gap = Math.hypot(x - previous.x, z - previous.z);
         if (gap <= 3) {
           x = damp(previous.x, x, 23, dt);
           z = damp(previous.z, z, 23, dt);
-          travel = Math.hypot(x - previous.x, z - previous.z);
+          moveDx = x - previous.x;
+          moveDz = z - previous.z;
+          travel = Math.hypot(moveDx, moveDz);
         } else {
           entry.walkPhase = .25;
           gap = 0;
@@ -3118,22 +3387,23 @@ export class FarmScene {
       entry.walkPhase = walkPhase;
       entry.work = workKind ? { kind: workKind, phase: workPhase, countdown } : undefined;
       const { figure } = entry;
+      const facing = farmer.facing;
       const motion = workKind ? FARMER_WORK_MOTION[workKind] : null;
       const stroke = workKind && !this.reducedMotion ? farmerWorkStroke(workKind, workPhase) : 0;
       const breath = pose === "idle" && !this.reducedMotion ? Math.sin(t * 2.3 + offset) : 0;
       const bounce = riding && moving && !this.reducedMotion ? .019 * Math.sin(walkPhase * TAU) ** 2 : 0;
       const bob = motion ? motion.bob * stroke : bounce;
-      const roll = (motion ? motion.roll * stroke : breath * .013) * farmer.facing;
+      const roll = (motion ? motion.roll * stroke : breath * .013) * facing;
       const stretch = motion ? 1 + motion.stretch * stroke : 1 + breath * .013;
-      this.placeFigure(figure, x, z, bob, roll, farmer.facing, stretch);
+      this.placeFigure(figure, x, z, bob, roll, facing, stretch);
       this.updateShadow(figure);
       const implement = riding && "hitchedImplement" in farmer ? farmer.hitchedImplement : null;
       if (implement) {
         const attachment = this.atlas.hitch(implement);
         const hitch = entry.hitch ??= this.makeFigure(attachment, figure.scale, this.figureRoot, false);
         this.setArt(hitch, attachment);
-        this.placeFigure(hitch, x, z, bob, 0, farmer.facing);
-        hitch.mesh.position.addScaledVector(this.cameraRight, -1.04 * farmer.facing)
+        this.placeFigure(hitch, x, z, bob, 0, facing);
+        hitch.mesh.position.addScaledVector(this.cameraRight, -1.04 * facing)
           .addScaledVector(this.cameraToward, -.025);
         hitch.mesh.visible = true;
       } else if (entry.hitch) {
@@ -3162,10 +3432,10 @@ export class FarmScene {
         cargo.geometry = this.geometry(cargoArt.pivotY);
         const carryScale = figure.scale * (riding ? .68 : .83);
         const [handX, handY] = riding ? [3, 21] : FARMER_CARRY_ANCHOR;
-        cargo.position.set(handX * figure.scale * farmer.facing, handY * figure.scale * stretch, .06)
+        cargo.position.set(handX * figure.scale * facing, handY * figure.scale * stretch, .06)
           .applyQuaternion(figure.mesh.quaternion).add(figure.mesh.position);
         cargo.quaternion.copy(figure.mesh.quaternion);
-        cargo.scale.set(cargoArt.pixelWidth * carryScale * farmer.facing, cargoArt.pixelHeight * carryScale, 1);
+        cargo.scale.set(cargoArt.pixelWidth * carryScale * facing, cargoArt.pixelHeight * carryScale, 1);
         cargo.visible = true;
       } else if (entry.cargo) {
         entry.cargo.visible = false;
@@ -3201,6 +3471,14 @@ export class FarmScene {
     }
   }
 
+  private animateMerchant(_state: FarmState) {
+    // Traveling merchant cart retired — clear any leftover figure.
+    if (this.merchant) {
+      this.removeFigure(this.merchant);
+      this.merchant = null;
+    }
+  }
+
   private animateVillage(state: FarmState, t: number, dt: number) {
     // Town / village horizon backdrop removed — keep meadow edge clear.
     if (this.horizon) {
@@ -3208,33 +3486,22 @@ export class FarmScene {
       this.horizon = null;
     }
     for (const puff of this.horizonSmoke) puff.visible = false;
-    const cart = state.merchantCart;
-    if (cart) {
-      const art = this.atlas.merchantCart(cart.requestItem);
-      this.merchant ??= this.makeFigure(art, .020, this.figureRoot, true, "cart");
-      this.setArt(this.merchant, art);
-      this.placeFigure(this.merchant, cart.x + .5, cart.z + .5);
-      this.updateShadow(this.merchant);
-    } else if (this.merchant) {
-      this.removeFigure(this.merchant);
-      this.merchant = null;
-    }
+    this.animateMerchant(state);
 
     const present = new Set<string>();
     for (const visitor of state.visitors ?? []) {
       present.add(visitor.id);
       const seed = Array.from(visitor.name).reduce((hash, letter) => hash * 31 + letter.charCodeAt(0), 0) >>> 0;
-      const stride = Math.sin(t * 8.7 + seed % 29);
       const walking = visitor.state !== "browsing";
       const variation = Math.floor(seededInk(seed)() * 3);
-      const art = this.atlas.villager(visitor.accentColor, variation, walking && !this.reducedMotion ? (stride > 0 ? 1 : -1) : 0);
       let entry = this.visitors.get(visitor.id);
       if (!entry) {
+        const art = this.atlas.villager(visitor.accentColor, variation, 0);
         const reaction = this.effect(this.atlas.status("heart"), this.figureRoot);
         reaction.material = reaction.material.clone();
         reaction.renderOrder = 3;
-        entry = { figure: this.makeFigure(art, .0205, this.figureRoot, true), reaction, state: visitor.state, changedAt: t };
-        this.placeFigure(entry.figure, visitor.x, visitor.z);
+        entry = { figure: this.makeFigure(art, .0205, this.figureRoot, true), reaction, state: visitor.state, changedAt: t, stride: 0 };
+        this.placeFigure(entry.figure, visitor.x, visitor.z, 0, 0, visitor.state === "leaving" ? -1 : 1);
         this.visitors.set(visitor.id, entry);
       }
       if (entry.state !== visitor.state) {
@@ -3243,20 +3510,29 @@ export class FarmScene {
       }
       const { figure, reaction } = entry;
       const from = figure.mesh.position;
-      const facingX = visitor.x - from.x - (visitor.z - from.z);
-      const facing = Math.abs(facingX) > .016 ? Math.sign(facingX) : Math.sign(figure.mesh.scale.x);
       const x = damp(from.x, visitor.x, 15, dt), z = damp(from.z, visitor.z, 15, dt);
+      const dx = x - from.x, dz = z - from.z;
+      const distance = Math.hypot(dx, dz);
+      const moving = walking && distance > dt * .08;
+      const facing = !walking ? 1 : moving && distance > dt * .08
+        ? Math.sign(dx - dz) || Math.sign(figure.mesh.scale.x) || 1
+        : Math.sign(figure.mesh.scale.x) || 1;
+      if (moving) entry.stride = (entry.stride + distance * TAU / .84) % TAU;
+      const gait = moving && !this.reducedMotion ? Math.sin(entry.stride) : 0;
+      const art = this.atlas.villager(visitor.accentColor, variation, gait > .31 ? 1 : gait < -.31 ? -1 : 0);
       this.setArt(figure, art);
-      this.placeFigure(figure, x, z, walking && !this.reducedMotion ? .045 * Math.abs(stride) : 0, 0, facing);
+      this.placeFigure(figure, x, z, 0, 0, facing);
+      const opacity = 1 - THREE.MathUtils.smoothstep(z, WORLD_SIZE - .15, VILLAGE_ENTRANCE.z);
+      this.setFigureOpacity(figure, opacity);
       this.updateShadow(figure);
 
       const age = (t - entry.changedAt) / (this.reducedMotion ? .35 : 1);
       const coin = visitor.state === "leaving" && Boolean(visitor.boughtLabel?.includes("(+"));
-      reaction.visible = (visitor.state === "browsing" || coin) && age < (coin ? 1.25 : 2.1);
+      reaction.visible = opacity > 0.4 && (visitor.state === "browsing" || coin) && age < (coin ? 1.25 : 2.1);
       if (reaction.visible) {
         const pulse = clamp(age / (coin ? 1.25 : 2.1), 0, 1);
         reaction.material.map = this.atlas.status(coin ? "coin" : "heart").texture;
-        reaction.material.opacity = .92 * Math.sin(pulse * Math.PI);
+        reaction.material.opacity = .92 * Math.sin(pulse * Math.PI) * opacity;
         reaction.position.copy(figure.mesh.position)
           .addScaledVector(this.cameraRight, .29)
           .addScaledVector(this.cameraUp, 1.50 + .26 * pulse)
@@ -3669,12 +3945,16 @@ export class FarmScene {
   private animateWeather(state: FarmState, t: number) {
     const ripple = this.effectMaterial(this.atlas.decoration("ripple"));
     ripple.opacity = .56 + .2 * this.rainAmount - this.nightAmount * .19;
+    const clearLight = (1 - this.nightAmount * .92) * (1 - this.rainAmount * .76);
     for (const { mesh, x, z, phase, narrow } of this.pondRipples) {
-      const wave = .5 + .5 * Math.sin(t * 1.8 + phase);
-      const swell = narrow ? 0 : this.floodAmount * (.18 + wave * .12);
-      const size = narrow ? .10 + wave * .064 : .32 + wave * .36 + swell;
-      this.layFlat(mesh, x + (narrow ? .011 : .035) * Math.sin(t + phase), z, size, .58 * size,
-        narrow ? .018 : .036, .25 * Math.sin(phase));
+      const wave = .5 + .5 * Math.sin((this.reducedMotion ? 0 : t * (narrow ? 1.8 : .93)) + phase);
+      const size = narrow ? .10 + wave * .064 : .53 + wave * .13 + this.floodAmount * .09;
+      if (!narrow) {
+        const glint = this.reducedMotion ? .28 : wave ** 4;
+        mesh.material.opacity = .25 + clearLight * (.10 + .48 * glint);
+      }
+      this.layFlat(mesh, x, z, size, size * (narrow ? .58 : .95), narrow ? .018 : .035,
+        narrow ? .25 * Math.sin(phase) : Math.PI / 4 + .16 * Math.sin(phase));
     }
     const count = Math.floor(this.rainSeeds.length * this.rainAmount);
     this.rain.visible = count > 0 && !this.reducedMotion && state.clock.season !== "winter";
@@ -3860,7 +4140,7 @@ export class FarmScene {
     for (const cell of getFootprintTiles(x, z, w, h)) {
       const tile = getTile(state, cell.x, cell.z);
       const allowed = Boolean(tile && state.unlockedParcels.includes(tile.parcelId) && tile.ground !== "water"
-        && !tile.crop && !tile.structure && (type !== "tractor" || (tile.enclosureId == null && tile.ground !== "soil")));
+        && !tile.crop && (!tile.structure || isClearableNature(tile)) && (type !== "tractor" || (tile.enclosureId == null && tile.ground !== "soil")));
       valid &&= allowed;
       const edges = Number(cell.x === x) | (Number(cell.x === x + w - 1) << 1)
         | (Number(cell.z === z) << 2) | (Number(cell.z === z + h - 1) << 3);
@@ -3970,50 +4250,58 @@ export class FarmScene {
     return pondGhostIndex;
   }
 
-  private updateSelection(state: FarmState, t: number) {
+  private placeActorMark(mark: GroundMesh, art: StyleBSprite, mesh: ArtMesh, farmer: boolean, opacity: number) {
+    const size = farmer ? 1.26 : Math.max(.88, .25 + Math.abs(mesh.scale.x) * .72);
+    this.placeGroundMark(mark, art, mesh.position.x, mesh.position.z, size, opacity);
+  }
+
+  private updateSelection(state: FarmState) {
     this.selectionMark.visible = false;
     this.applyFoundation(this.selectionMark);
     const target = this.options.selectedTarget;
     if (!target) return;
-    const pulse = this.reducedMotion ? 0 : Math.sin(t * 4.1);
-    const opacity = .9 + .1 * pulse;
     if (target.kind === "merchant") {
-      const cart = state.merchantCart;
-      if (this.merchant && cart) {
-        this.placeGroundMark(this.selectionMark, this.selectionRingArt, cart.x + .5, cart.z + .5, 2.06 * (1 + .042 * pulse), opacity);
+      const mesh = this.merchant?.mesh;
+      if (mesh?.visible) {
+        this.placeGroundMark(this.selectionMark, this.selectionRingArt, mesh.position.x, mesh.position.z,
+          2.25, mesh.material.opacity);
       }
       return;
     }
     if (target.kind === "building" || target.kind === "field") {
-      if (getTile(state, target.x, target.z)) {
-        const tile = target.kind === "building"
-          ? resolveStructureAnchor(state, target.x, target.z) : getTile(state, target.x, target.z);
-        const { w, h } = target.kind === "building" && tile?.structure ? placedFootprint(tile.structure) : { w: 1, h: 1 };
-        if (tile) {
-          this.placeGroundMark(this.selectionMark, this.selectionFrameArt, tile.x + w / 2, tile.z + h / 2, 1.1, opacity);
-          this.applyFoundation(this.selectionMark, this.tileArt.get(tileIndex(tile.x, tile.z))?.pad);
-          this.selectionMark.material.uniforms.uBounds.value.set(tile.x - .05, tile.z - .05, w + .1, h + .1);
-          this.placeGroundDecal(this.selectionMark, tile.x - .05, tile.z - .05, tile.x + w + .05, tile.z + h + .05);
-        }
+      const tile = target.kind === "building"
+        ? resolveStructureAnchor(state, target.x, target.z) : getTile(state, target.x, target.z);
+      if (tile) {
+        const { w, h } = target.kind === "building" && tile.structure ? placedFootprint(tile.structure) : { w: 1, h: 1 };
+        this.applyFoundation(this.selectionMark, this.tileArt.get(tileIndex(tile.x, tile.z))?.pad);
+        this.placeGroundMark(this.selectionMark, this.selectionFrameArt, tile.x + w / 2, tile.z + h / 2,
+          w + .14, 1, false, h + .14);
       }
       return;
     }
-    if (target.kind === "companion") {
-      const companion = this.companionArt.get(target.id);
-      if (companion) {
-        const size = .17 + Math.abs(companion.figure.mesh.scale.x) * .59;
-        this.placeGroundMark(this.selectionMark, this.selectionRingArt,
-          companion.x, companion.z, size * (1 + .047 * pulse), opacity);
-      }
+    const figure = target.kind === "companion" ? this.companionArt.get(target.id)?.figure
+      : target.kind === "animal" ? this.animalArt.get(target.id)?.figure : this.farmers.get(target.id)?.figure;
+    if (figure?.mesh.visible) {
+      this.placeActorMark(this.selectionMark, this.selectionRingArt, figure.mesh, target.kind === "farmer", 1);
+    }
+  }
+
+  private updateFocusCue(state: FarmState) {
+    this.focusMark.visible = false;
+    const cue = this.focusCue;
+    if (!cue) return;
+    const age = this.elapsed - cue.startedAt;
+    if (age >= 1.45 || cue.farm !== this.worldKey) {
+      this.focusCue = null;
       return;
     }
-    const actor = target.kind === "animal" ? state.animals.find(animal => animal.id === target.id)
-      : state.farmers?.find(farmer => farmer.id === target.id);
-    if (!actor) return;
-    const animalMesh = target.kind === "animal" ? this.animalArt.get(target.id)?.figure.mesh : undefined;
-    const size = animalMesh ? Math.max(.68, .12 + Math.abs(animalMesh.scale.x) * .69) : 1.12;
-    this.placeGroundMark(this.selectionMark, this.selectionRingArt,
-      actor.x, actor.z, size * (1 + .025 * pulse), opacity);
+    const tile = resolveStructureAnchor(state, Math.floor(cue.x), Math.floor(cue.z));
+    const pad = tile && this.tileArt.get(tileIndex(tile.x, tile.z))?.pad;
+    this.applyFoundation(this.focusMark, pad ?? undefined);
+    const size = clamp(48 * this.span / this.height, 1.38, 2.8);
+    const scale = this.reducedMotion ? 1 : 1 + .22 * (1 - THREE.MathUtils.smoothstep(age, 0, .34));
+    const opacity = this.reducedMotion ? 1 : 1 - THREE.MathUtils.smoothstep(age, .77, 1.45);
+    this.placeGroundMark(this.focusMark, this.focusArt, cue.x, cue.z, size * scale, opacity);
   }
 
   private updateCarryPreview(state: FarmState, carriedId: string | null, tile: FarmTile | null, t: number) {
@@ -4054,7 +4342,8 @@ export class FarmScene {
     let pondGhostIndex = this.updatePlans(state, plans, t);
     const pondTool = isPondTool(tool) ? tool : null;
     const plot = hover && getTile(state, hover.x, hover.z);
-    this.updateSelection(state, t);
+    this.updateSelection(state);
+    this.updateFocusCue(state);
     this.updateCarryPreview(state, carriedId, plot, t);
     const stocking = tool === "fish";
     const fishArt = stocking ? this.atlas.fish(this.options.selectedFish ?? DEFAULT_FISH) : null;
@@ -4075,15 +4364,38 @@ export class FarmScene {
     for (let i = footprintCount; i < this.placementFrames.length; i++) this.placementFrames[i].visible = false;
     if (plot && this.hoverMark.visible) {
       const x = plot.x + .5, z = plot.z + .5;
-      this.hoverMark.material = this.effectMaterial(fishFrame ?? (tool === "none" ? this.inspectArt : this.hoverArt));
-      this.layFlat(this.hoverMark, x, z, .98, .98, .053);
+      const inspecting = tool === "none";
+      const target = this.options.selectedTarget;
+      const pick = inspecting ? this.hoverPick : null;
+      const actor = pick?.animalId ? this.animalArt.get(pick.animalId)
+        : pick?.companionId ? this.companionArt.get(pick.companionId)
+          : pick?.farmerId ? this.farmers.get(pick.farmerId) : undefined;
+      const anchor = inspecting ? resolveStructureAnchor(state, plot.x, plot.z) ?? plot : plot;
+      const { w, h } = inspecting && anchor.structure ? placedFootprint(anchor.structure) : { w: 1, h: 1 };
+      if (actor?.figure.mesh.visible) {
+        const alreadySelected = (target?.kind === "animal" && target.id === pick?.animalId)
+          || (target?.kind === "companion" && target.id === pick?.companionId)
+          || (target?.kind === "farmer" && target.id === pick?.farmerId);
+        this.hoverMark.visible = !alreadySelected;
+        if (this.hoverMark.visible) {
+          this.applyFoundation(this.hoverMark);
+          this.placeActorMark(this.hoverMark, this.hoverRingArt, actor.figure.mesh, Boolean(pick?.farmerId), .86);
+        }
+      } else if (inspecting && (target?.kind === "field" || target?.kind === "building") && target.x === anchor.x && target.z === anchor.z) {
+        this.hoverMark.visible = false;
+      } else {
+        this.applyFoundation(this.hoverMark, this.tileArt.get(tileIndex(anchor.x, anchor.z))?.pad);
+        this.placeGroundMark(this.hoverMark, fishFrame ?? (inspecting ? this.inspectArt : this.hoverArt),
+          anchor.x + w / 2, anchor.z + h / 2, w, 1, false, h);
+      }
       const unlocked = state.unlockedParcels.includes(plot.parcelId);
       if (fishArt && !this.options.isVisiting() && this.canStockFish(state, plot)) {
         this.fishBlueprint(this.ghost, fishArt, x, z, t, .061);
       } else if (pondTool && this.canPaint(pondTool) && canShapePond(state, plot, pondTool)) {
         this.placePondGhost(pondGhostIndex++, pondTool, plot.x, plot.z, .72);
       } else if ((tool === "ditch" || tool === "hedgerow") && !this.options.isVisiting() && unlocked
-        && plot.ground !== "water" && !plot.structure && (tool === "ditch" ? !plot.hasDitch : !plot.crop)) {
+        && plot.ground !== "water"
+        && (tool === "ditch" ? !plot.hasDitch && !structureBlocksDitch(plot) : !plot.structure && !plot.crop)) {
         const art = tool === "ditch" ? this.ditchBlueprint(state, plot.x, plot.z, EMPTY_TILE_SET)
           : this.atlas.structure("hedgerow", false, false, "spring", { hedgeLinks: this.hedgeLinks(state, plot.x, plot.z) });
         this.ghost.material.map = art.texture;
@@ -4192,7 +4504,8 @@ export class FarmScene {
     this.placeCamera();
     this.animateLight(state, dt, t);
     this.animateTiles(state, t, dt);
-    this.animateAnimals(state, t, carriedId);
+    this.basketRoutes.animate(t, this.reducedMotion);
+    this.animateAnimals(state, t, dt, carriedId);
     this.animateCompanions(state, t, dt);
     this.animateWildlife(state, t, dt);
     this.animateTransit(state, t);
@@ -4208,9 +4521,9 @@ export class FarmScene {
         for (const { figure } of this.animalArt.values()) figure.mesh.updateWorldMatrix(true, false);
         for (const { figure } of this.companionArt.values()) figure.mesh.updateWorldMatrix(true, false);
       }
-      const tile = this.pick(this.pointer.x, this.pointer.y, actors)?.tile ?? null;
-      this.notifyHover(tile);
-      this.renderer.domElement.style.cursor = tile ? (carriedId ? "grabbing" : "crosshair") : "";
+      const picked = this.pick(this.pointer.x, this.pointer.y, actors);
+      this.notifyHover(picked);
+      this.renderer.domElement.style.cursor = picked ? (carriedId ? "grabbing" : "crosshair") : "";
     }
     this.updateOverlays(state, t, carriedId);
     this.renderer.render(this.scene, this.camera);
@@ -4246,7 +4559,7 @@ export class FarmScene {
     if (actors) {
       const hitboxes = [...this.farmers.values(), ...this.animalArt.values(), ...this.companionArt.values()]
         .map(({ figure }) => figure.mesh).filter(mesh => mesh.visible);
-      if (this.merchant && state.merchantCart) {
+      if (this.merchant?.mesh.visible && state.merchantCart) {
         this.merchant.mesh.updateWorldMatrix(true, false);
         hitboxes.push(this.merchant.mesh);
       }
@@ -4302,7 +4615,9 @@ export class FarmScene {
     drag.moved ||= Math.hypot(event.clientX - drag.start.x, event.clientY - drag.start.y) >= threshold;
   }
 
-  private notifyHover(tile: TilePoint | null) {
+  private notifyHover(pick: Pick | null) {
+    this.hoverPick = pick;
+    const tile = pick?.tile ?? null;
     this.hoverTile = tile;
     const index = tile ? tileIndex(tile.x, tile.z) : null;
     if (this.lastHoverId === index) return;
@@ -4322,7 +4637,9 @@ export class FarmScene {
     const depthLimit = Math.max(CENTER / 4, CENTER - this.targetSpan * Math.SQRT1_2 / CAMERA_TILT / 4);
     const across = clamp((x - z) / 2, -horizontalLimit, horizontalLimit);
     const depth = clamp((x + z) / 2 - CENTER, -depthLimit, depthLimit);
-    this.focusOn(CENTER + depth + across, CENTER + depth - across);
+    this.focusCue = null;
+    this.target.set(
+      clamp(CENTER + depth + across, 0, WORLD_SIZE), 0, clamp(CENTER + depth - across, 0, WORLD_SIZE));
   }
 
   private zoomAt(clientX: number, clientY: number, factor: number) {
@@ -4365,7 +4682,7 @@ export class FarmScene {
         const x = anchor.x + col * dx, z = anchor.z + row * dz;
         const plot = getTile(state, x, z);
         if (plot && state.unlockedParcels.includes(plot.parcelId) && plot.ground !== "water"
-          && (tool === "ditch" ? !plot.hasDitch && !plot.structure : !plot.structure && !plot.crop)) {
+          && (tool === "ditch" ? !plot.hasDitch && !structureBlocksDitch(plot) : !plot.structure && !plot.crop)) {
           this.paintTiles.push({ x, z });
         }
         if (col === width && row === depth) break;
@@ -4406,7 +4723,8 @@ export class FarmScene {
     };
     window.addEventListener("keydown", event => {
       const key = event.key.toLowerCase();
-      if (!CAMERA_KEYS.has(key) || event.altKey || event.ctrlKey || event.metaKey || isEditableTarget(event.target)) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || isEditableTarget(event.target)) return;
+      if (!CAMERA_KEYS.has(key)) return;
       event.preventDefault();
       this.cameraKeys.add(key);
     }, { signal });
@@ -4444,7 +4762,7 @@ export class FarmScene {
         const anchor = !carrying && this.canPaint(tool) ? this.pick(event.clientX, event.clientY, false)?.tile : undefined;
         this.drag = { id: event.pointerId, start: position.clone(), moved: false, tile: picked,
           paint: anchor ? { anchor, end: anchor, tool, crossedTile: false } : undefined };
-        if (carrying) this.notifyHover(picked?.tile ?? null);
+        if (carrying) this.notifyHover(picked);
       }
     }, { signal });
 
@@ -4498,7 +4816,7 @@ export class FarmScene {
       const paint = drag?.paint;
       const isPaint = paint && !carrying && paint.tool === tool && this.canPaint(tool);
       const picked = this.pick(event.clientX, event.clientY, !carrying && !isPaint && tool !== "fish", touch);
-      this.notifyHover(picked?.tile ?? null);
+      this.notifyHover(picked);
       canvas.style.cursor = picked ? (carrying ? "grabbing" : "crosshair") : "";
       const tile = picked?.tile;
       if (isPaint && drag.moved && tile && (tile.x !== paint.end.x || tile.z !== paint.end.z)) this.paintTo(paint, tile);
@@ -4521,7 +4839,7 @@ export class FarmScene {
           this.touchPan = false;
           canvas.style.cursor = "";
           if (!touch && commit) {
-            this.notifyHover(this.pick(event.clientX, event.clientY, !this.carriedAnimalId())?.tile ?? null);
+            this.notifyHover(this.pick(event.clientX, event.clientY, !this.carriedAnimalId()));
           }
         }
         return;
@@ -4544,8 +4862,9 @@ export class FarmScene {
       if (commit) {
         if (carrying) {
           if (!drag.moved) {
-            const tile = this.pick(event.clientX, event.clientY, false)?.tile ?? null;
-            if (!touch) this.notifyHover(tile);
+            const picked = this.pick(event.clientX, event.clientY, false);
+            const tile = picked?.tile;
+            if (!touch) this.notifyHover(picked);
             if (tile) this.options.onAnimalDrop?.(carrying, tile.x, tile.z);
           }
         } else if (drag.paint) {
@@ -4614,15 +4933,17 @@ export class FarmScene {
     }
     for (const mesh of [...this.placementFrames, ...this.planFrames, ...this.planGhosts, ...this.pondGhosts]) mesh.material.dispose();
     for (const { mesh } of this.flies) mesh.material.dispose();
-    for (const mesh of [this.selectionMark, this.dropMark, this.carriedAnimal, this.carryShadow]) mesh.material.dispose();
+    for (const { mesh, narrow } of this.pondRipples) if (!narrow) mesh.material.dispose();
+    for (const mesh of [this.hoverMark, this.selectionMark, this.focusMark, this.dropMark, this.carriedAnimal, this.carryShadow]) mesh.material.dispose();
     this.terrain.dispose();
+    this.basketRoutes.dispose();
     this.atlas.dispose();
     for (const geometry of this.geometries.values()) geometry.dispose();
     for (const patch of this.groundPatches.values()) patch.dispose();
     for (const material of this.solidMaterials.values()) material.dispose();
     for (const material of this.effectMaterials.values()) material.dispose();
     for (const art of [this.hoverArt, this.inspectArt, this.dragArt, this.pathArt, this.activeArt, this.gapArt,
-      this.selectionRingArt, this.selectionFrameArt, ...Object.values(this.dropArt)]) art.texture.dispose();
+      this.selectionRingArt, this.selectionFrameArt, this.hoverRingArt, this.focusArt, ...Object.values(this.dropArt)]) art.texture.dispose();
     this.sky.geometry.dispose();
     this.sky.material.dispose();
     this.penTint.geometry.dispose();

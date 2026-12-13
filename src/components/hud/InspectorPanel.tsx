@@ -1,16 +1,24 @@
 "use client";
 
+import { WorkshopLine } from "./BasketLines";
+import { AnimalHousing } from "./PenHealth";
+import { LINE_RANGE, logisticsSites, connection } from "@/sim/logistics";
+
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
   ANIMAL_TRAIT_CATALOG,
+  animalProducesMilk,
   BABY_LABELS,
   COMPANION_CATALOG,
   computeFarmhouseTier,
+  FARMER_PAY_PERIOD_MS,
   CROP_CATALOG,
   CROP_IDS,
   CULTIVAR_CATALOG,
   FARMHOUSE_TIERS,
+  FISH_CATALOG,
+  FISH_SPECIES_LIST,
   HEARTH_MEAL_IDS,
   HEARTH_MEALS,
   getStructureFootprint,
@@ -25,6 +33,7 @@ import {
   resolveStructureAnchor,
   type AnimalBehaviorState,
   type AnimalInstance,
+  type AnimalSex,
   type AnimalSpecies,
   type HoneyVariety,
   type CompanionInstance,
@@ -32,6 +41,7 @@ import {
   type CropId,
   type FarmerLeaning,
   type FarmState,
+  type FishSpecies,
   type HearthMealId,
   type FarmTile,
   type FarmerAgent,
@@ -45,7 +55,9 @@ import {
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { computeCropEnvironment, isDitchFedTile } from "@/sim/crops";
+import { animalEmotion, animalEmotionLabel, isAnimalNeglected } from "@/sim/animals";
+import { computeCropEnvironment, isDitchFedTile, isParchedBed } from "@/sim/crops";
+import { farmerWageBreakdown } from "@/sim/progression";
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
@@ -64,6 +76,47 @@ const SPECIES_PILLS: Array<{ id: AnimalSpecies; label: string }> = ANIMAL_SPECIE
   id,
   label: SPECIES_PILL_LABEL[id],
 }));
+
+/** Old saves omit sex; an odd scaled variant seed reads as male. */
+function animalSex(animal: AnimalInstance): AnimalSex {
+  if (animal.sex === "male" || animal.sex === "female") return animal.sex;
+  const scaled = Math.abs(Math.trunc(animal.variantSeed * 1_000_000));
+  return scaled % 2 === 1 ? "male" : "female";
+}
+
+function milkBlockedReason(species: AnimalSpecies, sex: AnimalSex): string | null {
+  if (sex !== "male" || !animalProducesMilk(species)) return null;
+  if (species === "cow") return "Bulls don't give milk.";
+  if (species === "goat") return "Bucks don't give milk.";
+  return "Males of this herd don't give milk.";
+}
+
+function formatPayRemain(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes <= 0) return `${seconds}s`;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+}
+
+function crewPayLine(state: FarmState, farmer: FarmerAgent, now = Date.now()): { line: string; warning: boolean } {
+  const { wage, reasons } = farmerWageBreakdown(state, farmer);
+  if (wage <= 0) return { line: "No wage — your own hand on the meadow", warning: false };
+  const stress = reasons.length > 0 ? ` · ${reasons.join(" · ")}` : "";
+  const missed = Math.max(0, Math.floor(farmer.missedPaydays ?? 0));
+  const next = farmer.nextPaydayAt;
+  const due = typeof next === "number" && next <= now;
+  const wait = typeof next === "number" && next > now ? formatPayRemain(next - now) : null;
+  if (missed > 0) {
+    const times = missed === 1 ? "1 payday" : `${missed} paydays`;
+    const when = wait ? ` · next try in ${wait}` : due ? " · payday is due" : "";
+    return { line: `Unpaid — missed ${times} · ${wage}c still due${when}${stress}`, warning: true };
+  }
+  if (due) return { line: `Payday due · ${wage}c${stress}`, warning: true };
+  if (wait) return { line: `Next payday in ${wait} · ${wage}c${stress}`, warning: false };
+  const every = Math.round(FARMER_PAY_PERIOD_MS / 60_000);
+  return { line: `Wage ${wage}c · payday every ${every} min${stress}`, warning: false };
+}
 
 const PASSIVE_BOOST_COPY = {
   soil: "Roots nearby beds and composts the soil.",
@@ -85,6 +138,23 @@ const OPERABLE_MACHINES: ReadonlySet<string> = new Set([
 ]);
 
 const statusPill = "ink-pill inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[10px] font-semibold";
+
+const primaryAction =
+  "ink-btn touch-target w-full rounded-full bg-[var(--forest)] px-3.5 py-2 text-xs font-semibold text-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-40";
+const shopAction =
+  "ink-btn touch-target w-full rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)]";
+const secondaryAction =
+  "ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium text-[var(--ink)]";
+const sellAction =
+  "ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium text-[var(--terracotta)]";
+
+function Quiet({ text }: { text: string }) {
+  return (
+    <p className="line-clamp-2 text-[11px] leading-snug text-[var(--ink-soft)]" title={text}>
+      {text}
+    </p>
+  );
+}
 
 const BEHAVIOR_LABEL: Record<AnimalBehaviorState, string> = {
   grazing: "Grazing",
@@ -166,13 +236,13 @@ function CompanionCard({
         </div>
       </div>
       <CardSection>
-        <p className="text-xs text-[var(--ink-soft)]">{companion.statusText}</p>
+        <Quiet text={companion.statusText} />
         <Meter label="Happiness" value={companion.happiness} tone={accent} />
       </CardSection>
       {!isVisiting && (
         <button
           type="button"
-          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+          className={primaryAction}
           onClick={() => onAction({ type: "pet_companion", companionId: companion.id })}
         >
           Pet {companion.name}
@@ -197,8 +267,8 @@ function Meter({ label, value, tone }: { label: string; value: number; tone: str
   );
 }
 
-function CardSection({ children }: { children: ReactNode }) {
-  return <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">{children}</div>;
+function CardSection({ children, className = "" }: { children: ReactNode; className?: string }) {
+  return <div className={`ink-card flex flex-col gap-1.5 rounded-2xl p-2.5 ${className}`}>{children}</div>;
 }
 
 const LEANING_PILLS: Array<{ id: FarmerLeaning; label: string }> = [
@@ -235,7 +305,7 @@ function carryLabel(farmer: FarmerAgent): string {
   const carrying = farmer.carrying;
   if (!carrying) return "Hands free";
   if (carrying.kind === "feed") return "Carrying Feed Sack";
-  if (carrying.kind === "wheat_to_mill") return "Carrying Wheat -> Windmill";
+  if (carrying.kind === "wheat_to_mill") return `Carrying ${carrying.grain ? "Sweet Corn" : "Wheat"} → Windmill`;
   if (carrying.kind === "workshop_input") {
     const item = HARVEST_ITEMS[carrying.itemId];
     const shop = MACHINERY_CATALOG[carrying.targetType]?.name ?? "workshop";
@@ -342,15 +412,18 @@ function behaviorLabel(animal: AnimalInstance): string {
 
 function FarmerCard({
   farmer,
+  state,
   isVisiting,
   onAction,
 }: {
   farmer: FarmerAgent;
+  state: FarmState;
   isVisiting: boolean;
   onAction: (action: PlayerAction) => void;
 }) {
   const leaning = farmer.leaning ?? "balanced";
   const mood = Math.max(0, Math.min(100, Math.round(farmer.mood ?? 70)));
+  const pay = crewPayLine(state, farmer);
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
@@ -363,7 +436,7 @@ function FarmerCard({
           </div>
         </div>
       </div>
-      <p className="text-xs text-[var(--ink-soft)]">{farmer.status || "Tending the farm"}</p>
+      <Quiet text={farmer.status || "Tending the farm"} />
       {farmer.working && (farmer.workDuration ?? 0) > 0 && (
         <div>
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-soft)]">
@@ -397,6 +470,9 @@ function FarmerCard({
       )}
       <CardSection>
         <span className={`${statusPill} max-w-full bg-[var(--wheat)] text-[var(--ink)]`}>{carryLabel(farmer)}</span>
+        <p className={`text-[11px] leading-snug ${pay.warning ? "font-semibold text-[var(--terracotta)]" : "text-[var(--ink-soft)]"}`}>
+          {pay.line}
+        </p>
         <Meter label="Mood" value={mood} tone="#e6a83a" />
       </CardSection>
       <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
@@ -426,12 +502,14 @@ function FarmerCard({
 }
 
 function AnimalCard({
+  state,
   animal,
   carryingAnimalId,
   isVisiting,
   onAction,
   onStartCarryAnimal,
 }: {
+  state: FarmState;
   animal: AnimalInstance;
   carryingAnimalId?: string | null;
   isVisiting: boolean;
@@ -443,6 +521,8 @@ function AnimalCard({
   const carryingThis = carryingAnimalId === animal.id;
   const grown = Math.round((animal.maturity ?? 0) * 100);
   const productPct = Math.round(animal.productProgress * 100);
+  const sex = animalSex(animal);
+  const milkBlock = milkBlockedReason(animal.species, sex);
 
   return (
     <div className="flex flex-col gap-2">
@@ -450,7 +530,30 @@ function AnimalCard({
         <AnimalPortrait species={animal.species} alt={animal.name} />
         <div className="min-w-0">
         <p className="font-serif-cozy text-base font-semibold">{animal.name}</p>
-        <p className="text-[11px] text-[var(--ink-soft)]">{def.name}</p>
+        <div className="mt-0.5 flex flex-wrap items-center gap-1">
+          <p className="text-[11px] text-[var(--ink-soft)]">{def.name}</p>
+          <span
+            className={`${statusPill} ${
+              sex === "female" ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--wheat)] text-[var(--ink)]"
+            }`}
+          >
+            {sex === "female" ? "Female" : "Male"}
+          </span>
+          {isAnimalNeglected(animal) && (
+            <span className={`${statusPill} bg-[var(--terracotta)] text-[var(--cream)]`}>Hungry</span>
+          )}
+          {(() => {
+            const emotion = animalEmotion(animal);
+            return (
+              <span
+                className={`${statusPill} emotion-${emotion}`}
+                title={`${animalEmotionLabel(emotion)} · happiness ${Math.round(animal.happiness ?? 0)}`}
+              >
+                {animalEmotionLabel(emotion)}
+              </span>
+            );
+          })()}
+        </div>
         {(animal.traits?.length ?? 0) > 0 && (
           <div className="mt-1 flex flex-wrap gap-1">
             {animal.traits?.map((trait) => {
@@ -485,18 +588,19 @@ function AnimalCard({
         </div>
       </div>
 
-      <span
-        className={`${statusPill} ${
-          inside ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--terracotta)] text-[var(--cream)]"
-        }`}
-      >
-        {inside ? "Inside Pen" : "Outside Pen — can escape!"}
-      </span>
+      {!inside && <span className={`${statusPill} bg-[var(--terracotta)] text-[var(--cream)]`}>Outside Pen — can escape!</span>}
+      <AnimalHousing state={state} animal={animal} onAction={isVisiting || carryingAnimalId ? undefined : onAction} />
 
       <CardSection>
         <Meter label="Happiness" value={animal.happiness} tone="#6ea45e" />
         <Meter label="Hunger / Fed" value={animal.hunger} tone="#e6a83a" />
-        {!animal.isBaby && def.productId && (
+        {!animal.isBaby && milkBlock && (
+          <div className="flex flex-col gap-1">
+            <span className={`${statusPill} bg-[var(--parchment-deep)] text-[var(--ink)]`}>Collect milk unavailable</span>
+            <Quiet text={milkBlock} />
+          </div>
+        )}
+        {!animal.isBaby && !milkBlock && def.productId && (
           <div>
             <Meter
               label={animal.productReady ? "Ready to collect!" : `${def.productName ?? "Goods"}: ${productPct}%`}
@@ -505,7 +609,7 @@ function AnimalCard({
             />
           </div>
         )}
-        {def.passiveBoost && <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{PASSIVE_BOOST_COPY[def.passiveBoost]}</p>}
+        {def.passiveBoost && <Quiet text={PASSIVE_BOOST_COPY[def.passiveBoost]} />}
       </CardSection>
 
       <p className="text-xs font-medium">{behaviorLabel(animal)}</p>
@@ -525,14 +629,15 @@ function AnimalCard({
           <div className="flex gap-1.5">
             <button
               type="button"
-              className="ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium"
+              className={secondaryAction}
               onClick={() => onAction({ type: "interact_animal", animalId: animal.id })}
             >
               Pet
             </button>
             <button
               type="button"
-              className="ink-btn touch-target flex-1 rounded-full bg-[var(--cream)] px-2.5 py-2 text-xs font-medium"
+              className={sellAction}
+              title={`Sell ${animal.name}`}
               onClick={() => onAction({ type: "sell_animal", animalId: animal.id })}
             >
               Sell
@@ -551,9 +656,14 @@ const SOIL_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
   [0, -1],
 ];
 
-function contiguousSoilTiles(state: FarmState, x: number, z: number): Array<{ x: number; z: number }> {
+function contiguousGroundTiles(
+  state: FarmState,
+  x: number,
+  z: number,
+  ground: FarmTile["ground"]
+): Array<{ x: number; z: number }> {
   const origin = getTile(state, x, z);
-  if (!origin || origin.ground !== "soil") return [{ x, z }];
+  if (!origin || origin.ground !== ground) return [{ x, z }];
   const tiles: Array<{ x: number; z: number }> = [];
   const seen = new Set<string>();
   const queue: Array<{ x: number; z: number }> = [{ x, z }];
@@ -566,13 +676,21 @@ function contiguousSoilTiles(state: FarmState, x: number, z: number): Array<{ x:
     if (seen.has(key)) continue;
     seen.add(key);
     const tile = getTile(state, current.x, current.z);
-    if (!tile || tile.ground !== "soil" || !state.unlockedParcels.includes(tile.parcelId)) continue;
+    if (!tile || tile.ground !== ground || !state.unlockedParcels.includes(tile.parcelId)) continue;
     tiles.push(current);
     for (const [dx, dz] of SOIL_NEIGHBORS) {
       queue.push({ x: current.x + dx, z: current.z + dz });
     }
   }
   return tiles.length > 0 ? tiles : [{ x, z }];
+}
+
+function contiguousSoilTiles(state: FarmState, x: number, z: number): Array<{ x: number; z: number }> {
+  return contiguousGroundTiles(state, x, z, "soil");
+}
+
+function contiguousPondTiles(state: FarmState, x: number, z: number): Array<{ x: number; z: number }> {
+  return contiguousGroundTiles(state, x, z, "water");
 }
 
 const WIND_STEP: Record<WindDirection, readonly [number, number]> = {
@@ -666,6 +784,12 @@ function FieldCard({
 
   if (!tile) return <p className="text-sm">That field has slipped out of the meadow.</p>;
 
+  if (tile.ground === "water") {
+    return (
+      <PondCard state={state} x={x} z={z} isVisiting={isVisiting} onAction={onAction} tileOnly={tileOnly} setTileOnly={setTileOnly} />
+    );
+  }
+
   if (tile.ground !== "soil") {
     return (
       <div className="flex flex-col gap-1">
@@ -673,11 +797,17 @@ function FieldCard({
         <p className="text-[11px] text-[var(--ink-soft)]">
           Meadow tile · <span className="tabular-nums">{x}, {z}</span>
         </p>
+        {(tile.ground === "grass" || tile.ground === "meadow_flower") && !tile.crop && (
+          <p className="text-[11px] leading-snug text-[var(--ink)]">
+            Till this spot with the Field tool and it becomes a bed you can assign.
+          </p>
+        )}
         {tile.flooded && (
           <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
             Storm water is standing here. It should leave a little fertile silt when it soaks away.
           </p>
         )}
+        <DitchNote tile={tile} />
       </div>
     );
   }
@@ -700,7 +830,8 @@ function FieldCard({
   const cultivar = tile.crop?.cultivar ? CULTIVAR_CATALOG[tile.crop.cultivar] : undefined;
   const conservatory = auraNear(state, x, z, "greenhouse");
   const apiary = auraNear(state, x, z, "beehive");
-  const fieldPills = irrigated || sheltered || !!cultivar || conservatory || apiary;
+  const parched = isParchedBed(tile);
+  const fieldPills = irrigated || sheltered || !!cultivar || conservatory || apiary || parched;
 
   const recipeTiles = () => (tileOnly ? [{ x, z }] : contiguousSoilTiles(state, x, z));
 
@@ -710,16 +841,21 @@ function FieldCard({
     onAction({ type: "set_field_crop", tiles, crop });
   };
 
+  const openBed = !tile.crop;
   return (
     <div className="flex flex-col gap-2">
-      <div>
-        <p className="font-serif-cozy text-base font-semibold">{fieldCropStatus(tile)}</p>
+      <div className={openBed ? "order-1" : undefined}>
+        <p className="font-serif-cozy text-base font-semibold">{openBed ? "Open tilled bed" : fieldCropStatus(tile)}</p>
         <p className="text-[11px] text-[var(--ink-soft)]">
           Field plot · <span className="tabular-nums">{x}, {z}</span>
         </p>
-        {tile.crop && (
-          <p className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{CROP_CATALOG[tile.crop.id].description}</p>
+        {openBed && (
+          <p className="pt-1 text-[11px] leading-snug text-[var(--ink)]">
+            Choose a crop in Field assign. Drag the Field tool and the crew plants it.
+          </p>
         )}
+        {tile.crop && <Quiet text={CROP_CATALOG[tile.crop.id].description} />}
+        <DitchNote tile={tile} />
         {fieldPills && (
           <div className="mt-1 flex flex-wrap gap-1">
             {cultivar && (
@@ -743,14 +879,19 @@ function FieldCard({
                 Windbreak Sheltered
               </span>
             )}
+            {parched && (
+              <span className="ink-pill rounded-full bg-[var(--terracotta)] px-2 py-0.5 text-[10px] font-semibold text-[var(--cream)]">
+                Parched
+              </span>
+            )}
           </div>
         )}
       </div>
-      <CardSection>
+      <CardSection className={openBed ? "order-3" : ""}>
         <Meter label="Soil Moisture" value={moisture} tone="#6faaa0" />
         <FieldSoil tile={tile} />
       </CardSection>
-      <div className="ink-card rounded-2xl p-2.5">
+      <div className={`ink-card rounded-2xl p-2.5 ${openBed ? "order-4" : ""}`}>
         <p className="text-xs font-semibold">
           Growth Speed: <span className="tabular-nums">{speed}×</span>
         </p>
@@ -764,9 +905,13 @@ function FieldCard({
           </div>
         )}
       </div>
-      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
-        <p className="text-[11px] font-semibold">Assigned Crop Plan</p>
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Assigned Crop Plan">
+      <div className={`ink-card flex flex-col gap-1.5 rounded-2xl p-2.5 ${openBed ? "order-2" : ""}`}>
+        <p className="font-serif-cozy text-sm font-semibold">Field assign</p>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          {assigned === "anything" ? "Anything the crew has seed for." : `Crew plants ${CROP_CATALOG[assigned].name}.`}
+          {tileOnly ? " This tile only." : " The whole connected patch."}
+        </p>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Field assign">
           <button
             type="button"
             aria-pressed={assigned === "anything"}
@@ -798,21 +943,34 @@ function FieldCard({
             );
           })}
         </div>
-        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--ink-soft)]">
-          <input
-            type="checkbox"
-            className="h-3.5 w-3.5 accent-[var(--forest)]"
-            checked={tileOnly}
+        <div className="flex gap-1" role="group" aria-label="Where the plan applies">
+          <button
+            type="button"
+            aria-pressed={!tileOnly}
             disabled={isVisiting}
-            onChange={(event) => setTileOnly(event.target.checked)}
-          />
-          This tile only
-        </label>
-        <p className="text-[10px] text-[var(--ink-soft)]">
-          {tileOnly ? "Changes this plot alone." : "Changes the whole connected tilled patch."}
-        </p>
+            title="Changes the whole connected tilled patch"
+            className={`ink-btn touch-target flex-1 rounded-full px-2.5 py-1 text-xs ${
+              !tileOnly ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => setTileOnly(false)}
+          >
+            Whole patch
+          </button>
+          <button
+            type="button"
+            aria-pressed={tileOnly}
+            disabled={isVisiting}
+            title="Changes this plot alone"
+            className={`ink-btn touch-target flex-1 rounded-full px-2.5 py-1 text-xs ${
+              tileOnly ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => setTileOnly(true)}
+          >
+            This tile
+          </button>
+        </div>
       </div>
-      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
+      <div className={`ink-card flex flex-col gap-1.5 rounded-2xl p-2.5 ${openBed ? "order-5" : ""}`}>
         <p className="text-[11px] font-semibold">Crop Rotation Recipe</p>
         {rotationLength > 0 && (
           <p className="text-[11px] text-[var(--ink-soft)]">
@@ -857,6 +1015,164 @@ function FieldCard({
   );
 }
 
+function PondCard({
+  state,
+  x,
+  z,
+  isVisiting,
+  onAction,
+  tileOnly,
+  setTileOnly,
+}: {
+  state: FarmState;
+  x: number;
+  z: number;
+  isVisiting: boolean;
+  onAction: (action: PlayerAction) => void;
+  tileOnly: boolean;
+  setTileOnly: (value: boolean) => void;
+}) {
+  const tile = getTile(state, x, z);
+  if (!tile || tile.ground !== "water") return <p className="text-sm">That pond has dried up.</p>;
+  const fish = tile.fish;
+  const assigned: FishSpecies | null = tile.plannedFish && FISH_CATALOG[tile.plannedFish] ? tile.plannedFish : null;
+  const ready = !!fish && fish.growth >= 0.999;
+  const title = fish
+    ? `${FISH_CATALOG[fish.species].name} · ${Math.round(fish.growth * 100)}% grown${ready ? " · Ready to net" : ""}`
+    : "Open pond water";
+  const assign = (species: FishSpecies | null) => {
+    if (isVisiting) return;
+    const tiles = tileOnly ? [{ x, z }] : contiguousPondTiles(state, x, z);
+    onAction({ type: "set_pond_fish", tiles, species });
+  };
+  return (
+    <div className="flex flex-col gap-2">
+      <div>
+        <p className="font-serif-cozy text-base font-semibold">{title}</p>
+        <p className="text-[11px] text-[var(--ink-soft)]">
+          Pond · <span className="tabular-nums">{x}, {z}</span>
+        </p>
+        {fish && <Quiet text={FISH_CATALOG[fish.species].description} />}
+        {!fish && (
+          <p className="pt-1 text-[11px] leading-snug text-[var(--ink)]">
+            Pick a fish below. The crew restocks this water and buys the fry for you.
+          </p>
+        )}
+        {ready && (
+          <p className="pt-1 text-[11px] leading-snug text-[var(--ink)]">
+            It&apos;s ready. Send a farmer to net it, or switch to the Fish tool.
+          </p>
+        )}
+      </div>
+      {fish && (
+        <CardSection>
+          <Meter label="Growth" value={Math.round(Math.max(0, Math.min(1, fish.growth)) * 100)} tone="#6faaa0" />
+          <Meter label="Fed" value={Math.round(Math.max(0, Math.min(1, fish.fedBoost ?? 0)) * 100)} tone="#e6a83a" />
+          {!isVisiting && ready && (
+            <button
+              type="button"
+              className={primaryAction}
+              onClick={() => onAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] })}
+            >
+              Send farmer to net
+            </button>
+          )}
+        </CardSection>
+      )}
+      <div className="ink-card flex flex-col gap-1.5 rounded-2xl p-2.5">
+        <p className="font-serif-cozy text-sm font-semibold">Farm which fish?</p>
+        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+          {assigned ? `Crew restocks ${FISH_CATALOG[assigned].name}.` : "No fry planned yet."}
+          {tileOnly ? " This tile only." : " The whole pond."}
+        </p>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Assigned Fish Plan">
+          <button
+            type="button"
+            aria-pressed={assigned === null}
+            disabled={isVisiting}
+            className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+              assigned === null ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => assign(null)}
+          >
+            None
+          </button>
+          {FISH_SPECIES_LIST.map((species) => {
+            const fishDef = FISH_CATALOG[species];
+            const on = assigned === species;
+            return (
+              <button
+                key={species}
+                type="button"
+                aria-pressed={on}
+                disabled={isVisiting}
+                title={`${fishDef.name} · ${state.inventory.fishFry?.[species] ?? 0} fry · ${fishDef.fryCost}c`}
+                className={`ink-btn touch-target rounded-full px-2.5 py-1 text-xs ${
+                  on ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+                onClick={() => assign(species)}
+              >
+                {fishDef.name}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex gap-1" role="group" aria-label="Where the fish plan applies">
+          <button
+            type="button"
+            aria-pressed={!tileOnly}
+            disabled={isVisiting}
+            title="Changes the whole connected pond"
+            className={`ink-btn touch-target flex-1 rounded-full px-2.5 py-1 text-xs ${
+              !tileOnly ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => setTileOnly(false)}
+          >
+            Whole pond
+          </button>
+          <button
+            type="button"
+            aria-pressed={tileOnly}
+            disabled={isVisiting}
+            title="Changes this water tile alone"
+            className={`ink-btn touch-target flex-1 rounded-full px-2.5 py-1 text-xs ${
+              tileOnly ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+            }`}
+            onClick={() => setTileOnly(true)}
+          >
+            This tile
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DitchNote({ tile }: { tile: FarmTile }) {
+  if (!tile.hasDitch) return null;
+  if (tile.ditchClogged) {
+    return (
+      <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+        This ditch cuts across the bed, crop and all. Silt has clogged it — the Ditch tool clears it so Brass Sprinklers can drink again.
+      </p>
+    );
+  }
+  if (tile.ditchWet) {
+    return (
+      <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+        {tile.crop
+          ? "This ditch cuts across the planted bed. The crop stays, and the flow feeds nearby Brass Sprinklers."
+          : "A flowing ditch. It can cut across planted soil, and it feeds nearby Brass Sprinklers."}
+      </p>
+    );
+  }
+  return (
+    <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+      A dry ditch can still cut across planted soil. Connect it to a pond, Shoreline Pump, or Cedar Water Tower so Brass Sprinklers can mist.
+    </p>
+  );
+}
+
 function FieldSoil({ tile }: { tile: FarmTile }) {
   const fertility = Math.max(0, Math.min(1, tile.fertility ?? 0.72));
   const fertWord = fertility >= 0.75 ? "Rich" : fertility >= 0.45 ? "Healthy" : "Tired";
@@ -881,7 +1197,8 @@ function workshopBatchLabel(structure: StructureInstance): string {
   const batch = structure.batchState ?? "idle";
   if (batch === "processing") {
     const pct = Math.round(Math.max(0, Math.min(1, structure.batchProgress ?? 0)) * 100);
-    return `Simmering... ${pct}%`;
+    const verb = structure.type === "creamery" ? "Aging" : structure.type === "smokehouse" ? "Smoking" : "Simmering";
+    return `${verb} · ${pct}%`;
   }
   if (batch === "ready") return "Ready on the sill!";
   if (batch === "inputs_waiting") return "Ingredients waiting";
@@ -935,7 +1252,7 @@ function MachineStatus({ structure, description }: { structure: StructureInstanc
         {active ? `Active / Boosted · ${seconds}s` : "Ready / Idle"}
       </span>
       {charge != null && <Meter label="Charge" value={charge} tone="#6faaa0" />}
-      <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{description}</p>
+      <Quiet text={description} />
     </div>
   );
 }
@@ -1030,6 +1347,8 @@ function BuildingCard({
   }
 
   if (structure.type === "warehouse") {
+    const sites = logisticsSites(state);
+    const lines = sites.shops.filter(shop => shop.structure?.line?.enabled && connection(sites, shop).hub === tile);
     const stored = HARVEST_ITEM_IDS.map((id) => ({
       id,
       name: HARVEST_ITEMS[id].name,
@@ -1045,6 +1364,10 @@ function BuildingCard({
           <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">{total} stored goods</p>
           <p className="text-[11px]">Feed sacks: {state.inventory.feed ?? 0}</p>
         </StructureFace>
+        <p className="rounded-xl bg-[var(--parchment-deep)] p-2 text-xs">
+          <strong>Basket lines · {lines.length} connected</strong><br />
+          Select a kitchen, creamery or smokehouse within {LINE_RANGE} tiles to automate hauling. Check Map lenses → Logistics for coverage.
+        </p>
         {top.length > 0 ? (
           <ul className="flex flex-col gap-0.5 text-[11px]">
             {top.map((item) => (
@@ -1054,12 +1377,14 @@ function BuildingCard({
             ))}
           </ul>
         ) : (
-          <p className="text-[11px] text-[var(--ink-soft)]">The shelves are empty.</p>
+          <p className="text-[11px] leading-snug text-[var(--ink)]">
+            The shelves are bare. Harvest one ripe bed and the first sack lands here.
+          </p>
         )}
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={shopAction}
             onClick={() => onOpenMarketFeed?.()}
           >
             Open Market & Feed
@@ -1093,11 +1418,11 @@ function BuildingCard({
         >
           {active ? `+55% Fish Growth (Active) · ${seconds}s` : "+35% Fish Growth (Passive)"}
         </span>
-        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.fishing_booth.description}</p>
+        <Quiet text={MACHINERY_CATALOG.fishing_booth.description} />
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Fish
@@ -1116,7 +1441,7 @@ function BuildingCard({
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Refill
@@ -1139,7 +1464,7 @@ function BuildingCard({
         </StructureFace>
         <HearthKitchen state={state} isVisiting={isVisiting} onAction={onAction} />
         {!isVisiting && (
-          <button type="button" className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold" onClick={() => onOpenShop?.()}>
+          <button type="button" className={shopAction} onClick={() => onOpenShop?.()}>
             Open Shop
           </button>
         )}
@@ -1152,7 +1477,7 @@ function BuildingCard({
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title="Hedgerow Windbreak" />
-        <p className="text-[11px] leading-snug">Shelters 4 tiles {WIND_WORD[wind]} (downwind).</p>
+        <p className="text-[11px] leading-snug">Shelters 4 tiles {WIND_WORD[wind]}.</p>
         <span
           className={`${statusPill} ${
             structure.overgrown ? "bg-[var(--wheat)] text-[var(--ink)]" : "bg-[var(--forest)] text-[var(--cream)]"
@@ -1176,7 +1501,7 @@ function BuildingCard({
         >
           {pumping ? "Irrigation boost on" : "Ready beside the pond"}
         </span>
-        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.water_pump.description}</p>
+        <Quiet text={MACHINERY_CATALOG.water_pump.description} />
       </div>
     );
   }
@@ -1186,13 +1511,17 @@ function BuildingCard({
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title="Gate" />
-        <p className="text-[11px] text-[var(--ink-soft)]">
-          {open ? "Open gate — this pen is unsealed and the herd can wander out." : "Closed gate — this pen stays sealed."}
-        </p>
+        <Quiet
+          text={
+            open
+              ? "Open gate. This pen is unsealed and the herd can wander out."
+              : "Closed gate. This pen stays sealed."
+          }
+        />
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => onAction({ type: "toggle_gate", x, z })}
           >
             {open ? "Close Gate" : "Open Gate"}
@@ -1217,7 +1546,7 @@ function BuildingCard({
         {!isVisiting && damaged && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => onAction({ type: "add_plans", plans: [{ kind: "fence", x, z }] })}
           >
             Schedule Repair
@@ -1237,7 +1566,7 @@ function BuildingCard({
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title={def.name} />
-        <span
+        {!structure.line?.enabled && <span
           className={`${statusPill} ${
             batch === "ready"
               ? "bg-[var(--wheat)] text-[var(--ink)]"
@@ -1247,13 +1576,13 @@ function BuildingCard({
           }`}
         >
           {workshopBatchLabel(structure)}
-        </span>
+        </span>}
         {batch === "processing" && <Meter label="Batch" value={progress} tone={def.accentColor} />}
-        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{def.description}</p>
-        {!isVisiting && (
+        <WorkshopLine state={state} shop={tile} readOnly={isVisiting} onAction={onAction} />
+        {!isVisiting && (!structure.line?.enabled || batch === "processing") && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Tend
@@ -1267,7 +1596,7 @@ function BuildingCard({
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title="Roadside Farm Stand" />
-        <p className="text-[11px] leading-snug">Roadside Farm Stand — Villagers browse & buy at +15%!</p>
+        <p className="text-[11px] leading-snug">Villagers browse and buy at +15%.</p>
       </div>
     );
   }
@@ -1276,7 +1605,7 @@ function BuildingCard({
     return (
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title="Cozy Timber Bench" />
-        <p className="text-[11px] leading-snug">Cozy Bench — Farmhands & pets gather here!</p>
+        <p className="text-[11px] leading-snug">Farmhands and pets gather here.</p>
       </div>
     );
   }
@@ -1296,7 +1625,7 @@ function BuildingCard({
         {!isVisiting && ready && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => onAction({ type: "collect_honey", x, z })}
           >
             Collect Honey
@@ -1320,7 +1649,7 @@ function BuildingCard({
         >
           {ready ? "Ready to enrich soil" : "Still curing"}
         </span>
-        <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{MACHINERY_CATALOG.compost_bin.description}</p>
+        <Quiet text={MACHINERY_CATALOG.compost_bin.description} />
       </div>
     );
   }
@@ -1346,13 +1675,11 @@ function BuildingCard({
           <p className="text-[11px]">
             {ditches} connected wet {ditches === 1 ? "ditch" : "ditches"} around the tower
           </p>
-          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
-            Feeds ditches anywhere on the farm so ditch-side Brass Sprinklers can mist.
-          </p>
+          <Quiet text="Feeds ditches anywhere on the farm — even ones cut across planted soil — so Brass Sprinklers can mist." />
           {!isVisiting && (
             <button
               type="button"
-              className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+              className={primaryAction}
               onClick={() => scheduleOperate(onAction, x, z)}
             >
               Pump Water Tower
@@ -1366,11 +1693,11 @@ function BuildingCard({
         <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
           <StructureFace structure={structure} title={def.name} />
           <span className={`${statusPill} bg-[#7FA96B] text-[var(--cream)]`}>Frost-free warmth (+20%)</span>
-          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">{def.description}</p>
+          <Quiet text={def.description} />
           {!isVisiting && (
             <button
               type="button"
-              className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+              className={primaryAction}
               onClick={() => scheduleOperate(onAction, x, z)}
             >
               Mist Conservatory
@@ -1383,13 +1710,22 @@ function BuildingCard({
       <div className="ink-card flex flex-col gap-2 rounded-2xl p-2.5">
         <StructureFace structure={structure} title={def.name} />
         <MachineStatus structure={structure} description={def.description} />
+        {structure.type === "sprinkler" && (
+          <Quiet
+            text={
+              isDitchFedTile(state, tile)
+                ? "A flowing ditch feeds this Brass Sprinkler, even when the ditch cuts across a planted field."
+                : "Dig a ditch beside it. Ditches can cut across planted soil and still feed this Brass Sprinkler."
+            }
+          />
+        )}
         {structure.type === "tractor" && (
-          <p className="text-[11px] font-semibold">Auto-used by farmers for open fields (stays outside fences)</p>
+          <Quiet text="Farmers use this on open fields. It stays outside fences." />
         )}
         {!isVisiting && (
           <button
             type="button"
-            className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold"
+            className={primaryAction}
             onClick={() => scheduleOperate(onAction, x, z)}
           >
             Send Farmer to Operate
@@ -1467,8 +1803,9 @@ function HearthKitchen({
       {!isVisiting && (
         <button
           type="button"
-          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+          className={primaryAction}
           disabled={!canCook}
+          title={canCook ? "Cook the standing meal now" : "Choose a meal and stock its ingredients first"}
           onClick={() => standing && onAction({ type: "cook_hearth_meal", mealId: standing })}
         >
           Cook Meal Now
@@ -1486,55 +1823,8 @@ function formatRemain(ms: number): string {
   return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
 }
 
-function MerchantCard({
-  state,
-  isVisiting,
-  onAction,
-}: {
-  state: FarmState;
-  isVisiting: boolean;
-  onAction: (action: PlayerAction) => void;
-}) {
-  const cart = state.merchantCart;
-  if (!cart || cart.fulfilled) {
-    return <p className="text-sm">The merchant cart has rolled on.</p>;
-  }
-  const item = HARVEST_ITEMS[cart.requestItem];
-  const owned = state.inventory.harvest[cart.requestItem] ?? 0;
-  const canTrade = owned >= cart.requestQty && !cart.tradeQueued;
-  const rewards = [`${cart.rewardCoins} coins`];
-  if (cart.rewardSeed && (cart.rewardSeedQty ?? 0) > 0) {
-    rewards.push(`${cart.rewardSeedQty} ${CROP_CATALOG[cart.rewardSeed].name} seeds`);
-  }
-  if ((cart.rewardFeed ?? 0) > 0) rewards.push(`${cart.rewardFeed} feed`);
-  return (
-    <div className="flex flex-col gap-2">
-      <div>
-        <p className="font-serif-cozy text-base font-semibold">{cart.traderName}</p>
-        <p className="text-[11px] text-[var(--ink-soft)]">Traveling Merchant at the Gate</p>
-      </div>
-      <CardSection>
-        <p className="text-xs">
-          Wants <span className="tabular-nums">{cart.requestQty}</span> {item?.name ?? "goods"} ·{" "}
-          <span className="tabular-nums">{owned}</span> in the Warehouse
-        </p>
-        <p className="text-[11px] text-[var(--ink-soft)]">
-          Reward {rewards.join(" · ")} · {formatRemain(cart.departsAt - Date.now())} left
-        </p>
-      </CardSection>
-      {cart.tradeQueued && <p className="text-[11px] text-[var(--forest)]">A farmhand is packing this trade.</p>}
-      {!isVisiting && (
-        <button
-          type="button"
-          className="ink-btn touch-target rounded-full bg-[var(--wheat)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
-          disabled={!canTrade}
-          onClick={() => onAction({ type: "queue_merchant_trade" })}
-        >
-          Send Farmer to Trade
-        </button>
-      )}
-    </div>
-  );
+function MerchantCard() {
+  return <p className="text-sm">The traveling merchant no longer visits the meadow.</p>;
 }
 
 function TileHazardStrip({
@@ -1577,7 +1867,7 @@ function TileHazardStrip({
       {ember && !isVisiting && (
         <button
           type="button"
-          className="ink-btn touch-target rounded-full bg-[#b84b3d] px-3.5 py-2 text-xs font-semibold text-[var(--cream)]"
+          className="ink-btn touch-target w-full rounded-full bg-[var(--terracotta)] px-3.5 py-2 text-xs font-semibold text-[var(--cream)]"
           onClick={() => onAction({ type: "douse_fire", x: ember.x, z: ember.z })}
         >
           Douse
@@ -1585,6 +1875,29 @@ function TileHazardStrip({
       )}
     </div>
   );
+}
+
+function inspectorEyebrow(state: FarmState, target: SelectedTarget): string {
+  switch (target.kind) {
+    case "farmer":
+      return "Farmhand";
+    case "companion":
+      return "Companion";
+    case "animal": {
+      const animal = state.animals.find((candidate) => candidate.id === target.id);
+      return animal ? ANIMAL_CATALOG[animal.species].name : "Animal";
+    }
+    case "field": {
+      const tile = getTile(state, target.x, target.z);
+      return tile?.ground === "water" ? "Pond" : "Field";
+    }
+    case "merchant":
+      return "Visitor";
+    case "building":
+      return "Building";
+    default:
+      return "Details";
+  }
 }
 
 export function InspectorPanel({
@@ -1599,12 +1912,17 @@ export function InspectorPanel({
   onOpenMarketFeed,
 }: InspectorPanelProps) {
   const layout = useDeviceLayout();
-  const mobile = layout.isMobile;
+  const sheet = layout.isMobile || layout.isShortLandscape;
   let body: ReactNode = null;
   if (selectedTarget.kind === "farmer") {
     const farmer = state.farmers.find((candidate) => candidate.id === selectedTarget.id);
     body = farmer ? (
-      <FarmerCard farmer={farmer} isVisiting={isVisiting} onAction={onAction} />
+      <FarmerCard
+        farmer={farmer}
+        state={state}
+        isVisiting={isVisiting}
+        onAction={onAction}
+      />
     ) : (
       <p className="text-sm">That farmhand has headed home.</p>
     );
@@ -1619,6 +1937,7 @@ export function InspectorPanel({
     const animal = state.animals.find((candidate) => candidate.id === selectedTarget.id);
     body = animal ? (
       <AnimalCard
+        state={state}
         animal={animal}
         carryingAnimalId={carryingAnimalId}
         isVisiting={isVisiting}
@@ -1636,7 +1955,7 @@ export function InspectorPanel({
       </>
     );
   } else if (selectedTarget.kind === "merchant") {
-    body = <MerchantCard state={state} isVisiting={isVisiting} onAction={onAction} />;
+    body = <MerchantCard />;
   } else if (selectedTarget.kind === "building") {
     body = (
       <>
@@ -1654,29 +1973,49 @@ export function InspectorPanel({
     );
   }
 
+  const sheetHeight = layout.isShortLandscape
+    ? "max-h-[min(46dvh,15.5rem)]"
+    : "max-h-[min(62dvh,calc(100dvh-var(--safe-top)-3.25rem))]";
+
   return (
     <aside
       className={
-        mobile
-          ? "ink-sheet animate-sheet-in cozy-scroll pointer-events-auto fixed inset-x-2 bottom-2 z-40 flex max-h-[48dvh] flex-col overflow-y-auto rounded-3xl px-3.5 pt-2 pb-[max(0.75rem,var(--safe-bottom))]"
-          : "ink-sheet animate-pop-in cozy-scroll pointer-events-auto absolute bottom-24 right-14 z-40 w-80 max-h-[min(30rem,calc(100dvh-10.5rem))] overflow-y-auto rounded-3xl p-3.5"
+        sheet
+          ? `ink-sheet animate-sheet-in cozy-scroll pointer-events-auto fixed inset-x-0 bottom-0 z-40 flex flex-col overflow-y-auto overscroll-y-contain rounded-t-[1.75rem] rounded-b-none border-b-0 ${sheetHeight}`
+          : "ink-sheet animate-pop-in cozy-scroll pointer-events-auto absolute bottom-[7.25rem] right-[4.75rem] z-40 flex w-[min(20rem,calc(100vw-6.5rem))] max-h-[min(35rem,calc(100dvh-12.5rem))] flex-col overflow-y-auto overscroll-y-contain rounded-3xl"
       }
       aria-label="Entity inspector"
     >
-      <div className={`relative flex items-center ${mobile ? "mb-2 h-8" : "mb-2 h-8"}`}>
-        {mobile && <div className="mx-auto h-1 w-10 rounded-full bg-[var(--ink)]/25" aria-hidden />}
-        <button
-          type="button"
-          className={`ink-btn touch-target absolute right-0 top-1/2 flex -translate-y-1/2 items-center justify-center rounded-full bg-[var(--cream)] ${
-            mobile ? "h-10 w-10" : "h-8 w-8"
-          }`}
-          aria-label="Close inspector"
-          onClick={() => onSelectTarget(null)}
-        >
-          <X className={mobile ? "h-4 w-4" : "h-3.5 w-3.5"} strokeWidth={2.25} />
-        </button>
+      <div
+        className={`sticky top-0 z-10 shrink-0 border-b border-[var(--ink)]/15 bg-[var(--parchment)] px-3.5 ${
+          sheet ? "pt-1.5" : "rounded-t-3xl pt-3"
+        }`}
+      >
+        {sheet && <div className="mx-auto mb-1 h-1 w-10 rounded-full bg-[var(--ink)]/25" aria-hidden />}
+        <div className="flex items-center gap-2 pb-2">
+          <p className="min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
+            {inspectorEyebrow(state, selectedTarget)}
+          </p>
+          <button
+            type="button"
+            className={`ink-btn touch-target flex shrink-0 items-center justify-center rounded-full bg-[var(--cream)] ${
+              sheet ? "h-11 w-11" : "h-9 w-9"
+            }`}
+            aria-label="Close inspector"
+            onClick={() => onSelectTarget(null)}
+          >
+            <X className="h-4 w-4" strokeWidth={2.25} />
+          </button>
+        </div>
       </div>
-      <div className="flex flex-col gap-2">{body}</div>
+      <div className="flex flex-col gap-2 px-3.5 pt-2.5 pb-[max(0.85rem,var(--safe-bottom))]">
+        {isVisiting && (
+          <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
+            You&apos;re visiting. You can look around, but not change this meadow.
+          </p>
+        )}
+        {body}
+      </div>
     </aside>
   );
 }

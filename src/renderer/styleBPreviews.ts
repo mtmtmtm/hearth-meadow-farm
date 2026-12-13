@@ -2,7 +2,7 @@
 
 import { getStructureFootprint } from "@/lib/catalog";
 import type { AnimalSpecies, CompanionSpecies, CropId, FishSpecies, HarvestItemId, MachineryId } from "@/lib/types";
-import { StyleBAtlas, WINDMILL_HUB, WINDMILL_SPAN, type StyleBSprite } from "./styleBAtlas";
+import { STYLE_B, StyleBAtlas, WINDMILL_HUB, WINDMILL_SPAN, type StyleBSprite } from "./styleBAtlas";
 
 export type ShopPreviewKey =
   | { kind: "crop"; id: CropId }
@@ -55,7 +55,8 @@ function previewSprite(atlas: StyleBAtlas, key: ShopPreviewKey): StyleBSprite {
   let sprite: StyleBSprite;
   switch (key.kind) {
     case "crop":
-      sprite = atlas.crop(key.id, 3, 0, key.id === "blueberry" ? "autumn" : "spring");
+      sprite = atlas.crop(key.id, 3, 0, key.id === "blueberry" ? "autumn"
+        : key.id === "apple_tree" || key.id === "peach_tree" ? "summer" : "spring");
       break;
     case "animal":
       sprite = atlas.animal(key.species, "idle", 0);
@@ -124,9 +125,14 @@ export function getStyleBPreviewUrl(key: ShopPreviewKey): string | null {
   const limit = area >= 4 ? 76 : area === 2 ? 70 : 63;
   const scale = limit / Math.max(bounds.width, bounds.height);
   const shadowWidth = Math.min(limit * .49, Math.max(area >= 4 ? 29 : area === 2 ? 24 : 11, bounds.width * scale * .46));
-  context.fillStyle = "#51362B3D";
+  const shadowDepth = area >= 4 ? 6 : area === 2 ? 5 : 4;
+  context.fillStyle = STYLE_B.cast + "20";
   context.beginPath();
-  context.ellipse(SIZE / 2, BASELINE + 1, shadowWidth, area >= 4 ? 6 : area === 2 ? 5 : 4, 0, 0, Math.PI * 2);
+  context.ellipse(SIZE / 2, BASELINE + 1, shadowWidth, shadowDepth, 0, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = STYLE_B.ink + "25";
+  context.beginPath();
+  context.ellipse(SIZE / 2, BASELINE + .5, shadowWidth * .75, shadowDepth * .65, 0, 0, Math.PI * 2);
   context.fill();
   context.imageSmoothingQuality = key.kind === "machinery" && key.id === "water_tower" ? "high" : "low";
 

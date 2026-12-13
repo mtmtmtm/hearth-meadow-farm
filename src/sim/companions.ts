@@ -36,6 +36,57 @@ export const HERD_SETTLE_DISTANCE = 1.6;
 export const HERD_PATIENCE_SECONDS = 40;
 
 const MOVE_SUBSTEP = 0.25;
+
+/* Fence hop ---------------------------------------------------------- */
+/** How long one fence / gate / hedgerow hop arc lasts (ms). */
+export const COMPANION_HOP_MS = 650;
+/** Companions bound across a hurdle tile this much faster than they trot. */
+export const COMPANION_HOP_SPEED = 2.4;
+/** Status shown while a dog / cat is mid-hop (the renderer may also read `hopUntil`). */
+export const COMPANION_HOP_STATUS = "Hop!";
+
+/**
+ * @deprecated Prefer `CompanionInstance` — `hopUntil` / `hopStatusBefore` live on the type.
+ * Kept as an alias so older call sites and tests keep compiling.
+ */
+export type HoppingCompanion = CompanionInstance;
+
+/** Is (x,z) a tile a companion has to jump over (intact fence, closed gate, hedgerow)? */
+export function isCompanionHurdle(state: FarmState, x: number, z: number): boolean {
+  const s = getTile(state, x, z)?.structure;
+  if (!s) return false;
+  if (s.type === "fence") return !s.damaged;
+  if (s.type === "gate") return !s.isOpen;
+  return s.type === "hedgerow";
+}
+
+/** Is this companion mid-hop right now? */
+export function isCompanionHopping(c: CompanionInstance, nowMs: number): boolean {
+  return typeof c.hopUntil === "number" && nowMs < c.hopUntil;
+}
+
+/** Hop arc height 0..1 (sin curve) for rendering; 0 when on the ground. */
+export function companionHopHeight(c: CompanionInstance, nowMs: number): number {
+  const until = c.hopUntil;
+  if (typeof until !== "number" || nowMs >= until) return 0;
+  const t = clamp(1 - (until - nowMs) / COMPANION_HOP_MS, 0, 1);
+  return Math.sin(Math.PI * t);
+}
+
+function startHop(c: CompanionInstance, nowMs: number): void {
+  if (!isCompanionHopping(c, nowMs)) {
+    c.hopUntil = nowMs + COMPANION_HOP_MS;
+    if (c.statusText !== COMPANION_HOP_STATUS) c.hopStatusBefore = c.statusText;
+    c.statusText = COMPANION_HOP_STATUS;
+  }
+}
+
+function settleHop(c: CompanionInstance, nowMs: number): void {
+  if (typeof c.hopUntil !== "number" || nowMs < c.hopUntil) return;
+  delete c.hopUntil;
+  if (c.statusText === COMPANION_HOP_STATUS) c.statusText = c.hopStatusBefore ?? "Roaming the meadow";
+  delete c.hopStatusBefore;
+}
 const MAX_MOVE_SECONDS_PER_TICK = 6;
 
 /** Solid buildings & wild scenery companions walk around (fences & gates are hopped freely). */
@@ -566,6 +617,9 @@ function moveCompanion(ctx: CompanionContext, c: CompanionInstance, h: number): 
   if (d < 0.03) return;
   let speed = def.speed * STATE_SPEED[c.state];
   if (c.state === "chasing_pest" && c.species === "dog") speed *= 1.2; // a proper dash
+  // Bounding over a fence rail: clear the hurdle tile quickly instead of strolling through it.
+  const onHurdle = isCompanionHurdle(ctx.state, Math.floor(c.x), Math.floor(c.z));
+  if (onHurdle) speed *= COMPANION_HOP_SPEED;
   if (c.state === "following_farmer" && dist(c.x, c.z, c.targetX, c.targetZ) < 0.6) speed *= 0.3;
   const step = Math.min(d, speed * h);
   const nx = c.x + (dx / d) * step;
@@ -575,6 +629,14 @@ function moveCompanion(ctx: CompanionContext, c: CompanionInstance, h: number): 
   // Axis-separated so a companion never clips through a barn corner.
   if (Math.floor(nx) === curX || canCompanionOccupy(ctx.state, Math.floor(nx), curZ)) c.x = nx;
   if (Math.floor(nz) === curZ || canCompanionOccupy(ctx.state, Math.floor(c.x), Math.floor(nz))) c.z = nz;
+  // Never ghost through rails: stepping onto (or still crossing) a hurdle tile is a visible hop.
+  const fx = Math.floor(c.x);
+  const fz = Math.floor(c.z);
+  if ((fx !== curX || fz !== curZ || onHurdle) && isCompanionHurdle(ctx.state, fx, fz)) {
+    startHop(c, ctx.nowMs);
+    // Still airborne while over the rail tile.
+    c.hopUntil = Math.max(c.hopUntil ?? 0, ctx.nowMs + COMPANION_HOP_MS * 0.4);
+  }
   if (dx > 0.02) c.facing = 1;
   else if (dx < -0.02) c.facing = -1;
 }
@@ -659,6 +721,7 @@ export function tickCompanions(state: FarmState, dtSeconds: number, nowMs: numbe
       lanterns,
     };
     unstick(state, c);
+    settleHop(c, nowMs);
 
     // Mood: loves pets, sunny days and a job well done; storms are a bit scary.
     let target = 72;

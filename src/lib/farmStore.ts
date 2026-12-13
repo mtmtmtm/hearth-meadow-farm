@@ -1,3 +1,4 @@
+import { get, list, put } from "@vercel/blob";
 import { buildCuratedNeighborFarm, getCuratedNeighborSummaries } from "./neighbors";
 import type { FarmState, GuestbookEntry, NeighborFarmSummary } from "./types";
 
@@ -7,6 +8,9 @@ interface StoredFarmRecord {
   /** Google account subject that published this meadow */
   ownerUserId?: string;
 }
+
+const SHARED_PREFIX = "shared-farms/";
+const MAX_DIRECTORY = 48;
 
 // In-memory fallback store (persists across requests in a single Node/serverless instance)
 const globalStore = globalThis as unknown as {
@@ -18,6 +22,15 @@ function getMemoryMap(): Map<string, StoredFarmRecord> {
     globalStore.__hearthMeadowFarms = new Map();
   }
   return globalStore.__hearthMeadowFarms;
+}
+
+function blobConfigured(): boolean {
+  return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID || process.env.VERCEL);
+}
+
+function sharedFarmPath(farmId: string): string {
+  const safe = farmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "farm";
+  return `${SHARED_PREFIX}${safe}.json`;
 }
 
 function getKvConfig(): { url: string; token: string } | null {
@@ -60,37 +73,130 @@ function summarizeFarm(farm: FarmState, updatedAt: number): NeighborFarmSummary 
   };
 }
 
-export async function listNeighborFarms(): Promise<NeighborFarmSummary[]> {
-  const curated = getCuratedNeighborSummaries();
+function parseStoredRecord(raw: string): StoredFarmRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as StoredFarmRecord;
+    if (!parsed?.farm || !Array.isArray(parsed.farm.tiles) || parsed.farm.tiles.length === 0) return null;
+    return {
+      farm: parsed.farm,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+      ownerUserId: parsed.ownerUserId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isPlayerPublished(record: StoredFarmRecord): boolean {
+  // Directory only lists Google-linked player meadows, not sample guestbook drafts.
+  if (record.ownerUserId) return true;
+  if (record.farm.id.startsWith("neighbor-")) return false;
+  return Boolean(record.farm.ownerName?.trim());
+}
+
+async function loadBlobFarm(farmId: string): Promise<StoredFarmRecord | null> {
+  if (!blobConfigured()) return null;
+  try {
+    const result = await get(sharedFarmPath(farmId), { access: "private", useCache: false });
+    if (!result || result.statusCode !== 200) return null;
+    const text = await new Response(result.stream).text();
+    return parseStoredRecord(text);
+  } catch {
+    return null;
+  }
+}
+
+async function saveBlobFarm(record: StoredFarmRecord): Promise<void> {
+  if (!blobConfigured()) return;
+  await put(sharedFarmPath(record.farm.id), JSON.stringify(record), {
+    access: "private",
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    contentType: "application/json",
+    cacheControlMaxAge: 0,
+  });
+}
+
+export async function listNeighborFarms(options?: {
+  /** Hide the caller's own meadow from the neighbor directory. */
+  excludeFarmIds?: string[];
+  excludeOwnerUserIds?: string[];
+}): Promise<NeighborFarmSummary[]> {
+  const excludeFarmIds = new Set((options?.excludeFarmIds ?? []).filter(Boolean));
+  const excludeOwnerUserIds = new Set((options?.excludeOwnerUserIds ?? []).filter(Boolean));
   const community: NeighborFarmSummary[] = [];
+  const seen = new Set<string>();
+
+  const push = (summary: NeighborFarmSummary, ownerUserId?: string) => {
+    if (seen.has(summary.id)) return;
+    if (excludeFarmIds.has(summary.id)) return;
+    if (ownerUserId && excludeOwnerUserIds.has(ownerUserId)) return;
+    seen.add(summary.id);
+    community.push(summary);
+  };
+
+  if (blobConfigured()) {
+    try {
+      let cursor: string | undefined;
+      do {
+        const page = await list({
+          prefix: SHARED_PREFIX,
+          cursor,
+          limit: 100,
+        });
+        for (const blob of page.blobs) {
+          if (!blob.pathname.endsWith(".json")) continue;
+          try {
+            const result = await get(blob.pathname, { access: "private", useCache: false });
+            if (!result || result.statusCode !== 200) continue;
+            const text = await new Response(result.stream).text();
+            const parsed = parseStoredRecord(text);
+            if (!parsed || !isPlayerPublished(parsed)) continue;
+            push(summarizeFarm(parsed.farm, parsed.updatedAt), parsed.ownerUserId);
+            if (community.length >= MAX_DIRECTORY) break;
+          } catch {
+            // Skip unreadable blobs
+          }
+        }
+        if (community.length >= MAX_DIRECTORY) break;
+        cursor = page.hasMore ? page.cursor : undefined;
+      } while (cursor);
+    } catch {
+      // Fall through to KV / memory
+    }
+  }
 
   const cfg = getKvConfig();
   if (cfg) {
     try {
       const ids = (await kvCommand(["SMEMBERS", "hearth:farms:index"])) as string[] | null;
       if (Array.isArray(ids)) {
-        for (const id of ids.slice(0, 24)) {
+        for (const id of ids.slice(0, MAX_DIRECTORY)) {
           const raw = (await kvCommand(["GET", `hearth:farm:${id}`])) as string | null;
           if (!raw) continue;
-          const parsed = JSON.parse(raw) as StoredFarmRecord;
-          if (parsed?.farm) {
-            community.push(summarizeFarm(parsed.farm, parsed.updatedAt));
-          }
+          const parsed = parseStoredRecord(raw);
+          if (parsed?.farm) push(summarizeFarm(parsed.farm, parsed.updatedAt), parsed.ownerUserId);
         }
       }
     } catch {
-      // Fall back to memory map
+      // Fall through to memory
     }
   }
 
   for (const [, rec] of getMemoryMap()) {
-    if (!community.some((c) => c.id === rec.farm.id)) {
-      community.push(summarizeFarm(rec.farm, rec.updatedAt));
+    if (!isPlayerPublished(rec) && !rec.farm.id.startsWith("neighbor-")) {
+      // Keep non-sample memory farms (legacy publishes without ownerUserId).
+      push(summarizeFarm(rec.farm, rec.updatedAt), rec.ownerUserId);
+      continue;
     }
+    if (isPlayerPublished(rec)) push(summarizeFarm(rec.farm, rec.updatedAt), rec.ownerUserId);
   }
 
   community.sort((a, b) => b.updatedAt - a.updatedAt);
-  return [...community, ...curated];
+
+  // Real player meadows take the directory; curated samples only fill an empty lane.
+  if (community.length > 0) return community.slice(0, MAX_DIRECTORY);
+  return getCuratedNeighborSummaries().filter((farm) => !excludeFarmIds.has(farm.id));
 }
 
 export async function saveSharedFarm(
@@ -108,6 +214,12 @@ export async function saveSharedFarm(
 
   getMemoryMap().set(safeId, record);
 
+  try {
+    await saveBlobFarm(record);
+  } catch {
+    // Memory / KV still hold the snapshot for this instance
+  }
+
   const cfg = getKvConfig();
   if (cfg) {
     try {
@@ -117,7 +229,7 @@ export async function saveSharedFarm(
         await kvCommand(["SET", `hearth:user:${options.ownerUserId}:farm`, safeId]);
       }
     } catch {
-      // Memory fallback already updated
+      // Memory / Blob already updated
     }
   }
 
@@ -127,7 +239,9 @@ export async function saveSharedFarm(
 export async function loadSharedFarm(farmId: string): Promise<FarmState | null> {
   const curated = buildCuratedNeighborFarm(farmId);
   if (curated) {
-    // Merge any guestbook notes left in memory for curated farms
+    // Prefer a published real snapshot when one exists under the same id
+    const blobOverride = await loadBlobFarm(farmId);
+    if (blobOverride?.farm) return blobOverride.farm;
     const mem = getMemoryMap().get(farmId);
     if (mem?.farm?.guestbook?.length) {
       curated.guestbook = mem.farm.guestbook;
@@ -138,13 +252,22 @@ export async function loadSharedFarm(farmId: string): Promise<FarmState | null> 
   const mem = getMemoryMap().get(farmId);
   if (mem) return mem.farm;
 
+  const blob = await loadBlobFarm(farmId);
+  if (blob?.farm) {
+    getMemoryMap().set(farmId, blob);
+    return blob.farm;
+  }
+
   const cfg = getKvConfig();
   if (cfg) {
     try {
       const raw = (await kvCommand(["GET", `hearth:farm:${farmId}`])) as string | null;
       if (raw) {
-        const parsed = JSON.parse(raw) as StoredFarmRecord;
-        if (parsed?.farm) return parsed.farm;
+        const parsed = parseStoredRecord(raw);
+        if (parsed?.farm) {
+          getMemoryMap().set(farmId, parsed);
+          return parsed.farm;
+        }
       }
     } catch {
       // Ignore
@@ -158,7 +281,11 @@ export async function recordVisitorHelp(
   farmId: string,
   entry: Omit<GuestbookEntry, "id" | "timestamp">
 ): Promise<boolean> {
-  const farm = await loadSharedFarm(farmId);
+  const existing =
+    getMemoryMap().get(farmId) ??
+    (await loadBlobFarm(farmId)) ??
+    null;
+  const farm = existing?.farm ?? (await loadSharedFarm(farmId));
   if (!farm) return false;
 
   const newEntry: GuestbookEntry = {
@@ -171,6 +298,9 @@ export async function recordVisitorHelp(
 
   farm.guestbook = [newEntry, ...(farm.guestbook ?? [])].slice(0, 20);
   farm.stats.visitorsHelped = (farm.stats.visitorsHelped ?? 0) + 1;
-  await saveSharedFarm(farm);
+  await saveSharedFarm(farm, {
+    ownerUserId: existing?.ownerUserId,
+    preferredId: farm.id,
+  });
   return true;
 }

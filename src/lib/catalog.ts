@@ -696,7 +696,7 @@ export const MACHINERY_CATALOG: Record<MachineryId, MachineryDefinition> = {
     radius: 6,
     footprint: { w: 2, h: 2 },
     accentColor: "#E6A83A",
-    description: "Farmers haul Wheat here to grind prized Artisan Flour & boost nearby crop growth!",
+    description: "Grinds grain into flour, boosts crops and doubles basket speed for workshops within 6 tiles.",
   },
   water_tower: {
     id: "water_tower",
@@ -989,6 +989,21 @@ export function getNextFarmerHireCost(currentFarmerCount: number): number | null
   return FARMER_ROSTER[currentFarmerCount]?.hireCost ?? null;
 }
 
+/** Periodic wage for hired hands (Rowan / index 0 is unpaid owner). */
+export const FARMER_PAY_PERIOD_MS = 8 * 60_000;
+/** Base wage coins per payday; scales lightly with roster index. */
+export const FARMER_BASE_WAGE = 28;
+export function farmerWageCoins(rosterIndex: number): number {
+  if (rosterIndex <= 0) return 0;
+  return FARMER_BASE_WAGE + rosterIndex * 12;
+}
+
+/** Species that only produce milk when female. */
+export const MILK_SPECIES = new Set<AnimalSpecies>(["cow", "goat"]);
+export function animalProducesMilk(species: AnimalSpecies): boolean {
+  return MILK_SPECIES.has(species);
+}
+
 export const BABY_LABELS: Record<AnimalSpecies, string> = {
   cow: "Calf",
   sheep: "Lamb",
@@ -1141,6 +1156,27 @@ export const FARM_EVENTS_CATALOG: Record<
     description: "Twin watercolor arcs bloom after rain or flood — crops, fish & spirits lift even higher!",
     durationMs: 170_000,
     accentColor: "#7EC8B8",
+  },
+  pest_raid: {
+    type: "pest_raid",
+    title: "Sudden Pest Raid",
+    description: "A thrilling wave of aphids, slugs, and beetles swarms the beds — spray, send pets, or tend eco-guardians!",
+    durationMs: 140_000,
+    accentColor: "#B84B3D",
+  },
+  fox_scare: {
+    type: "fox_scare",
+    title: "Fox at the Fence",
+    description: "A sly fox prowls the lane — herds get jumpy and escape risk rises until the scare passes!",
+    durationMs: 130_000,
+    accentColor: "#C87338",
+  },
+  crow_flock: {
+    type: "crow_flock",
+    title: "Crow Flock Overhead",
+    description: "A noisy crow flock circles grain and orchard beds — shoo them with Scout or a quick spray!",
+    durationMs: 130_000,
+    accentColor: "#6e5549",
   },
 };
 

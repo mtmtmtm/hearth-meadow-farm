@@ -63,8 +63,13 @@ export function FootprintStamp({
   const pad = 1.6;
   const vbW = maxX - minX + pad * 2;
   const vbH = maxY - minY + pad * 2;
+  // Light cells with warm-charcoal seams in both modes: on cream chips the stone fill reads against the
+  // paper, and on forest (inverted) chips the pale wheat fill carries the silhouette while the ink seams
+  // keep each tile distinct (cream-on-wheat seams blurred together at compact sizes).
   const fill = inverted ? "#F5D88F" : "#D3A66F";
-  const stroke = inverted ? "#FFF3D2" : "#49332B";
+  const stroke = "#49332B";
+  const strokeWidth = compact ? 1 : 1.15;
+  const halo = inverted ? "#FFF3D2" : null;
 
   return (
     <span
@@ -78,21 +83,33 @@ export function FootprintStamp({
         className="shrink-0 overflow-visible"
         aria-hidden
       >
+        {halo &&
+          diamonds.map((diamond) => (
+            <polygon
+              key={`halo-${diamond.key}`}
+              points={diamond.points}
+              fill="none"
+              stroke={halo}
+              strokeWidth={strokeWidth + 1.2}
+              strokeLinejoin="round"
+            />
+          ))}
         {diamonds.map((diamond) => (
           <polygon
             key={diamond.key}
             points={diamond.points}
             fill={fill}
             stroke={stroke}
-            strokeWidth={1.15}
+            strokeWidth={strokeWidth}
             strokeLinejoin="round"
+            shapeRendering="geometricPrecision"
           />
         ))}
       </svg>
       {showLabel && (
         <span
-          className={`tabular-nums font-semibold ${
-            compact ? "text-[9px]" : "text-[10px]"
+          className={`tabular-nums font-bold tracking-tight ${
+            compact ? "text-[9.5px]" : "text-[10px]"
           } ${inverted ? "text-[var(--cream)]" : "text-[var(--ink)]"}`}
         >
           {cols}×{rows}

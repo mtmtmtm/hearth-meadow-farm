@@ -1,8 +1,11 @@
 "use client";
 
+import { connection, LINE_RANGE, logisticsSites, travelSeconds } from "@/sim/logistics";
+
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
+  animalProducesMilk,
   BABY_LABELS,
   BUILDING_IDS,
   CROP_CATALOG,
@@ -11,6 +14,7 @@ import {
   DIG_POND_COST,
   DITCH_COST,
   EQUIPMENT_IDS,
+  FARMER_PAY_PERIOD_MS,
   FENCE_COST,
   FILL_POND_COST,
   FISH_CATALOG,
@@ -28,10 +32,12 @@ import {
   getTile,
   resolveStructureAnchor,
   WORLD_SIZE,
+  type AnimalSex,
   type AnimalSpecies,
   type HoneyVariety,
   type CropId,
   type FarmPlan,
+  type FarmerAgent,
   type FarmState,
   type FarmTile,
   type FishSpecies,
@@ -64,7 +70,9 @@ import {
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
-import { isDitchFedTile } from "@/sim/crops";
+import { animalEmotion, animalEmotionLabel, isAnimalNeglected, type AnimalEmotion } from "@/sim/animals";
+import { isDitchFedTile, isParchedBed } from "@/sim/crops";
+import { farmerWageBreakdown } from "@/sim/progression";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 /** Map mouse-wheel / trackpad input onto horizontal overflow (scrollbar is hidden). */
@@ -89,6 +97,40 @@ function useWheelScrollX(ref: RefObject<HTMLElement | null>) {
   }, [ref]);
 }
 
+/** Edge fades for a horizontally scrolling dock whose scrollbar is hidden. */
+function useScrollEdges(ref: RefObject<HTMLElement | null>, watch?: unknown) {
+  const [edges, setEdges] = useState({ left: false, right: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      const next = {
+        left: el.scrollLeft > 8,
+        right: max - el.scrollLeft > 8,
+      };
+      setEdges((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+    };
+    update();
+    const raf = requestAnimationFrame(update);
+    el.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    ro?.observe(el);
+    for (const child of Array.from(el.children)) ro?.observe(child);
+    const mo = new MutationObserver(update);
+    mo.observe(el, { childList: true, subtree: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      ro?.disconnect();
+      mo.disconnect();
+    };
+  }, [ref, watch]);
+  return edges;
+}
+
 const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   cow: "Cow",
   sheep: "Sheep",
@@ -99,6 +141,47 @@ const SPECIES_SHORT: Record<AnimalSpecies, string> = {
   horse: "Horse",
   goose: "Goose",
 };
+
+/** Old saves omit sex; an odd scaled variant seed reads as male. */
+function animalSex(animal: { sex?: AnimalSex; variantSeed: number }): AnimalSex {
+  if (animal.sex === "male" || animal.sex === "female") return animal.sex;
+  const scaled = Math.abs(Math.trunc(animal.variantSeed * 1_000_000));
+  return scaled % 2 === 1 ? "male" : "female";
+}
+
+function formatPayRemain(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes <= 0) return `${seconds}s`;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+}
+
+function crewPayLine(state: FarmState, farmer: FarmerAgent, now = Date.now()): { line: string; warning: boolean } {
+  const { wage, reasons } = farmerWageBreakdown(state, farmer);
+  if (wage <= 0) return { line: "No wage — your own hand on the meadow", warning: false };
+  const stress = reasons.length > 0 ? ` · ${reasons.join(" · ")}` : "";
+  const missed = Math.max(0, Math.floor(farmer.missedPaydays ?? 0));
+  const next = farmer.nextPaydayAt;
+  const due = typeof next === "number" && next <= now;
+  const wait = typeof next === "number" && next > now ? formatPayRemain(next - now) : null;
+  if (missed > 0) {
+    const times = missed === 1 ? "1 payday" : `${missed} paydays`;
+    const when = wait ? ` · next try in ${wait}` : due ? " · payday is due" : "";
+    return { line: `Unpaid — missed ${times} · ${wage}c still due${when}${stress}`, warning: true };
+  }
+  if (due) return { line: `Payday due · ${wage}c${stress}`, warning: true };
+  if (wait) return { line: `Next payday in ${wait} · ${wage}c${stress}`, warning: false };
+  const every = Math.round(FARMER_PAY_PERIOD_MS / 60_000);
+  return { line: `Wage ${wage}c · payday every ${every} min${stress}`, warning: false };
+}
+
+function milkBlockedReason(species: AnimalSpecies, sex: AnimalSex): string | null {
+  if (sex !== "male" || !animalProducesMilk(species)) return null;
+  if (species === "cow") return "Bulls don't give milk";
+  if (species === "goat") return "Bucks don't give milk";
+  return "Males of this herd don't give milk";
+}
 
 const PRODUCT_READY: Partial<Record<AnimalSpecies, string>> = {
   sheep: "Wool Ready!",
@@ -113,6 +196,8 @@ const PRODUCT_READY: Partial<Record<AnimalSpecies, string>> = {
 interface ToolButton {
   mode: ToolMode;
   label: string;
+  /** Compact face when the full label would overflow a phone dock. */
+  short?: string;
   shortcut: string;
   key: string;
   cost?: string;
@@ -135,8 +220,8 @@ const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolButton[] }> = [
     label: "Pond & Herd",
     tools: [
       { mode: "fish", label: "Fish", shortcut: "5", key: "5", icon: Fish },
-      { mode: "dig_pond", label: "Dig Pond", shortcut: "P", key: "p", cost: `${DIG_POND_COST}c`, icon: Waves },
-      { mode: "fill_pond", label: "Landfill", shortcut: "L", key: "l", cost: `${FILL_POND_COST}c`, icon: Mountain },
+      { mode: "dig_pond", label: "Dig Pond", short: "Pond", shortcut: "P", key: "p", cost: `${DIG_POND_COST}c`, icon: Waves },
+      { mode: "fill_pond", label: "Landfill", short: "Fill", shortcut: "L", key: "l", cost: `${FILL_POND_COST}c`, icon: Mountain },
       { mode: "herd", label: "Herd", shortcut: "6", key: "6", icon: Bell },
       { mode: "spray", label: "Spray", shortcut: "7", key: "7", cost: `${SPRAY_COST}c`, icon: SprayCan },
     ],
@@ -148,19 +233,19 @@ const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolButton[] }> = [
       { mode: "fence", label: "Fence", shortcut: "8", key: "8", cost: `${FENCE_COST}c`, icon: Fence },
       { mode: "gate", label: "Gate", shortcut: "9", key: "9", cost: `${GATE_COST}c`, icon: DoorOpen },
       { mode: "ditch", label: "Ditch", shortcut: "D", key: "d", cost: `${DITCH_COST}c`, icon: Waves },
-      { mode: "hedgerow", label: "Hedgerow", shortcut: "H", key: "h", cost: `${HEDGEROW_COST}c`, icon: Trees },
-      { mode: "building", label: "Buildings", shortcut: "B", key: "b", icon: Warehouse },
+      { mode: "hedgerow", label: "Hedgerow", short: "Hedge", shortcut: "H", key: "h", cost: `${HEDGEROW_COST}c`, icon: Trees },
+      { mode: "building", label: "Buildings", short: "Build", shortcut: "B", key: "b", icon: Warehouse },
     ],
   },
   {
     id: "machinery",
     label: "Machinery",
-    tools: [{ mode: "machinery", label: "Machinery", shortcut: "M", key: "m", icon: Tractor }],
+    tools: [{ mode: "machinery", label: "Machinery", short: "Gear", shortcut: "M", key: "m", icon: Tractor }],
   },
   {
     id: "clear",
     label: "Clear",
-    tools: [{ mode: "demolish", label: "Demolish", shortcut: "0", key: "0", icon: Hammer }],
+    tools: [{ mode: "demolish", label: "Demolish", short: "Clear", shortcut: "0", key: "0", icon: Hammer }],
   },
 ];
 
@@ -211,14 +296,15 @@ function withFieldPlan(tile: FarmTile, text: string): string {
 function moistureWord(moisture: number): string {
   if (moisture >= 0.55) return "Moist";
   if (moisture >= 0.3) return "Damp";
-  return "Dry";
+  if (moisture >= 0.18) return "Dry";
+  return "Parched";
 }
 
 const POLLINATOR_CROPS = new Set<CropId>(["sunflower", "apple_tree", "peach_tree", "lavender", "cherry_tree"]);
 
 /** Lightweight crop-environment badges from the tile and its neighborhood. */
 function cropClimateBadges(state: FarmState, tile: FarmTile): string[] {
-  const badges = [moistureWord(tile.moisture)];
+  const badges = [isParchedBed(tile) ? "Parched" : moistureWord(tile.moisture)];
   if (tile.parcelId === "golden_valley") badges.push("Golden Valley");
   const windmillReach = MACHINERY_CATALOG.windmill.radius;
   let nearPond = false;
@@ -294,9 +380,10 @@ function describePlan(state: FarmState, plan: FarmPlan): string {
 
 function ditchPhrase(tile: FarmTile): string | null {
   if (!tile.hasDitch) return null;
-  if (tile.ditchClogged) return "Irrigation Ditch · Clogged — Ditch tool clears the silt";
-  if (tile.ditchWet) return "Irrigation Ditch · Flowing";
-  return "Irrigation Ditch · Dry — connect to a pond, Shoreline Pump, or Cedar Water Tower";
+  const across = tile.crop ? "Cuts across the planted bed" : "Can cut across planted soil";
+  if (tile.ditchClogged) return `Irrigation Ditch · ${across} · Clogged — Ditch tool clears the silt`;
+  if (tile.ditchWet) return `Irrigation Ditch · ${across} · Flowing · Feeds Brass Sprinklers`;
+  return `Irrigation Ditch · ${across} · Dry — pond, Shoreline Pump, or Cedar Water Tower feeds Brass Sprinklers`;
 }
 
 function toolBanner(mode: ToolMode, touch: boolean): string {
@@ -307,7 +394,7 @@ function toolBanner(mode: ToolMode, touch: boolean): string {
     case "fill_pond":
       return `${gesture} pond tiles to landfill them (${FILL_POND_COST}c). Clear the fish first.`;
     case "ditch":
-      return `${gesture} a ditch. A clogged ditch clears instead of digging. Dry ditches need a pond, Shoreline Pump, or Cedar Water Tower.`;
+      return `${gesture} a ditch across grass or planted soil — the crop stays. Flowing ditches feed Brass Sprinklers. A clogged ditch clears instead. Dry ditches need a pond, Shoreline Pump, or Cedar Water Tower.`;
     case "demolish":
       return `${gesture} to remove. Demolish fills a ditch in and refunds half the cost.`;
     default:
@@ -376,11 +463,19 @@ function withFootprint(structure: StructureInstance, text: string): string {
   return `${text} · ${mark}`;
 }
 
-function describeHover(state: FarmState, hovered: { x: number; z: number }): string {
+function describeHover(
+  state: FarmState,
+  hovered: { x: number; z: number }
+): { text: string; emotion: AnimalEmotion | null; happiness: number | null } {
+  const line = (text: string, emotion: AnimalEmotion | null = null, happiness: number | null = null) => ({
+    text,
+    emotion,
+    happiness,
+  });
   const tile = getTile(state, hovered.x, hovered.z);
-  if (!tile) return "Beyond the meadow";
+  if (!tile) return line("Beyond the meadow");
   if (!state.unlockedParcels.includes(tile.parcelId)) {
-    return `${PARCEL_CATALOG[tile.parcelId].name} · Locked meadow`;
+    return line(`${PARCEL_CATALOG[tile.parcelId].name} · Locked meadow`);
   }
 
   const cx = tile.x + 0.5;
@@ -396,20 +491,35 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
   }
   if (animal?.isBaby) {
     const grown = Math.round(Math.min(1, Math.max(0, animal.maturity ?? 0)) * 100);
-    return `${animal.name} · Baby ${BABY_LABELS[animal.species]} (${grown}% grown)`;
+    return line(`${animal.name} · Baby ${BABY_LABELS[animal.species]} (${grown}% grown)`);
   }
   if (animal) {
     const pen = animal.enclosed ? "Enclosed" : animal.escaped ? "Escaped" : "Roaming";
-    let status = "Content";
-    if (animal.productReady && ANIMAL_CATALOG[animal.species].productId) {
-      status = PRODUCT_READY[animal.species] ?? `${ANIMAL_CATALOG[animal.species].productName ?? "Goods"} Ready!`;
-    } else if (animal.escaped) status = "Slipped the pen";
-    else if (animal.hunger < 28) status = "Hungry";
-    return `${animal.name} (${SPECIES_SHORT[animal.species]}) · ${pen} · ${status}`;
+    const sex = animalSex(animal);
+    const milkBlock = milkBlockedReason(animal.species, sex);
+    const emotion = animalEmotion(animal);
+    let trailing: string | null = null;
+    let pill: AnimalEmotion | null = emotion;
+    if (milkBlock) {
+      trailing = milkBlock;
+      pill = null;
+    } else if (animal.productReady && ANIMAL_CATALOG[animal.species].productId) {
+      trailing = PRODUCT_READY[animal.species] ?? `${ANIMAL_CATALOG[animal.species].productName ?? "Goods"} Ready!`;
+      pill = null;
+    } else if (animal.escaped) {
+      trailing = "Slipped the pen";
+      pill = null;
+    } else if (isAnimalNeglected(animal) || animal.hunger < 28) {
+      trailing = "Hungry";
+      pill = null;
+    }
+    const sexWord = sex === "female" ? "Female" : "Male";
+    const text = `${animal.name} (${SPECIES_SHORT[animal.species]} · ${sexWord}) · ${pen}${trailing ? ` · ${trailing}` : ""}`;
+    return line(text, pill, pill ? Math.round(animal.happiness ?? 0) : null);
   }
 
   const plan = state.plans.find((candidate) => candidate.x === tile.x && candidate.z === tile.z);
-  if (plan) return withFieldPlan(tile, describePlan(state, plan));
+  if (plan) return line(withFieldPlan(tile, describePlan(state, plan)));
 
   if (tile.crop) {
     const crop = CROP_CATALOG[tile.crop.id];
@@ -421,62 +531,66 @@ function describeHover(state: FarmState, hovered: { x: number; z: number }): str
     const pest =
       tile.pest?.type === "crow" ? "Crow" : tile.pest?.type === "aphids" ? "Aphids" : tile.pest ? "Slugs" : "";
     const extras = [tile.crop.nibbled ? "Nibbled" : "", pest].filter(Boolean);
-    return withLandNotes(
-      tile,
-      withFieldPlan(tile, [`${title} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "))
+    return line(
+      withLandNotes(
+        tile,
+        withFieldPlan(tile, [`${title} · ${growth}`, ...cropClimateBadges(state, tile), ...extras].join(" · "))
+      )
     );
   }
 
   if (tile.pest) {
     const label = tile.pest.type === "crow" ? "Crow" : tile.pest.type === "aphids" ? "Aphids" : "Slugs";
-    return withLandNotes(tile, withFieldPlan(tile, `${label} · Pestering this patch`));
+    return line(withLandNotes(tile, withFieldPlan(tile, `${label} · Pestering this patch`)));
   }
 
   const anchor = resolveStructureAnchor(state, hovered.x, hovered.z);
   const structure = tile.structure ? (anchor?.structure ?? tile.structure) : null;
   if (structure?.type === "fence") {
-    return withFootprint(structure, structure.damaged ? "Damaged Fence · Needs a repair" : "Wooden Fence");
+    return line(withFootprint(structure, structure.damaged ? "Damaged Fence · Needs a repair" : "Wooden Fence"));
   }
   if (structure?.type === "gate") {
-    return withFootprint(structure, structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed");
+    return line(withFootprint(structure, structure.isOpen ? "Wooden Gate · Open" : "Wooden Gate · Closed"));
   }
   if (structure?.type === "hedgerow") {
-    return structure.overgrown
-      ? "Hedgerow Windbreak · Shelters 4 tiles downwind · Overgrown"
-      : "Hedgerow Windbreak · Shelters 4 tiles downwind";
+    return line(
+      structure.overgrown
+        ? "Hedgerow Windbreak · Shelters 4 tiles downwind · Overgrown"
+        : "Hedgerow Windbreak · Shelters 4 tiles downwind"
+    );
   }
-  if (structure?.type === "barn") return withFootprint(structure, "Timber Barn");
+  if (structure?.type === "barn") return line(withFootprint(structure, "Timber Barn"));
   if (structure?.type === "coop") {
     const assigned = structure.assignedSpecies;
     const species =
       assigned && assigned.length > 0
         ? assigned.map((id) => SPECIES_SHORT[id]).join(", ")
         : "All meadow animals";
-    return withFootprint(structure, `Animal House · ${species}`);
+    return line(withFootprint(structure, `Animal House · ${species}`));
   }
-  if (structure?.type === "wild_tree") return withFootprint(structure, "Wild Tree");
-  if (structure?.type === "rock") return withFootprint(structure, "Field Stone");
+  if (structure?.type === "wild_tree") return line(withFootprint(structure, "Wild Tree"));
+  if (structure?.type === "rock") return line(withFootprint(structure, "Field Stone"));
   if (structure && structure.type in MACHINERY_CATALOG) {
-    return withFootprint(structure, machineReadout(state, tile, structure));
+    return line(withFootprint(structure, machineReadout(state, tile, structure)));
   }
 
   if (state.enclosure.openGaps.some((gap) => gap.x === tile.x && gap.z === tile.z)) {
-    return "Fence Gap · The herd can slip out";
+    return line("Fence Gap · The herd can slip out");
   }
 
   if (tile.fish) {
     const fish = FISH_CATALOG[tile.fish.species];
-    if (tile.fish.growth >= 1) return `${fish.name} · Ready to net!`;
+    if (tile.fish.growth >= 1) return line(`${fish.name} · Ready to net!`);
     const grown = Math.round(tile.fish.growth * 100);
     const fed = tile.fish.fedBoost >= 0.25 ? "Fed" : "Hungry";
-    return `${fish.name} · ${grown}% grown · ${fed}`;
+    return line(`${fish.name} · ${grown}% grown · ${fed}`);
   }
 
-  if (tile.ground === "water") return "Pond Water · Stock fish fry here";
-  if (tile.ground === "soil") return withLandNotes(tile, withFieldPlan(tile, "Tilled Soil"));
-  if (tile.ground === "path") return withLandNotes(tile, "Dirt Path");
-  if (tile.ground === "meadow_flower") return withLandNotes(tile, "Wildflowers");
-  return withLandNotes(tile, "Meadow Grass");
+  if (tile.ground === "water") return line("Pond Water · Stock fish fry here");
+  if (tile.ground === "soil") return line(withLandNotes(tile, withFieldPlan(tile, "Tilled Soil")));
+  if (tile.ground === "path") return line(withLandNotes(tile, "Dirt Path"));
+  if (tile.ground === "meadow_flower") return line(withLandNotes(tile, "Wildflowers"));
+  return line(withLandNotes(tile, "Meadow Grass"));
 }
 
 function storedGoods(state: FarmState): number {
@@ -528,9 +642,9 @@ function machineReadout(state: FarmState, tile: FarmTile, structure: StructureIn
     }
     case "sprinkler":
       if (!isDitchFedTile(state, tile)) {
-        return `${name} · Needs a flowing irrigation ditch · Dry`;
+        return `${name} · Needs a flowing ditch · Ditches can cross planted soil and feed this Brass Sprinkler`;
       }
-      return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Click to operate`;
+      return `${name} · ${Math.round((structure.charge ?? 0.5) * 100)}% pressure${active ? " · Boosted" : ""} · Fed by a ditch that can cross planted soil`;
     case "water_pump":
       return `${name} · ${active ? "Irrigation boost on" : "Pressurizes ditches from the pond"}`;
     case "tractor":
@@ -649,16 +763,64 @@ function FishThumb({ species }: { species: FishSpecies }) {
   );
 }
 
-function PaletteRow({ children }: { children: ReactNode }) {
-  const rowRef = useRef<HTMLDivElement>(null);
-  useWheelScrollX(rowRef);
+function ScrollEdges({ left, right }: { left: boolean; right: boolean }) {
+  if (!left && !right) return null;
   return (
-    <div
-      ref={rowRef}
-      className="ink-panel no-scrollbar flex w-full flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-2xl px-1.5 py-1"
-    >
-      {children}
+    <>
+      {left && (
+        <span
+          className="dock-edge-left pointer-events-none absolute bottom-1 left-1 top-1 z-10 flex w-7 items-center rounded-l-2xl pl-1 text-sm leading-none text-[var(--ink)]"
+          aria-hidden
+        >
+          ‹
+        </span>
+      )}
+      {right && (
+        <span
+          className="dock-edge-right pointer-events-none absolute bottom-1 right-1 top-1 z-10 flex w-7 items-center justify-end rounded-r-2xl pr-1 text-sm leading-none text-[var(--ink)]"
+          aria-hidden
+        >
+          ›
+        </span>
+      )}
+    </>
+  );
+}
+
+function HorizontalStrip({
+  className,
+  children,
+  role,
+  ariaLabel,
+  watch,
+  stripRef,
+}: {
+  className: string;
+  children: ReactNode;
+  role?: string;
+  ariaLabel?: string;
+  watch?: unknown;
+  stripRef?: RefObject<HTMLDivElement | null>;
+}) {
+  const localRef = useRef<HTMLDivElement>(null);
+  const ref = stripRef ?? localRef;
+  useWheelScrollX(ref);
+  const edges = useScrollEdges(ref, watch);
+  return (
+    <div className="relative w-full min-w-0">
+      <div ref={ref} role={role} aria-label={ariaLabel} className={className}>
+        {children}
+      </div>
+      <ScrollEdges left={edges.left} right={edges.right} />
     </div>
+  );
+}
+
+function PaletteRow({ children }: { children: ReactNode }) {
+  return (
+    <HorizontalStrip className="ink-panel no-scrollbar flex w-full flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-2xl px-1.5 py-1">
+      {children}
+    </HorizontalStrip>
   );
 }
 
@@ -698,6 +860,7 @@ function CountBadge({ active, children }: { active: boolean; children: ReactNode
 interface DockTool {
   mode: ToolMode;
   label: string;
+  short?: string;
   shortcut: string;
   key: string;
   cost?: string;
@@ -708,25 +871,33 @@ function ToolFace({
   tool,
   active,
   showKeys,
+  compact,
   sizeClass,
   onChoose,
 }: {
   tool: DockTool;
   active: boolean;
   showKeys: boolean;
+  compact: boolean;
   sizeClass: string;
   onChoose: (mode: ToolMode) => void;
 }) {
   const Icon = tool.icon;
   const demolishing = active && tool.mode === "demolish";
+  const face = compact ? (tool.short ?? tool.label) : tool.label;
+  const detail = [tool.label, tool.shortcut, tool.cost, active ? "Selected — tap again to pan" : ""]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <button
       type="button"
+      data-tool={tool.mode}
       aria-pressed={active}
-      title={active ? `${tool.label} · Done returns to pan` : tool.cost ? `${tool.label} · ${tool.cost}` : tool.label}
+      aria-keyshortcuts={showKeys ? tool.shortcut : undefined}
+      title={detail}
       onClick={() => onChoose(tool.mode)}
-      className={`ink-btn flex shrink-0 flex-col items-center justify-center rounded-xl leading-tight ${sizeClass} ${
-        active ? "text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+      className={`ink-btn flex shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl leading-none ${sizeClass} ${
+        active ? "dock-tool-on text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
       }`}
       style={
         demolishing
@@ -736,8 +907,8 @@ function ToolFace({
             : undefined
       }
     >
-      <Icon className="h-4 w-4" strokeWidth={2.25} />
-      <span className="whitespace-nowrap">{tool.label}</span>
+      <Icon className="h-4 w-4 shrink-0" strokeWidth={2.25} />
+      <span className="whitespace-nowrap text-center">{face}</span>
       {showKeys && (
         <span className={active ? "text-[var(--parchment)]" : "text-[var(--ink-soft)]"}>
           {tool.shortcut}
@@ -828,11 +999,12 @@ export function Hotbar({
   const layout = useDeviceLayout();
   const [crewOpen, setCrewOpen] = useState(false);
   const crewRef = useRef<HTMLDivElement>(null);
-  const showKeys = !layout.isTouch && !layout.isMobile;
+  const showKeys = !layout.isTouch && !layout.isMobile && !layout.isShortLandscape;
+  const compactLabels = layout.isMobile || layout.isShortLandscape;
   const toolSize = layout.isShortLandscape
-    ? "min-h-[34px] min-w-[40px] px-1 py-0.5 text-[9px]"
+    ? "min-h-[42px] min-w-[42px] px-1 py-0.5 text-[10px]"
     : layout.isTouch || layout.isMobile
-      ? "min-h-[46px] min-w-[46px] px-1.5 py-1 text-[10px]"
+      ? "min-h-[46px] min-w-[48px] px-1.5 py-1 text-[10px]"
       : "min-w-[2.85rem] px-1.5 py-1 text-[10px]";
 
   useEffect(() => {
@@ -844,13 +1016,18 @@ export function Hotbar({
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [crewOpen]);
 
-  const hoverText = hoveredTile ? describeHover(state, hoveredTile) : null;
+  const hover = hoveredTile ? describeHover(state, hoveredTile) : null;
   const hazardLine = meadowHazardLine(state);
   const selectedSeed = CROP_CATALOG[selectedCrop];
   const selectedFry = FISH_CATALOG[selectedFish];
   const openSupply = onOpenSupply ?? onOpenShop;
   const planCount = state.plans.length;
   const crewCount = state.farmers.length;
+  const unpaidCrew =
+    !isVisiting &&
+    state.farmers.some(
+      (farmer) => farmerWageBreakdown(state, farmer).wage > 0 && Math.max(0, Math.floor(farmer.missedPaydays ?? 0)) > 0
+    );
   const activeTool = (isVisiting ? VISITOR_TOOLS : HOME_TOOLS).find((tool) => tool.mode === toolMode);
   const ActiveIcon = activeTool?.icon;
   const placingGear = !isVisiting && (toolMode === "building" || toolMode === "machinery");
@@ -868,8 +1045,17 @@ export function Hotbar({
     placingItem && placingFootprint
       ? `${placingItem.name} · ${placingFootprint.w}×${placingFootprint.h} · ${placingCostLabel}`
       : null;
+  const preview = placingItem && hoveredTile && ["preserves_kitchen", "creamery", "smokehouse"].includes(placingItem.id)
+    ? connection(logisticsSites(state), hoveredTile) : null;
   const toolbarRef = useRef<HTMLDivElement>(null);
-  useWheelScrollX(toolbarRef);
+  useEffect(() => {
+    const root = toolbarRef.current;
+    if (!root || toolMode === "none") return;
+    const btn = root.querySelector<HTMLElement>(`[data-tool="${toolMode}"]`);
+    if (!btn) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    btn.scrollIntoView({ inline: "nearest", block: "nearest", behavior: reduce ? "auto" : "smooth" });
+  }, [toolMode]);
 
   return (
     <div
@@ -878,14 +1064,19 @@ export function Hotbar({
     >
       {crewCount > 0 && (
         <div className="relative" ref={crewRef}>
-          <div className="ink-pill flex items-center gap-1.5 rounded-full bg-[var(--wheat)] px-1.5 py-1 text-xs text-[var(--ink)]">
+          <div
+            className={`ink-pill flex items-center gap-1.5 rounded-full px-1.5 py-1 text-xs text-[var(--ink)] ${
+              unpaidCrew ? "bg-[var(--terracotta-soft)]" : "bg-[var(--wheat)]"
+            }`}
+          >
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 font-semibold"
+              className="touch-target inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 font-semibold"
               aria-expanded={crewOpen}
+              title={unpaidCrew ? "A hired hand is unpaid. Open the crew before someone walks off." : "Farm crew"}
               onClick={() => setCrewOpen((open) => !open)}
             >
-              <Users className="h-3.5 w-3.5" strokeWidth={2.25} />
+              <Users className={`h-3.5 w-3.5 ${unpaidCrew ? "text-[var(--terracotta)]" : ""}`} strokeWidth={2.25} />
               <span className="tabular-nums">{crewCount === 1 ? "1 Farmer" : `${crewCount} Farmers`}</span>
             </button>
             {!isVisiting && planCount > 0 && (
@@ -905,7 +1096,9 @@ export function Hotbar({
           </div>
           {crewOpen && (
             <div className="ink-sheet cozy-scroll absolute bottom-[calc(100%+0.4rem)] left-1/2 z-50 flex max-h-[min(16rem,42dvh)] w-[min(18rem,calc(100vw-1.5rem))] -translate-x-1/2 flex-col gap-1 overflow-y-auto rounded-2xl p-2">
-              {state.farmers.map((farmer) => (
+              {state.farmers.map((farmer) => {
+                const pay = crewPayLine(state, farmer);
+                return (
                 <div key={farmer.id} className="ink-card flex items-start gap-2 rounded-xl px-2 py-1.5">
                   <span
                     className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--ink)]"
@@ -917,6 +1110,9 @@ export function Hotbar({
                     <p className="text-[11px] leading-snug text-[var(--ink-soft)]">
                       {farmer.status?.trim() || "Tending the farm"}
                     </p>
+                    <p className={`text-[11px] leading-snug ${pay.warning ? "font-semibold text-[var(--terracotta)]" : "text-[var(--ink-soft)]"}`}>
+                      {pay.line}
+                    </p>
                     {farmer.ridingTractor && farmer.hitchedImplement && (
                       <p className="text-[11px] font-semibold text-[var(--forest)]">
                         Hitched: {TRACTOR_IMPLEMENTS[farmer.hitchedImplement].name}
@@ -924,7 +1120,8 @@ export function Hotbar({
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -936,17 +1133,25 @@ export function Hotbar({
         </p>
       )}
 
-      {!layout.isTouch && hoverText && (
+      {!layout.isTouch && hover && (
         <div className="ink-panel line-clamp-2 max-w-[min(32rem,calc(100vw-1.5rem))] rounded-2xl px-3 py-1 text-center text-[11px] leading-snug">
-          {hoverText}
+          {hover.text}
+          {hover.emotion && (
+            <span
+              className={`ink-pill emotion-${hover.emotion} ml-1.5 inline-flex items-center rounded-full px-1.5 py-0 align-middle text-[10px] font-semibold`}
+              title={`${animalEmotionLabel(hover.emotion)}${hover.happiness != null ? ` · happiness ${hover.happiness}` : ""}`}
+            >
+              {animalEmotionLabel(hover.emotion)}
+            </span>
+          )}
         </div>
       )}
 
       {showKeys && toolMode === "none" && (
         <p className="max-w-[min(36rem,calc(100vw-2rem))] truncate text-center text-[11px] text-[var(--ink-soft)]">
           {isVisiting
-            ? "Right-click cancels · WASD or right-drag pans · scroll to zoom"
-            : "Right-click or Esc cancels · WASD or right-drag pans · 1–9 shortcuts"}
+            ? "Right-click cancels · WASD pans · Q/E rotates · scroll to zoom"
+            : "Right-click or Esc cancels · WASD pans · Q/E rotates · 1–9 shortcuts"}
         </p>
       )}
 
@@ -1075,7 +1280,11 @@ export function Hotbar({
               <button
                 key={species}
                 type="button"
-                title={`${animal.description} · ${goods}`}
+                title={
+                  affordable
+                    ? `${animal.description} · ${goods}`
+                    : `Need ${animal.buyPrice}c to buy a ${animal.name}. You have ${state.coins}c.`
+                }
                 disabled={!affordable}
                 onClick={() =>
                   onAction({
@@ -1178,7 +1387,14 @@ export function Hotbar({
             <>
               <GearThumb id={placingItem.id} />
               <FootprintStamp w={placingFootprint.w} h={placingFootprint.h} compact />
-              <span className="min-w-0 flex-1 truncate font-semibold">{placingCopy}</span>
+              <span className="min-w-0 flex-1 font-semibold">
+                <span className="block truncate">{placingCopy}</span>
+                {preview && <span className={`block truncate text-[11px] ${preview.hub ? "text-[var(--forest)]" : "text-[#893c26]"}`}>
+                  {preview.hub
+                    ? `Basket line · ~${Math.ceil(travelSeconds(preview.span, preview.boosted, state.clock.windStrength, 1))}s solo${preview.boosted ? " · Windmill ×2" : ""}`
+                    : `Crew only · no warehouse within ${LINE_RANGE} tiles`}
+                </span>}
+              </span>
             </>
           ) : (
             <>
@@ -1200,11 +1416,12 @@ export function Hotbar({
         </div>
       )}
 
-      <div
-        ref={toolbarRef}
-        className="ink-panel no-scrollbar flex w-full flex-nowrap items-stretch overflow-x-auto overscroll-x-contain rounded-2xl px-1 py-1"
+      <HorizontalStrip
+        stripRef={toolbarRef}
+        watch={`${toolMode}:${isVisiting ? "visit" : "home"}`}
         role="toolbar"
-        aria-label="Farm tools"
+        ariaLabel="Farm tools"
+        className="ink-panel no-scrollbar flex w-full flex-nowrap items-stretch overflow-x-auto overscroll-x-contain rounded-2xl px-1 py-1"
       >
         {isVisiting
           ? VISITOR_TOOLS.map((tool) => (
@@ -1213,6 +1430,7 @@ export function Hotbar({
                 tool={tool}
                 active={toolMode === tool.mode}
                 showKeys={showKeys}
+                compact={compactLabels}
                 sizeClass={toolSize}
                 onChoose={chooseTool}
               />
@@ -1221,7 +1439,7 @@ export function Hotbar({
               <div key={group.id} className="flex shrink-0 items-stretch">
                 {index > 0 && <GroupRule />}
                 <div className="flex flex-col items-center justify-center px-0.5">
-                  {!layout.isMobile && !layout.isShortLandscape && (
+                  {!compactLabels && (
                     <span className="pb-0.5 text-[8px] font-semibold uppercase leading-none tracking-[0.16em] text-[var(--ink-soft)]">
                       {group.label}
                     </span>
@@ -1233,6 +1451,7 @@ export function Hotbar({
                         tool={tool}
                         active={toolMode === tool.mode}
                         showKeys={showKeys}
+                        compact={compactLabels}
                         sizeClass={toolSize}
                         onChoose={chooseTool}
                       />
@@ -1241,7 +1460,7 @@ export function Hotbar({
                 </div>
               </div>
             ))}
-      </div>
+      </HorizontalStrip>
     </div>
   );
 }

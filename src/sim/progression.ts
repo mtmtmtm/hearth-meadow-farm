@@ -33,6 +33,7 @@ import type {
   TransitOrderState,
   HarvestItemId,
   MerchantCartState,
+  MerchantPhase,
   QualityBreakdown,
   QualityTier,
   Season,
@@ -40,7 +41,9 @@ import type {
   VillagerVisitor,
   WishKind,
 } from "../lib/types";
-import { resolveStructureAnchor } from "../lib/types";
+import { resolveStructureAnchor, WORLD_SIZE } from "../lib/types";
+import type { PlayerAction, StructureInstance } from "../lib/types";
+import { connection, dispatchStatus, EMPTY_LINE, logisticsSites, travelSeconds } from "./logistics";
 import {
   ANIMAL_CATALOG,
   ANIMAL_TRAIT_CATALOG,
@@ -48,6 +51,9 @@ import {
   computeFarmhouseTier,
   computeTownTier,
   CROP_CATALOG,
+  FARMER_PAY_PERIOD_MS,
+  FARMER_ROSTER,
+  farmerWageCoins,
   FARMHOUSE_TIERS,
   TOWN_TIERS,
   FISH_CATALOG,
@@ -413,9 +419,11 @@ export function stashCarry(state: FarmState, farmer: FarmerAgent): { label: stri
       state.inventory.feed = (state.inventory.feed ?? 0) + c.quantity;
       return { label: c.quantity === 1 ? "feed sack" : "feed sacks", qty: c.quantity };
     case "wheat_to_mill":
-      addToWarehouse(state, "wheat", c.quantity);
-      return { label: itemName("wheat"), qty: c.quantity };
+      addToWarehouse(state, c.grain ?? "wheat", c.quantity, c.quality);
+      return { label: itemName(c.grain ?? "wheat"), qty: c.quantity };
     case "workshop_input":
+      addToWarehouse(state, c.itemId, c.quantity, c.quality);
+      return { label: itemName(c.itemId), qty: c.quantity };
     case "merchant_trade":
       addToWarehouse(state, c.itemId, c.quantity);
       return { label: itemName(c.itemId), qty: c.quantity };
@@ -605,8 +613,11 @@ export function completeVillageOrder(state: FarmState, orderId: string, nowMs: n
 
 /** The cart parks on the south footpath entrance. */
 export const MERCHANT_SPOT = { x: 17, z: 25 } as const;
-export const MERCHANT_PERIOD_MS = 18 * 60_000;
+/** Traveling trader / shopper visits more often (was 18 min). */
+export const MERCHANT_PERIOD_MS = 9 * 60_000;
 export const MERCHANT_STAY_MS = 210_000;
+/** Edge approach / exit walk duration for merchant cart. */
+export const MERCHANT_APPROACH_MS = 14_000;
 /** After a fulfilled trade the merchant waves goodbye within this long. */
 const MERCHANT_FAREWELL_MS = 20_000;
 
@@ -632,13 +643,23 @@ export function spawnMerchantCart(state: FarmState, nowMs: number, key: number):
   const requestQty = artisan ? 1 + Math.floor(h(3) * 2) : 2 + Math.floor(h(3) * 3);
   const friend = hasScrapbook(state, "merchant_friend") ? 1.1 : 1;
   const rewardCoins = Math.round((HARVEST_ITEMS[requestItem]?.basePrice ?? 40) * requestQty * 1.6 * friend);
+  // Walk in from one map edge, park at the south gate, leave by a different edge.
+  const edges = merchantEdges();
+  const inIdx = Math.floor(h(9) * edges.length);
+  const outIdx = (inIdx + 1 + Math.floor(h(10) * (edges.length - 1))) % edges.length;
+  const arrivedAt = nowMs + MERCHANT_APPROACH_MS;
   const cart: MerchantCartState = {
     id: `merchant-${key}`,
     traderName: MERCHANT_NAMES[Math.floor(h(4) * MERCHANT_NAMES.length)],
     x: MERCHANT_SPOT.x,
     z: MERCHANT_SPOT.z,
-    arrivedAt: nowMs,
-    departsAt: nowMs + MERCHANT_STAY_MS,
+    enterX: edges[inIdx].x,
+    enterZ: edges[inIdx].z,
+    exitX: edges[outIdx].x,
+    exitZ: edges[outIdx].z,
+    phase: "arriving",
+    arrivedAt,
+    departsAt: arrivedAt + MERCHANT_STAY_MS,
     requestItem,
     requestQty,
     rewardCoins,
@@ -654,7 +675,7 @@ export function spawnMerchantCart(state: FarmState, nowMs: number, key: number):
   state.merchantCart = cart;
   pushFarmEvent(
     state,
-    `${cart.traderName}'s cart rolled up to the south gate — wants ${requestQty} ${itemName(requestItem)}!`,
+    `${cart.traderName}'s cart is rolling down the lane to the south gate — wants ${requestQty} ${itemName(requestItem)}!`,
     "success",
     nowMs,
     "merchant"
@@ -666,39 +687,68 @@ function merchantArrival(state: FarmState, window: number): number {
   return window * MERCHANT_PERIOD_MS + hash01(state.seed, window, 0x3e7c) * (MERCHANT_PERIOD_MS - MERCHANT_STAY_MS - 60_000);
 }
 
-export function tickMerchant(state: FarmState, prevMs: number, nowMs: number): void {
-  const cart = state.merchantCart;
-  if (cart && nowMs >= cart.departsAt) {
-    if (!cart.fulfilled) pushFarmEvent(state, `${cart.traderName}'s cart trundles off down the lane.`, "info", nowMs, "merchant-leave");
-    state.merchantCart = null;
-  }
-  if (state.merchantCart) return;
-  const first = Math.floor(prevMs / MERCHANT_PERIOD_MS);
-  const last = Math.floor(nowMs / MERCHANT_PERIOD_MS);
-  for (let w = first; w <= last; w++) {
-    const at = merchantArrival(state, w);
-    if (prevMs < at && at <= nowMs) {
-      const cart = spawnMerchantCart(state, at, w);
-      if (nowMs >= cart.departsAt) state.merchantCart = null;
-      return;
-    }
-  }
+/** Map-edge tiles the merchant walks in from / out to (south lane, west & east roads). */
+function merchantEdges(): Array<{ x: number; z: number }> {
+  return [
+    { x: MERCHANT_SPOT.x, z: WORLD_SIZE - 1 },
+    { x: 0, z: MERCHANT_SPOT.z },
+    { x: WORLD_SIZE - 1, z: MERCHANT_SPOT.z },
+  ];
 }
 
-export function queueMerchantTrade(state: FarmState, nowMs: number): ActionResult {
-  const cart = state.merchantCart;
-  if (!cart || !isMerchantActive(state, nowMs)) return fail("No Traveling Merchant is waiting at the gate.");
-  if ((state.inventory.harvest[cart.requestItem] ?? 0) < cart.requestQty) {
-    return fail(`The Warehouse needs ${cart.requestQty} ${itemName(cart.requestItem)} for this trade.`);
+/** When the merchant has finished walking off the map. */
+export function merchantGoneAt(cart: MerchantCartState): number {
+  return cart.departsAt + MERCHANT_APPROACH_MS;
+}
+
+/** Phase from the cart's timeline: walk in → trade at the gate → walk out. */
+export function merchantPhaseAt(cart: MerchantCartState, nowMs: number): MerchantPhase {
+  if (nowMs < cart.arrivedAt) return "arriving";
+  if (nowMs < cart.departsAt) return "trading";
+  return "leaving";
+}
+
+/**
+ * Where the merchant stands right now (tile coords, same space as `x`/`z`):
+ * lerps from the map edge to the gate while arriving and back out while leaving.
+ */
+export function merchantPositionAt(cart: MerchantCartState, nowMs: number): { x: number; z: number } {
+  const phase = merchantPhaseAt(cart, nowMs);
+  if (phase === "trading") return { x: cart.x, z: cart.z };
+  if (phase === "arriving") {
+    const t = clamp(1 - (cart.arrivedAt - nowMs) / MERCHANT_APPROACH_MS, 0, 1);
+    const ex = cart.enterX ?? cart.x;
+    const ez = cart.enterZ ?? cart.z;
+    return { x: ex + (cart.x - ex) * t, z: ez + (cart.z - ez) * t };
   }
-  cart.tradeQueued = true;
-  return { ok: true, message: `A farmhand will carry ${cart.requestQty} ${itemName(cart.requestItem)} to ${cart.traderName}.`, sound: "plant" };
+  const t = clamp((nowMs - cart.departsAt) / MERCHANT_APPROACH_MS, 0, 1);
+  const ox = cart.exitX ?? cart.x;
+  const oz = cart.exitZ ?? cart.z;
+  return { x: cart.x + (ox - cart.x) * t, z: cart.z + (oz - cart.z) * t };
+}
+
+/**
+ * Merchant cart retired from live play — clear any leftover save state and
+ * never spawn a new cart.
+ */
+export function tickMerchant(state: FarmState, _prevMs: number, _nowMs: number): void {
+  if (state.merchantCart) state.merchantCart = null;
+}
+
+/** The cart is still walking in from the map edge (trades can be packed, not handed over yet). */
+export function isMerchantApproaching(state: FarmState, nowMs: number): boolean {
+  const c = state.merchantCart;
+  return !!c && !c.fulfilled && nowMs < c.arrivedAt;
+}
+
+export function queueMerchantTrade(_state: FarmState, _nowMs: number): ActionResult {
+  return { ok: false, message: "The traveling merchant no longer visits the meadow." };
 }
 
 export function pickupMerchantTrade(state: FarmState, farmer: FarmerAgent | undefined, nowMs: number): ActionResult {
   if (!farmer) return fail("That farmer isn't on the farm.");
   const cart = state.merchantCart;
-  if (!cart || !isMerchantActive(state, nowMs)) return fail("No Traveling Merchant is waiting at the gate.");
+  if (!cart || !(isMerchantActive(state, nowMs) || isMerchantApproaching(state, nowMs))) return fail("No Traveling Merchant is waiting at the gate.");
   const c = farmer.carrying;
   if (c?.kind === "merchant_trade" && c.itemId === cart.requestItem && c.quantity >= cart.requestQty) {
     return { ok: true, message: `${farmer.name} already has the merchant's goods.`, sound: "plant" };
@@ -715,6 +765,7 @@ export function deliverMerchantTrade(state: FarmState, farmer: FarmerAgent | und
   const cart = state.merchantCart;
   const c = farmer.carrying;
   if (c?.kind !== "merchant_trade") return fail(`${farmer.name} isn't carrying anything for the merchant.`);
+  if (cart && isMerchantApproaching(state, nowMs)) return fail(`${cart.traderName} is still walking up the lane — wait at the south gate.`);
   if (!cart || !isMerchantActive(state, nowMs)) return fail("The merchant has already left — store the goods back in the Warehouse.");
   if (c.itemId !== cart.requestItem || c.quantity < cart.requestQty) return fail(`${cart.traderName} wants ${cart.requestQty} ${itemName(cart.requestItem)}.`);
   c.quantity -= cart.requestQty;
@@ -776,7 +827,8 @@ export function artisanBatchQuality(farmer: FarmerAgent | undefined, input: Qual
   return score >= 75 ? "heirloom" : score >= 30 ? "fine" : "common";
 }
 
-export function resetWorkshop(s: { batchState?: string; batchProgress?: number; batchOutput?: HarvestItemId; batchQty?: number; batchQuality?: QualityTier }): void {
+export function resetWorkshop(s: Pick<StructureInstance, "batchState" | "batchProgress" | "batchInput" | "batchOutput" | "batchQty" | "batchQuality">): void {
+  delete s.batchInput;
   s.batchState = "idle";
   s.batchProgress = 0;
   delete s.batchOutput;
@@ -784,23 +836,119 @@ export function resetWorkshop(s: { batchState?: string; batchProgress?: number; 
   delete s.batchQuality;
 }
 
-/** Advance every processing batch; finished batches wait on the sill as "ready". */
+function cancelTrip(state: FarmState, s: StructureInstance) {
+  const trip = s.line?.trip;
+  if (trip?.direction === "supply") addToWarehouse(state, trip.item, 1, trip.quality);
+  if (s.line) delete s.line.trip;
+}
+
+export function packWorkshop(state: FarmState, tile: FarmTile, nowMs: number) {
+  const s = tile.structure;
+  if (!s || s.isPart || !isWorkshopType(s.type)) return;
+  cancelTrip(state, s);
+  if (s.batchState === "ready") collectWorkshopOutput(state, tile, undefined, nowMs);
+  else if (s.batchInput) addToWarehouse(state, s.batchInput.item, 1, s.batchInput.quality);
+}
+
+export function setBasketLine(state: FarmState, tile: FarmTile, action: Extract<PlayerAction, { type: "set_basket_line" }>): ActionResult {
+  const s = tile.structure;
+  const recipe = recipeFor(s?.type);
+  if (!s || !recipe || s.isPart) return fail("Select an artisan workshop.");
+  const { enabled, ingredient, reserve, target } = action;
+  if (enabled !== undefined && typeof enabled !== "boolean") return fail("Choose crew or basket delivery.");
+  if (ingredient != null && !recipe.inputs.includes(ingredient)) return fail("That ingredient doesn't fit this recipe.");
+  if (reserve !== undefined && (!Number.isInteger(reserve) || reserve < 0 || reserve > 20)) return fail("Keep 0–20 of each ingredient.");
+  if (target !== undefined && (!Number.isInteger(target) || target < 0 || target > 50 || target % recipe.outputQty)) return fail("Choose a whole number of batches up to 50 units.");
+  if (enabled === false) cancelTrip(state, s);
+  const rule = s.line ??= { ...EMPTY_LINE };
+  if (enabled !== undefined) rule.enabled = enabled;
+  if (ingredient !== undefined) rule.ingredient = ingredient;
+  if (reserve !== undefined) rule.reserve = reserve;
+  if (target !== undefined) rule.target = target;
+  return { ok: true, sound: "gate" };
+}
+
+function startBatch(s: StructureInstance, item: HarvestItemId, quality: QualityTier, nowMs: number, farmer?: FarmerAgent) {
+  const recipe = recipeFor(s.type)!;
+  s.batchInput = { item, quality };
+  s.batchState = "processing";
+  s.batchProgress = 0;
+  s.batchOutput = recipe.output;
+  s.batchQty = recipe.outputQty;
+  s.batchQuality = artisanBatchQuality(farmer, quality);
+  s.lastOperatedAt = nowMs;
+}
+
+/** Step to the next arrival or batch completion. Idle lines skip the rest of the offline tick. */
 export function tickWorkshops(state: FarmState, dt: number, nowMs: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 0;
+  const sites = logisticsSites(state);
+  if (!sites.shops.length) return 0;
   let finished = 0;
-  const speed = workshopSpeed(state, nowMs);
-  for (const t of state.tiles) {
-    const s = t.structure;
-    // Only anchor tiles tick: a 2×2 workshop must never advance its batch 4×.
-    if (!s || s.isPart || s.batchState !== "processing" || !isUnlockedTile(state, t)) continue;
-    const recipe = recipeFor(s.type);
-    if (!recipe) continue;
-    s.batchProgress = Math.min(1, (s.batchProgress ?? 0) + (dt / recipe.processSeconds) * speed);
-    if (s.batchProgress >= 1) {
-      s.batchState = "ready";
-      s.batchProgress = 1;
-      finished++;
-      const out = s.batchOutput ?? recipe.output;
-      pushFarmEvent(state, `${s.batchQty ?? recipe.outputQty} ${itemName(out)} ready on the workshop sill!`, "success", nowMs, "workshop");
+  const routes = sites.shops.map(shop => ({
+    shop, ...connection(sites, shop), recipe: recipeFor(shop.structure!.type)!, duration: 0,
+  }));
+  let remaining = dt;
+  while (remaining > 1e-9) {
+    const speed = workshopSpeed(state, nowMs - remaining * 1000);
+    const loads = new Map<FarmTile, number>();
+    for (const { shop, hub, recipe } of routes) {
+      const s = shop.structure!;
+      const line = s.line;
+      if (!line?.enabled) continue;
+      if (line.trip && (line.trip.hubX !== hub?.x || line.trip.hubZ !== hub?.z)) cancelTrip(state, s);
+      if (!hub || s.batchState === "processing") continue;
+      if (!line.trip) {
+        const origin = { hubX: hub.x, hubZ: hub.z, progress: 0 };
+        if (s.batchState === "ready") {
+          line.trip = { ...origin, direction: "return", item: s.batchOutput ?? recipe.output, quality: s.batchQuality ?? "common" };
+        } else {
+          const { item } = dispatchStatus(state, sites, shop);
+          if (!item) continue;
+          const taken = takeFromWarehouse(state, item, 1, "common");
+          if (!taken) continue;
+          line.trip = { ...origin, direction: "supply", item, quality: bestTier(taken) };
+        }
+      }
+      loads.set(hub, (loads.get(hub) ?? 0) + 1);
+    }
+    // Freeze winch loads for this step before moving any basket.
+    let step = remaining;
+    for (const route of routes) {
+      const { shop, hub, span, boosted, recipe } = route;
+      const s = shop.structure!;
+      const trip = s.line?.trip;
+      if (trip && hub) {
+        route.duration = travelSeconds(span, boosted, state.clock.windStrength, loads.get(hub) ?? 1);
+        step = Math.min(step, (1 - trip.progress) * route.duration);
+      } else if (s.batchState === "processing") {
+        route.duration = recipe.processSeconds / speed;
+        step = Math.min(step, (1 - (s.batchProgress ?? 0)) * route.duration);
+      }
+    }
+    step = Math.max(1e-9, step);
+    remaining -= step;
+    const at = nowMs - remaining * 1000;
+    for (const { shop, hub, duration, recipe } of routes) {
+      const s = shop.structure!;
+      const trip = s.line?.trip;
+      if (trip && hub) {
+        trip.progress += step / duration;
+        if (trip.progress < 1 - 1e-9) continue;
+        delete s.line!.trip;
+        if (trip.direction === "supply") startBatch(s, trip.item, trip.quality, at);
+        else {
+          const qty = s.batchQty ?? recipe.outputQty;
+          if (collectWorkshopOutput(state, shop, undefined, at).ok) s.line!.delivered += qty;
+        }
+      } else if (s.batchState === "processing") {
+        s.batchProgress = (s.batchProgress ?? 0) + step / duration;
+        if (s.batchProgress < 1 - 1e-9) continue;
+        s.batchProgress = 1;
+        s.batchState = "ready";
+        finished++;
+        if (!s.line?.enabled) pushFarmEvent(state, `${s.batchQty ?? recipe.outputQty} ${itemName(s.batchOutput ?? recipe.output)} ready on the workshop sill!`, "success", at, "workshop");
+      }
     }
   }
   return finished;
@@ -823,7 +971,8 @@ export function pickupWorkshopInput(
   stashCarry(state, farmer);
   const taken = takeFromWarehouse(state, itemId, 1, "common");
   if (!taken) return fail(`No ${itemName(itemId)} in the Warehouse.`);
-  farmer.carrying = { kind: "workshop_input", itemId, quantity: 1, targetType };
+  const quality = bestTier(taken);
+  farmer.carrying = { kind: "workshop_input", itemId, quantity: 1, targetType, ...(quality === "common" ? {} : { quality }) };
   return { ok: true, message: `${farmer.name} picked up ${itemName(itemId)} for the workshop.`, sound: "plant" };
 }
 
@@ -834,6 +983,7 @@ export function deliverWorkshopInput(state: FarmState, tile: FarmTile, farmer: F
   const recipe = recipeFor(s?.type);
   if (!s || !recipe) return fail("There's no artisan workshop here.");
   const c = farmer.carrying;
+  if (s.line?.enabled) return fail("The basket line supplies this workshop.");
   if (c?.kind !== "workshop_input") return fail(`${farmer.name} isn't carrying any ingredients.`);
   if (!recipe.inputs.includes(c.itemId)) return fail(`The ${recipe.label} doesn't use ${itemName(c.itemId)}.`);
   const state0 = s.batchState ?? "idle";
@@ -841,12 +991,7 @@ export function deliverWorkshopInput(state: FarmState, tile: FarmTile, farmer: F
   if (state0 === "ready") return fail("Collect the finished batch from the sill first.");
   c.quantity -= 1;
   if (c.quantity <= 0) farmer.carrying = null;
-  s.batchState = "processing";
-  s.batchProgress = 0;
-  s.batchOutput = recipe.output;
-  s.batchQty = recipe.outputQty;
-  s.batchQuality = artisanBatchQuality(farmer);
-  s.lastOperatedAt = nowMs;
+  startBatch(s, c.itemId, c.quality ?? "common", nowMs, farmer);
   const tierNote = s.batchQuality === "common" ? "" : ` (${s.batchQuality === "heirloom" ? "Heirloom" : "Fine"} batch!)`;
   return { ok: true, message: `${farmer.name} started ${recipe.label}${tierNote}.`, sound: "plant" };
 }
@@ -856,6 +1001,7 @@ export function collectWorkshopOutput(state: FarmState, tile: FarmTile, farmer: 
   const s = tile.structure;
   const recipe = recipeFor(s?.type);
   if (!s || !recipe) return fail("There's no artisan workshop here.");
+  if (s.line?.trip || (s.line?.enabled && farmer)) return fail("The basket line handles pickup.");
   if (s.batchState !== "ready") {
     return fail(s.batchState === "processing" ? `Still ${recipe.label.toLowerCase()} (${Math.floor((s.batchProgress ?? 0) * 100)}%).` : "Nothing waiting on the sill.");
   }
@@ -874,7 +1020,7 @@ export function collectWorkshopOutput(state: FarmState, tile: FarmTile, farmer: 
   state.stats.artisanCrafted = (state.stats.artisanCrafted ?? 0) + qty;
   advanceWish(state, "craft_artisan", qty, nowMs);
   unlockScrapbook(state, "artisan_kettle", nowMs);
-  const who = farmer?.name ?? "You";
+  const who = farmer?.name ?? (s.line?.enabled ? "Basket line" : "You");
   const tier = quality === "common" ? "" : `${quality === "heirloom" ? "Heirloom" : "Fine"} `;
   pushFarmEvent(state, `${who} collected ${qty} ${tier}${itemName(itemId)}!`, "success", nowMs, "artisan");
   return { ok: true, message: `${who} collected ${qty} ${tier}${itemName(itemId)} from the sill!`, sound: "harvest" };
@@ -961,12 +1107,21 @@ export function setFarmerLeaning(state: FarmState, farmer: FarmerAgent | undefin
 /* Roadside Farm Stand villagers                                       */
 /* ------------------------------------------------------------------ */
 
-/** Villagers stroll in (and back out) along the south footpath. */
-export const VILLAGE_ENTRANCE = { x: 17.5, z: 25.5 } as const;
+/**
+ * Off-map south lane point (beyond the last tile) so guests walk onto the farm
+ * and only despawn after they've walked back off-camera — never mid-meadow.
+ */
+export const VILLAGE_ENTRANCE = { x: 17.5, z: WORLD_SIZE + 1.35 } as const;
 export const VISITOR_PERIOD_MS = 90_000;
 export const VISITOR_SPEED = 1.4;
 export const VISITOR_BROWSE_SECONDS = 5;
 export const MAX_STAND_VISITORS = 2;
+
+/** South off-map spawn / exit, nudged toward the stand's lane when known. */
+export function visitorLanePoint(standX?: number): { x: number; z: number } {
+  const x = typeof standX === "number" && Number.isFinite(standX) ? standX : VILLAGE_ENTRANCE.x;
+  return { x, z: VILLAGE_ENTRANCE.z };
+}
 /** Farm-fresh premium villagers pay at the stand. */
 export const FARM_STAND_BONUS = 1.15;
 
@@ -984,9 +1139,10 @@ const VILLAGERS: Array<{ name: string; accentColor: string }> = [
 function findFarmStand(state: FarmState): FarmTile | null {
   let best: FarmTile | null = null;
   let bestD = Infinity;
+  const lane = visitorLanePoint();
   for (const t of state.tiles) {
     if (t.structure?.type !== "farm_stand" || t.structure.isPart || !isUnlockedTile(state, t)) continue;
-    const d = Math.hypot(t.x + 0.5 - VILLAGE_ENTRANCE.x, t.z + 0.5 - VILLAGE_ENTRANCE.z);
+    const d = Math.hypot(t.x + 0.5 - lane.x, t.z + 0.5 - lane.z);
     if (d < bestD) {
       best = t;
       bestD = d;
@@ -1021,7 +1177,8 @@ function visitorBuys(state: FarmState, v: VillagerVisitor, nowMs: number): numbe
 function advanceVisitor(state: FarmState, v: VillagerVisitor, dt: number, nowMs: number): { coins: number; gone: boolean } {
   let left = dt;
   let coins = 0;
-  for (let guard = 0; guard < 8 && left > 1e-6; guard++) {
+  // Extra iterations — the south off-map lane is farther than the old mid-map gate.
+  for (let guard = 0; guard < 16 && left > 1e-6; guard++) {
     if (v.state === "browsing") {
       const use = Math.min(left, v.timer);
       v.timer -= use;
@@ -1032,8 +1189,9 @@ function advanceVisitor(state: FarmState, v: VillagerVisitor, dt: number, nowMs:
       }
       continue;
     }
-    const tx = v.state === "arriving" ? v.standX : VILLAGE_ENTRANCE.x;
-    const tz = v.state === "arriving" ? v.standZ : VILLAGE_ENTRANCE.z;
+    const lane = visitorLanePoint(v.standX);
+    const tx = v.state === "arriving" ? v.standX : lane.x;
+    const tz = v.state === "arriving" ? v.standZ : lane.z;
     const dx = tx - v.x;
     const dz = tz - v.z;
     const dist = Math.hypot(dx, dz);
@@ -1064,15 +1222,17 @@ function visitorArrival(state: FarmState, window: number): number {
 
 export function spawnVisitor(state: FarmState, stand: FarmTile, window: number): VillagerVisitor {
   const who = VILLAGERS[Math.floor(hash01(state.seed, window, 0x71a6) * VILLAGERS.length)];
+  const standX = stand.x + 0.5;
+  const lane = visitorLanePoint(standX);
   const v: VillagerVisitor = {
     id: `villager-${window}`,
     name: who.name,
     accentColor: who.accentColor,
-    x: VILLAGE_ENTRANCE.x,
-    z: VILLAGE_ENTRANCE.z,
+    x: lane.x,
+    z: lane.z,
     facing: 1,
     state: "arriving",
-    standX: stand.x + 0.5,
+    standX,
     standZ: stand.z + 1.35,
     timer: 0,
   };
@@ -1169,6 +1329,158 @@ export function tickProgression(state: FarmState, dt: number, nowMs: number, bab
   if (babiesBorn > 0) unlockScrapbook(state, "newborn_meadow", nowMs);
   ensureWishes(state, nowMs);
   return { standCoins, batchesFinished };
+}
+
+/* ------------------------------------------------------------------ */
+/* Farmer wages (paydays)                                              */
+/* ------------------------------------------------------------------ */
+
+/** Consecutive missed paydays after which a hired hand walks off the farm. */
+export const MAX_MISSED_PAYDAYS = 3;
+/** Mood hit for each missed payday. */
+export const MISSED_PAYDAY_MOOD_DROP = 18;
+/** Small mood lift when wages arrive on time. */
+export const PAYDAY_MOOD_LIFT = 4;
+/** Below this mood a hired hand grumbles for "hazard pay". */
+export const LOW_MOOD_WAGE_THRESHOLD = 40;
+/** Grumbling hands draw this much more per payday until their mood recovers. */
+export const LOW_MOOD_WAGE_MULT = 1.25;
+/** Autumn harvest rush: every hired hand draws a little more. */
+export const HARVEST_RUSH_WAGE_MULT = 1.15;
+/** Paying a grumbling hand on time wins them back faster than the usual lift. */
+export const PAYDAY_RECOVERY_LIFT = 12;
+
+/** Roster slot for a crew member (Rowan = 0, unpaid owner). Falls back to the crew index. */
+export function farmerRosterIndex(f: FarmerAgent, crewIndex: number): number {
+  if (f.id === "farmer-rowan" || crewIndex === 0) return 0;
+  const idx = FARMER_ROSTER.findIndex((e) => e.name === f.name);
+  return idx > 0 ? idx : Math.max(1, crewIndex);
+}
+
+export interface FarmerWageBreakdown {
+  /** Roster base wage (catalog) */
+  base: number;
+  /** What the next payday will actually cost */
+  wage: number;
+  /** Short reasons for any surcharge ("Grumbling +25%", "Harvest rush +15%") */
+  reasons: string[];
+}
+
+/**
+ * The wage a crew member will draw at their next payday, with the stress
+ * surcharges explained: a grumbling (low-mood) hand wants +25%, and the
+ * autumn harvest rush costs +15%. Rowan (crew slot 0) is never paid.
+ */
+export function farmerWageBreakdown(state: FarmState, f: FarmerAgent): FarmerWageBreakdown {
+  const crew = state.farmers ?? [];
+  const i = crew.indexOf(f);
+  const base = i <= 0 ? 0 : farmerWageCoins(farmerRosterIndex(f, i));
+  if (base <= 0) return { base: 0, wage: 0, reasons: [] };
+  let mult = 1;
+  const reasons: string[] = [];
+  const mood = typeof f.mood === "number" ? f.mood : DEFAULT_FARMER_MOOD;
+  if (mood < LOW_MOOD_WAGE_THRESHOLD) {
+    mult *= LOW_MOOD_WAGE_MULT;
+    reasons.push(`Grumbling +${Math.round((LOW_MOOD_WAGE_MULT - 1) * 100)}%`);
+  }
+  if (state.clock && currentSeason(state) === "autumn") {
+    mult *= HARVEST_RUSH_WAGE_MULT;
+    reasons.push(`Harvest rush +${Math.round((HARVEST_RUSH_WAGE_MULT - 1) * 100)}%`);
+  }
+  return { base, wage: Math.round(base * mult), reasons };
+}
+
+/** Coins this crew member draws at the next payday, surcharges included (0 for Rowan). */
+export function farmerWageFor(state: FarmState, f: FarmerAgent): number {
+  return farmerWageBreakdown(state, f).wage;
+}
+
+export interface PaydayResult {
+  /** Coins paid out this step */
+  paid: number;
+  /** Hired hands who walked off after too many missed paydays (already removed from the crew) */
+  walkedOut: FarmerAgent[];
+}
+
+/**
+ * Every FARMER_PAY_PERIOD_MS each hired hand (crew index > 0) draws
+ * `farmerWageCoins`. Short on coins → `missedPaydays++` and mood drops; after
+ * MAX_MISSED_PAYDAYS in a row they walk off (carried goods are stashed first).
+ * Rowan, the owner, is never paid. Catches up multiple paydays offline.
+ */
+export function tickFarmerWages(state: FarmState, nowMs: number): PaydayResult {
+  const out: PaydayResult = { paid: 0, walkedOut: [] };
+  const crew = state.farmers ?? [];
+  const paidNames: string[] = [];
+  for (let i = 0; i < crew.length; i++) {
+    const f = crew[i];
+    if (i === 0 || farmerWageCoins(farmerRosterIndex(f, i)) <= 0) {
+      delete f.nextPaydayAt;
+      delete f.missedPaydays;
+      continue;
+    }
+    if (typeof f.missedPaydays !== "number" || !Number.isFinite(f.missedPaydays)) f.missedPaydays = 0;
+    if (typeof f.nextPaydayAt !== "number" || !Number.isFinite(f.nextPaydayAt)) {
+      f.nextPaydayAt = nowMs + FARMER_PAY_PERIOD_MS;
+      continue;
+    }
+    for (let guard = 0; nowMs >= f.nextPaydayAt && guard < 64; guard++) {
+      f.nextPaydayAt += FARMER_PAY_PERIOD_MS;
+      const mood = typeof f.mood === "number" ? f.mood : DEFAULT_FARMER_MOOD;
+      // Re-read each payday: a missed payday can tip a hand into grumbling.
+      const { base, wage, reasons } = farmerWageBreakdown(state, f);
+      if (state.coins >= wage) {
+        state.coins -= wage;
+        out.paid += wage;
+        recordExpense(state, "crew", wage);
+        const grumbling = mood < LOW_MOOD_WAGE_THRESHOLD;
+        f.missedPaydays = 0;
+        f.mood = clamp(mood + (grumbling ? PAYDAY_RECOVERY_LIFT : PAYDAY_MOOD_LIFT), 0, 100);
+        paidNames.push(wage > base ? `${f.name} (${reasons.join(", ")})` : f.name);
+        if (grumbling) {
+          pushFarmEvent(state, `${f.name} perked up — paid in full, the grumbling fades.`, "success", nowMs, `payday-recover-${f.id}`);
+        }
+        continue;
+      }
+      f.missedPaydays += 1;
+      f.mood = clamp(mood - MISSED_PAYDAY_MOOD_DROP, 0, 100);
+      if (f.missedPaydays >= MAX_MISSED_PAYDAYS) {
+        out.walkedOut.push(f);
+        pushFarmEvent(
+          state,
+          `${f.name} walked off the farm after ${f.missedPaydays} missed paydays. Keep ~${wage} coins handy for each hired hand!`,
+          "warn",
+          nowMs,
+          `walkout-${f.id}`
+        );
+        break;
+      }
+      const short = Math.max(1, wage - Math.max(0, Math.floor(state.coins)));
+      const left = MAX_MISSED_PAYDAYS - f.missedPaydays;
+      const grumble = f.mood < LOW_MOOD_WAGE_THRESHOLD ? ` ${f.name} is grumbling now — next wage +${Math.round((LOW_MOOD_WAGE_MULT - 1) * 100)}%.` : "";
+      pushFarmEvent(
+        state,
+        `Couldn't pay ${f.name}'s ${wage}-coin wage (${short} short; ${f.missedPaydays}/${MAX_MISSED_PAYDAYS} missed — ${left === 1 ? "one more and they walk" : `${left} more and they walk`}).${grumble} Sell a harvest to cover it!`,
+        "warn",
+        nowMs,
+        `payday-miss-${f.id}`
+      );
+    }
+  }
+  if (paidNames.length > 0) {
+    pushFarmEvent(state, `Payday! ${paidNames.join(", ")} collected ${out.paid} coins in wages.`, "info", nowMs, "payday");
+  }
+  if (out.walkedOut.length > 0) {
+    const gone = new Set(out.walkedOut.map((f) => f.id));
+    for (const f of out.walkedOut) {
+      stashCarry(state, f);
+      f.activeTask = null;
+      f.path = [];
+    }
+    for (const p of state.plans ?? []) if (p.claimedByFarmerId && gone.has(p.claimedByFarmerId)) p.claimedByFarmerId = null;
+    state.farmers = crew.filter((f) => !gone.has(f.id));
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */

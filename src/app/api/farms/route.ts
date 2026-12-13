@@ -5,7 +5,14 @@ import { listNeighborFarms, saveSharedFarm } from "@/lib/farmStore";
 import type { FarmState } from "@/lib/types";
 
 export async function GET() {
-  const farms = await listNeighborFarms();
+  const session = await auth();
+  const excludeFarmIds: string[] = [];
+  const excludeOwnerUserIds: string[] = [];
+  if (session?.user?.id) {
+    excludeOwnerUserIds.push(session.user.id);
+    excludeFarmIds.push(farmIdFromGoogleSub(session.user.id));
+  }
+  const farms = await listNeighborFarms({ excludeFarmIds, excludeOwnerUserIds });
   return NextResponse.json({ farms });
 }
 

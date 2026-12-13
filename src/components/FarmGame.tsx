@@ -1,14 +1,20 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { FarmSoundscape } from "@/audio/soundscape";
+import { FarmSoundscape, type HerdMood } from "@/audio/soundscape";
+import { animalEmotion, buildPenOccupancy, crowdingForAnimal } from "@/sim/animals";
 import FarmCanvas from "@/components/FarmCanvas";
 import FarmHUD from "@/components/hud/FarmHUD";
 import { stepFarmersCrew } from "@/controls/playerController";
+import { farmIdFromGoogleSub } from "@/lib/farmId";
+import { shouldRestoreCloudFarm } from "@/lib/cloudSave";
 import {
   fetchCloudFarm,
   fetchRemoteFarm,
+  getLocalCloudOwnerId,
+  getLocalCloudPushedAt,
   loadFarmFromLocal,
+  markLocalCloudPushed,
   publishFarmSnapshot,
   pushCloudFarm,
   saveFarmToLocal,
@@ -40,6 +46,7 @@ import {
   recomputeEnclosures,
   simulateOfflineElapsed,
   tickSimulation,
+  isClearableNature,
 } from "@/sim/engine";
 
 interface FarmGameProps {
@@ -105,6 +112,7 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
       return "plant";
     case "harvest":
     case "trim_hedgerow":
+    case "clear_weeds":
       return "harvest";
     case "stock_fish":
     case "harvest_fish":
@@ -142,6 +150,49 @@ function workKindForTask(kind: QueuedTask["kind"], machineryId?: MachineryId): F
     default:
       return "till";
   }
+}
+
+/** Thrill world events get a low, curious cue instead of the festive fanfare. */
+const THRILL_EVENT_TYPES: ReadonlySet<string> = new Set(["pest_raid", "fox_scare", "crow_flock"]);
+
+/** Toast id → soft audio cue (celebrate / unease). Mirrors the HUD's kicker families. */
+function toastAudioCue(
+  event: { id: string; tone: string }
+): "birth" | "recover" | "clear" | "unease" | null {
+  const { id, tone } = event;
+  if (id.startsWith("birth-")) return "birth";
+  if (id.startsWith("payday-recover-")) return "recover";
+  if (id.startsWith("crowd-death-") || id.startsWith("neglect-hungry-")) return "unease";
+  if (
+    tone === "success" &&
+    (id.startsWith("pest-raid-") ||
+      id.startsWith("crow-flock-") ||
+      id.startsWith("honk-") ||
+      id.startsWith("fire-out-") ||
+      id.startsWith("fire-rain-") ||
+      id.startsWith("silt-"))
+  ) {
+    return "clear";
+  }
+  return null;
+}
+
+/** Shares of awake livestock that are unhappy / miserable / in a packed pen, for the soundscape. */
+function computeHerdMood(state: FarmState): HerdMood {
+  const animals = state.animals ?? [];
+  if (animals.length === 0) return { unhappyShare: 0, miserableShare: 0, packedShare: 0 };
+  const occupancy = buildPenOccupancy(state);
+  let unhappy = 0;
+  let miserable = 0;
+  let packed = 0;
+  for (const a of animals) {
+    const emotion = animalEmotion(a);
+    if (emotion === "unhappy") unhappy += 1;
+    else if (emotion === "miserable") miserable += 1;
+    if (crowdingForAnimal(a, occupancy) === "packed") packed += 1;
+  }
+  const n = animals.length;
+  return { unhappyShare: unhappy / n, miserableShare: miserable / n, packedShare: packed / n };
 }
 
 export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.Element {
@@ -370,6 +421,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           return handleAction({ type: "place_hedgerow", x: task.tx, z: task.tz }).ok;
         case "trim_hedgerow":
           return handleAction({ type: "trim_hedgerow", x: task.tx, z: task.tz }).ok;
+        case "clear_weeds":
+          return handleAction({ type: "clear_weeds", x: task.tx, z: task.tz }).ok;
         case "herd":
           return handleAction({ type: "herd_bell", x: task.tx, z: task.tz }).ok;
         case "spray":
@@ -484,7 +537,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
 
       if (merchantClicked && mode === "none" && !isVisitingRef.current) {
-        setSelectedTarget({ kind: "merchant" });
+        // Merchant cart retired — ignore stale clicks.
         return;
       }
 
@@ -492,7 +545,9 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         if (mode === "none") {
           if (companionId) {
             const companion = state.companions?.find((entry) => entry.id === companionId);
-            if (companion) soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
+            if (companion && companion.state !== "napping") {
+              soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
+            }
             setSelectedTarget({ kind: "companion", id: companionId });
             return;
           }
@@ -502,7 +557,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           }
           if (animalId) {
             const animal = state.animals.find((entry) => entry.id === animalId);
-            if (animal) soundscapeRef.current?.playEffect(animal.species);
+            if (animal && animal.state !== "napping") soundscapeRef.current?.playEffect(animal.species);
             setSelectedTarget({ kind: "animal", id: animalId });
             return;
           }
@@ -512,7 +567,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
             setSelectedTarget({ kind: "building", x: anchor.x, z: anchor.z });
             return;
           }
-          if (tile?.ground === "soil" || tile?.onFire || tile?.flooded) {
+          if (tile?.ground === "soil" || tile?.ground === "water" || tile?.onFire || tile?.flooded) {
             setSelectedTarget({ kind: "field", x, z });
             return;
           }
@@ -535,7 +590,9 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       if (mode === "none") {
         if (companionId) {
           const companion = state.companions?.find((entry) => entry.id === companionId);
-          if (companion) soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
+          if (companion && companion.state !== "napping") {
+            soundscapeRef.current?.playEffect(companion.species === "dog" ? "dog" : "cat");
+          }
           setSelectedTarget({ kind: "companion", id: companionId });
           return;
         }
@@ -545,7 +602,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         }
         if (animalId) {
           const animal = state.animals.find((entry) => entry.id === animalId);
-          if (animal) soundscapeRef.current?.playEffect(animal.species);
+          if (animal && animal.state !== "napping") soundscapeRef.current?.playEffect(animal.species);
           setSelectedTarget({ kind: "animal", id: animalId });
           return;
         }
@@ -559,12 +616,9 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           handleAction({ type: "clear_ditch", x, z });
           return;
         }
-        if (tile?.ground === "soil" || tile?.onFire || tile?.flooded) {
+        if (tile?.ground === "soil" || tile?.ground === "water" || tile?.onFire || tile?.flooded) {
+          // Water opens the pond inspector so you can assign which fish to farm.
           setSelectedTarget({ kind: "field", x, z });
-          return;
-        }
-        if (tile?.fish && tile.fish.growth >= 1) {
-          handleAction({ type: "add_plans", plans: [{ kind: "harvest", x, z }] });
           return;
         }
         setSelectedTarget(null);
@@ -639,7 +693,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         const tillPlans: Array<Omit<FarmPlan, "id" | "createdAt" | "claimedByFarmerId">> = [];
         for (const pt of tiles) {
           const tile = getTile(state, pt.x, pt.z);
-          if (tile && tile.ground !== "soil" && tile.ground !== "water" && !tile.structure) {
+          if (tile && tile.ground !== "soil" && tile.ground !== "water" && (!tile.structure || isClearableNature(tile))) {
             tillPlans.push({ kind: "till", x: pt.x, z: pt.z });
           }
         }
@@ -722,12 +776,14 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
   }, [bumpHud, ensureAudioUnlocked]);
 
   const pushHomeToCloud = useCallback(async (): Promise<boolean> => {
-    if (authStatus !== "authenticated" || cloudPushingRef.current || isVisitingRef.current) return false;
+    if (authStatus !== "authenticated" || !session?.user?.id || cloudPushingRef.current || isVisitingRef.current) {
+      return false;
+    }
     cloudPushingRef.current = true;
     try {
       homeStateRef.current.lastSimulatedAt = Date.now();
       saveFarmToLocal(homeStateRef.current);
-      const result = await pushCloudFarm(homeStateRef.current);
+      const result = await pushCloudFarm(homeStateRef.current, { ownerUserId: session.user.id });
       if (result.ok && result.id) {
         homeStateRef.current.id = result.id;
         if (result.ownerName) homeStateRef.current.ownerName = result.ownerName;
@@ -745,7 +801,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     } finally {
       cloudPushingRef.current = false;
     }
-  }, [authStatus, bumpHud]);
+  }, [authStatus, bumpHud, session?.user?.id]);
 
   const handlePublishFarm = useCallback(async () => {
     saveFarmToLocal(homeStateRef.current);
@@ -864,7 +920,8 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     };
   }, [bumpHud, handleVisitFarm, initialVisitId]);
 
-  // After Google sign-in: restore cloud farm if newer, otherwise upload this device's save.
+  // After Google sign-in: restore this account's cloud meadow onto a fresh/other-device local save.
+  // Do NOT compare live lastSimulatedAt — a ticking starter farm always looks "newer" and used to overwrite cloud.
   useEffect(() => {
     if (!ready || authStatus !== "authenticated" || !session?.user?.id) {
       if (authStatus === "unauthenticated") {
@@ -887,11 +944,25 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       }
 
       const local = homeStateRef.current;
-      const localAt = local.lastSimulatedAt || 0;
-      const cloudAt = cloud.updatedAt || 0;
+      const expectedId = farmIdFromGoogleSub(userId);
+      const ownerMismatch = Boolean(getLocalCloudOwnerId() && getLocalCloudOwnerId() !== userId);
+      const restore =
+        Boolean(cloud.farm) &&
+        (ownerMismatch ||
+          shouldRestoreCloudFarm({
+            local,
+            cloud: {
+              farm: cloud.farm!,
+              updatedAt: cloud.updatedAt || 0,
+              ownerUserId: userId,
+            },
+            userId,
+            localCloudPushedAt: getLocalCloudPushedAt(),
+          }));
 
-      if (cloud.farm && cloudAt >= localAt) {
+      if (restore && cloud.farm) {
         const farm = cloud.farm;
+        farm.id = expectedId;
         if (session.user?.name) farm.ownerName = session.user.name;
         ensureFarmStateUpgraded(farm);
         const summary = simulateOfflineElapsed(farm, Date.now());
@@ -899,6 +970,7 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
         homeStateRef.current = farm;
         if (!isVisitingRef.current) activeStateRef.current = farm;
         saveFarmToLocal(farm);
+        markLocalCloudPushed(userId, cloud.updatedAt || Date.now());
         setCloudSyncNote("Restored cloud farm");
         if (
           summary.elapsedMs >= 60_000 &&
@@ -911,11 +983,20 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
           setWelcomeBack(summary);
         }
         bumpHud();
+        // Re-publish the recovered snapshot so private cloud-save matches the restored meadow.
+        void pushCloudFarm(farm, { ownerUserId: userId });
+        return;
+      }
+
+      // Never upload a non-linked starter over an existing cloud meadow.
+      if (cloud.farm && local.id !== expectedId && local.id !== cloud.farm.id) {
+        setCloudSyncNote("Cloud farm kept — sign-in restore skipped unexpectedly");
+        bumpHud();
         return;
       }
 
       if (session.user?.name) homeStateRef.current.ownerName = session.user.name;
-      const pushed = await pushCloudFarm(homeStateRef.current);
+      const pushed = await pushCloudFarm(homeStateRef.current, { ownerUserId: userId });
       if (cancelled) return;
       if (pushed.ok && pushed.id) {
         homeStateRef.current.id = pushed.id;
@@ -978,6 +1059,25 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     };
   }, [bumpHud, pushHomeToCloud]);
 
+  // Wake the meadow bed on the first real gesture anywhere on the page (no autoplay before it).
+  useEffect(() => {
+    if (!ready) return;
+    const wake = () => {
+      soundscapeRef.current?.unlock();
+      window.removeEventListener("pointerdown", wake);
+      window.removeEventListener("keydown", wake);
+      window.removeEventListener("touchend", wake);
+    };
+    window.addEventListener("pointerdown", wake, { passive: true });
+    window.addEventListener("keydown", wake);
+    window.addEventListener("touchend", wake, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", wake);
+      window.removeEventListener("keydown", wake);
+      window.removeEventListener("touchend", wake);
+    };
+  }, [ready]);
+
   // Main 60fps simulation + cooperative multi-farmer crew + ambient sound loop
   useEffect(() => {
     if (!ready) return;
@@ -987,6 +1087,11 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
     let lastHudSync = lastTime;
     let lastSave = lastTime;
     let lastGateSoundAt = 0;
+    let audioStateObj: FarmState | null = null;
+    let seenToastIds = new Set<string>();
+    let lastSeenToastId = "";
+    let lastMoodAt = -Infinity;
+    let thrillWasActive = false;
 
     const frame = (nowPerf: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (nowPerf - lastTime) / 1000));
@@ -1010,13 +1115,41 @@ export default function FarmGame({ initialVisitId }: FarmGameProps): React.JSX.E
       });
       tickSimulation(state, dt, nowMs);
 
+      const soundscape = soundscapeRef.current;
       const activeEv = state.activeEvent;
       if (activeEv && activeEv.startedAt !== lastEventStartedAtRef.current) {
         lastEventStartedAtRef.current = activeEv.startedAt;
-        soundscapeRef.current?.playEffect("event");
+        if (THRILL_EVENT_TYPES.has(activeEv.type)) soundscape?.playThrill();
+        else soundscape?.playEffect("event");
+      }
+      const thrillNow = Boolean(activeEv && THRILL_EVENT_TYPES.has(activeEv.type));
+      if (audioStateObj === state && thrillWasActive && !thrillNow) soundscape?.playCelebrate("clear");
+      thrillWasActive = thrillNow;
+
+      // Toast-driven celebrate / unease motifs (only for toasts that arrive while playing).
+      const events = state.recentEvents;
+      const lastToastId = events.length > 0 ? events[events.length - 1]!.id : "";
+      if (audioStateObj !== state) {
+        audioStateObj = state;
+        seenToastIds = new Set(events.map((e) => e.id));
+        lastSeenToastId = lastToastId;
+        lastMoodAt = -Infinity;
+      } else if (lastToastId !== lastSeenToastId) {
+        for (const e of events) {
+          if (seenToastIds.has(e.id)) continue;
+          const cue = toastAudioCue(e);
+          if (cue === "unease") soundscape?.playUnease();
+          else if (cue) soundscape?.playCelebrate(cue);
+        }
+        seenToastIds = new Set(events.map((e) => e.id));
+        lastSeenToastId = lastToastId;
       }
 
-      soundscapeRef.current?.updateHerd(state.animals);
+      if (nowPerf - lastMoodAt >= 1200) {
+        lastMoodAt = nowPerf;
+        soundscape?.setHerdMood(computeHerdMood(state));
+      }
+      soundscape?.updateHerd(state.animals, state.companions ?? []);
       soundscapeRef.current?.updateAmbient(
         state.clock.weather,
         state.clock.timeOfDay,

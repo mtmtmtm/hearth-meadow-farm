@@ -61,6 +61,10 @@ export interface CompanionInstance {
   lastPetAt: number;
   stateTimer: number;
   variantSeed: number;
+  /** Epoch ms when a fence/gate/hedgerow hop ends; omit when grounded. */
+  hopUntil?: number;
+  /** Status text restored after the hop lands. */
+  hopStatusBefore?: string;
 }
 
 export type FarmEventType =
@@ -74,7 +78,16 @@ export type FarmEventType =
   | "firefly_concert"
   | "harvest_bonfire"
   | "solstice_lanterns"
-  | "double_rainbow";
+  | "double_rainbow"
+  /** Thrilling pest surge — many crop pests arrive at once */
+  | "pest_raid"
+  /** Night fox scare — herds get jumpy / escape risk rises */
+  | "fox_scare"
+  /** Crow flock — orchard & grain beds take a hit until shooed */
+  | "crow_flock";
+
+/** Biological sex for livestock (companions stay unsexed). */
+export type AnimalSex = "male" | "female";
 
 export interface FarmWorldEvent {
   type: FarmEventType;
@@ -149,7 +162,7 @@ export type WeatherType =
 
 export type WindDirection = "N" | "E" | "S" | "W";
 
-export type MapLensMode = "none" | "moisture" | "fertility" | "elevation" | "enclosure";
+export type MapLensMode = "none" | "moisture" | "fertility" | "elevation" | "enclosure" | "logistics";
 
 export type TractorImplementId = "plow" | "seed_drill" | "reaper" | "duster";
 
@@ -244,6 +257,24 @@ export interface PondFishInstance {
 
 export type WorkshopBatchState = "idle" | "inputs_waiting" | "processing" | "ready";
 
+export interface BasketLine {
+  enabled: boolean;
+  ingredient: HarvestItemId | null;
+  reserve: number;
+  /** Stop dispatching at this warehouse stock. Zero means unlimited. */
+  target: number;
+  delivered: number;
+  /** Outbound ingredients leave inventory immediately. Returning goods stay in the batch until arrival. */
+  trip?: {
+    direction: "supply" | "return";
+    progress: number;
+    item: HarvestItemId;
+    quality: QualityTier;
+    hubX: number;
+    hubZ: number;
+  };
+}
+
 export interface StructureInstance {
   type: StructureType;
   placedAt: number;
@@ -268,6 +299,10 @@ export interface StructureInstance {
   assignedSpecies?: AnimalSpecies[];
   /** Diegetic artisan workshop batch state (Preserves Kitchen / Creamery / Smokehouse) */
   batchState?: WorkshopBatchState;
+  /** Wild tree maturity 0..1 (sapling → elder). Fruit trees use crop growth instead. */
+  treeAge?: number;
+  /** Wild tree died (winter kill / age) — renderer shows bare trunk / stump */
+  treeDead?: boolean;
   /** 0..1 progress while workshop batch is cooking/aging/smoking */
   batchProgress?: number;
   /** Output item waiting on the workshop sill */
@@ -276,6 +311,8 @@ export interface StructureInstance {
   batchQty?: number;
   /** Quality of the artisan batch */
   batchQuality?: QualityTier;
+  batchInput?: { item: HarvestItemId; quality: QualityTier };
+  line?: BasketLine;
   /** True on secondary tiles of a multi-tile building; the anchor tile holds primary state */
   isPart?: boolean;
   /** Anchor tile X coordinate for secondary tiles of a multi-tile building */
@@ -318,6 +355,8 @@ export interface FarmTile {
   crop: CropInstance | null;
   /** Persistent crop plan assigned to a field tile ("anything" = plant any owned seed) */
   plannedCrop?: CropId | "anything" | null;
+  /** Persistent fry species for a pond tile (null/undefined = no standing restock plan) */
+  plannedFish?: FishSpecies | null;
   /** Optional standing crop rotation sequence (SimFarm Bed Recipe) */
   rotationPlan?: CropId[] | null;
   /** Current step index within rotationPlan */
@@ -359,6 +398,8 @@ export interface AnimalInstance {
   id: string;
   species: AnimalSpecies;
   name: string;
+  /** Male / female — milk & births only from females where the species produces milk. Optional on old saves until upgraded. */
+  sex?: AnimalSex;
   x: number;
   z: number;
   vx: number;
@@ -389,6 +430,11 @@ export interface AnimalInstance {
   parents?: [string, string];
   /** Lineage generation number (1 = starter/purchased, 2+ = born on farm) */
   generation?: number;
+  /**
+   * Oxygen Not Included–style overcrowding misery timer (seconds).
+   * Accumulates while the pen is packed and the animal is miserable; relief decays it.
+   */
+  crowdMiserySec?: number;
 }
 
 export interface ForecastDay {
@@ -436,8 +482,8 @@ export interface WorldClock {
 export type FarmerCarry =
   | { kind: "harvest"; itemId: HarvestItemId; quantity: number; quality?: QualityTier; isGiant?: boolean }
   | { kind: "feed"; quantity: number }
-  | { kind: "wheat_to_mill"; quantity: number }
-  | { kind: "workshop_input"; itemId: HarvestItemId; quantity: number; targetType: BuildingId }
+  | { kind: "wheat_to_mill"; quantity: number; grain?: "sweet_corn"; quality?: QualityTier }
+  | { kind: "workshop_input"; itemId: HarvestItemId; quantity: number; targetType: BuildingId; quality?: QualityTier }
   | { kind: "merchant_trade"; itemId: HarvestItemId; quantity: number };
 
 export type FarmerLeaning = "balanced" | "crops" | "herd" | "pond" | "artisan";
@@ -463,6 +509,7 @@ export interface QueuedTask {
     | "hedgerow"
     | "clear_ditch"
     | "trim_hedgerow"
+    | "clear_weeds"
     | "douse_fire"
     | "herd"
     | "spray"
@@ -543,6 +590,10 @@ export interface FarmerAgent {
   /** Cozy one-line bubble when chatting at a bench or carrying a giant crop */
   chatter?: string;
   chatterUntil?: number;
+  /** Next payday timestamp (ms). Hired hands expect periodic wages. */
+  nextPaydayAt?: number;
+  /** Consecutive missed payday count; high values tank mood / cause a walkout */
+  missedPaydays?: number;
 }
 
 export interface PlayerState {
@@ -587,11 +638,20 @@ export interface MarketState {
   recentSales?: Partial<Record<HarvestItemId, number>>;
 }
 
+export type MerchantPhase = "arriving" | "trading" | "leaving";
+
 export interface MerchantCartState {
   id: string;
   traderName: string;
   x: number;
   z: number;
+  /** Walk-in start at the map edge (renderer lerps from here) */
+  enterX?: number;
+  enterZ?: number;
+  /** Walk-out target at the map edge */
+  exitX?: number;
+  exitZ?: number;
+  phase?: MerchantPhase;
   arrivedAt: number;
   departsAt: number;
   requestItem: HarvestItemId;
@@ -850,6 +910,7 @@ export interface FarmState {
 }
 
 export interface WelcomeBackSummary {
+  basketDeliveries?: number;
   elapsedMs: number;
   cropsRipened: number;
   productsReady: number;
@@ -882,6 +943,7 @@ export interface NeighborFarmSummary {
 }
 
 export type PlayerAction =
+  | { type: "set_basket_line"; x: number; z: number; enabled?: boolean; ingredient?: HarvestItemId | null; reserve?: number; target?: number }
   | { type: "till"; x: number; z: number; farmerId?: string }
   | { type: "plant"; x: number; z: number; cropId: CropId; farmerId?: string }
   | { type: "water"; x: number; z: number; farmerId?: string }
@@ -897,6 +959,7 @@ export type PlayerAction =
   | { type: "fill_pond"; x: number; z: number }
   | { type: "place_hedgerow"; x: number; z: number }
   | { type: "trim_hedgerow"; x: number; z: number }
+  | { type: "clear_weeds"; x: number; z: number }
   | { type: "douse_fire"; x: number; z: number }
   | { type: "buy_implement"; implementId: TractorImplementId }
   | { type: "set_ledger_rules"; sellPriceThreshold?: number; pantryCushion?: number; autoSellEnabled?: boolean }
@@ -936,6 +999,7 @@ export type PlayerAction =
   | { type: "move_animal"; animalId: string; x: number; z: number }
   | { type: "set_coop_species"; x: number; z: number; species: AnimalSpecies[] }
   | { type: "set_field_crop"; tiles: Array<{ x: number; z: number }>; crop: CropId | "anything" }
+  | { type: "set_pond_fish"; tiles: Array<{ x: number; z: number }>; species: FishSpecies | null }
   | { type: "spray_pest"; x: number; z: number }
   | { type: "interact_animal"; animalId: string; farmerId?: string }
   | { type: "herd_bell"; x: number; z: number }

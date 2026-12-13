@@ -93,9 +93,11 @@ export type GrowthStage = 0 | 1 | 2 | 3;
 type FarmerWorkPose = `work_${FarmerWorkKind}`;
 export type FarmerPose = "idle" | "walk" | "walk1" | "walk2" | "walkA" | "walkB" | "hoe" | "water" | "tend" | "work" | "riding" | FarmerWorkPose;
 export type AnimalPose = "idle" | "walk1" | "walk2" | "nap" | "rooting" | "prancing" | "honking" | "splashing";
-export type CompanionPose = "idle" | "walk" | "nap" | "active";
+export type CompanionPose = "idle" | "walk" | "nap" | "active" | "hop";
 export type CarryKind = "harvest_crop" | "harvest_fish" | "harvest_animal" | "harvest_flour" | "feed" | "wheat_to_mill";
 export const WAREHOUSE_LANTERN = [47, -51] as const;
+const LANTERN_SIZE = [43, 54, 7] as const;
+const WAREHOUSE_SIZE = [176, 150, 5] as const;
 export const WATER_TOWER_OUTLET = [39, -62] as const;
 export const FISHING_BOOTH_LANTERN = [37, -59] as const;
 export const WORKSHOP_FLUES = {
@@ -105,6 +107,9 @@ export const WORKSHOP_FLUES = {
 } as const;
 export const WINDMILL_HUB = 75;
 export const WINDMILL_SPAN = 122;
+/** Pixel rise from the sprinkler footing to the spinning brass head hub. */
+export const SPRINKLER_HUB = 22;
+export const SPRINKLER_SPAN = 48;
 const STAND_LANTERN = [46, -52] as const;
 const WORKSHOP_SIZES = {
   preserves_kitchen: [170, 156, 10],
@@ -114,8 +119,8 @@ const WORKSHOP_SIZES = {
 } as const;
 export type WorkshopArt = Exclude<keyof typeof WORKSHOP_SIZES, "farm_stand">;
 const DEFAULT_FARMER_ACCENT = "#B84B3D";
-type Decoration = "wildflowers" | "grass" | "butterfly" | "firefly" | "glow" | "windmill_sails"
-  | "ripple" | "fish_shimmer" | "feed_ripple" | "mist" | "dew" | "flour_dust" | "hearth_smoke" | "workshop_steam" | "machine_sparkle"
+type Decoration = "wildflowers" | "grass" | "butterfly" | "firefly" | "glow" | "windmill_sails" | "sprinkler_arm"
+  | "ripple" | "pond_surface" | "fish_shimmer" | "feed_ripple" | "mist" | "dew" | "flour_dust" | "hearth_smoke" | "workshop_steam" | "machine_sparkle"
   | "bee" | "petal" | "autumn_leaf" | "snow" | "frost_haze" | "fog_haze" | "snow_wisp"
   | "flood_pool" | "brush_flame" | "brush_smoke" | "brush_embers" | "splash";
 type Status = AnimalProductId | "alert" | "heart" | "coin" | "zzz";
@@ -136,7 +141,31 @@ const CANOPY_PIGMENTS: Record<Season, readonly [light: string, mid: string, shad
   winter: ["#d6d7ae", "#97a37c", "#516349"],
 };
 
-function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_tree" | "cherry_tree" | null, variant: number, season: Season) {
+type TreeFruit = "apple_tree" | "peach_tree" | "cherry_tree";
+type WildTreeForm = "stump" | "sapling" | "young" | "mature";
+
+export function wildTreeForm(age = 1, dead = false): WildTreeForm {
+  if (dead) return "stump";
+  return age < .2 ? "sapling" : age < .55 ? "young" : "mature";
+}
+
+function paintTreeFruit(a: Artist, fruit: TreeFruit, x: number, y: number, i: number) {
+  const { g, p, line, oval } = a;
+  if (fruit === "cherry_tree") {
+    g.save();
+    g.translate(x, y + 4);
+    g.scale(.64, .64);
+    paintCherries(a);
+    g.restore();
+    return;
+  }
+  const r = 3.2 + (i % 3) * .6;
+  line(`M${x} ${y - 2} l1 -4`, p.woodDark, .85);
+  oval(x, y, r, r * .91, fruit === "peach_tree" ? "#E88B6A" : i % 3 === 0 ? p.brightRed : p.red, .17, .55);
+  oval(x - 1, y - 1.4, 1.2, .68, p.blossom, -.5);
+}
+
+function paintTree(a: Artist, stage: GrowthStage, fruit: TreeFruit | null, variant: number, season: Season, bare = false) {
   const { g, p, shape, line, oval, leaf } = a;
   const cherryBlossom = fruit === "cherry_tree" && season === "spring";
   const [crownLight, crownMid, crownShade] = cherryBlossom
@@ -148,7 +177,29 @@ function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_t
   line('M-1-61 Q-7-72 -17-83 M4-33 Q4-18 6-11 M-7-25 Q-9-16 -8-11', p.pathLight, 1.2, .73);
   line('M-7-17 l10 -8 M-7-21 l10 -8 M-7-26 l9 -8 M-6-31 l9 -8 M-4-36 l7 -4', p.ink, .68, .58);
 
-  const crown = 'M-66-91 C-81-101 -73-116 -62-120 C-65-132 -48-143 -34-138 C-29-151 -10-155 0-146 C13-157 31-149 35-141 C50-143 61-132 59-125 C75-123 79-107 68-98 C73-86 59-76 47-80 C39-69 23-66 13-74 C1-65 -13-69 -23-75 C-36-68 -53-75 -54-83 Q-63-82 -66-91Z';
+  if (season === "winter" || bare) {
+    shape("M-11-66 Q-18-79-25-86 L-44-97 L-55-114 L-52-115 L-41-101 L-29-96 L-38-117 L-37-127 L-34-129 L-34-117 L-22-98 L-10-78Z",
+      p.woodLight, p.woodDark, -125, -73, .83);
+    shape("M-1-67 Q3-87 1-102 L-10-121 L-10-136 L-7-136 L-6-123 L4-110 L13-126 L12-142 L15-143 L17-126 L8-101 Q11-81 5-68Z",
+      p.woodLight, p.wood, -139, -70, .83);
+    shape("M11-70 Q18-85 31-95 L39-110 L39-123 L42-124 L44-110 L37-98 L51-104 L60-116 L63-116 L55-102 L34-91 Q24-83 18-72Z",
+      p.woodLight, p.woodDark, -119, -76, .83);
+    line("M-42-101 l-11-3 -9-8 M-34-117 l5-14 M-9-123 l-9-8 M15-135 l7-8 M42-113 l9-10 M53-104 l13-1 6-5 M23-86 l15 0 9-6",
+      p.woodDark, 1.3, .92);
+    if (season === "winter") {
+      line("M-45-103 l12 6 M-30-96 l7 6 M3-108 l6-11 M37-100 l13-5 M-14-1 q6-4 11-2 M9-3 l7 2",
+        p.cream, 1.6, .83);
+    }
+    if (fruit && stage === 3) {
+      for (const [i, [x, y]] of [[-40, -95], [6, -113], [43, -98]].entries()) paintTreeFruit(a, fruit, x, y, i);
+    }
+    return;
+  }
+
+  const summer = season === "summer";
+  const crown = summer
+    ? "M-70-87 C-83-95-82-111-69-120 C-76-131-57-146-43-141 C-39-154-19-161-6-151 C6-163 30-159 38-147 C54-151 69-139 66-127 C82-123 87-103 73-94 C80-80 62-71 49-76 C44-64 22-62 11-72 C-1-61-17-64-26-73 C-38-65-58-69-60-81 Q-67-81-70-87Z"
+    : "M-66-91 C-81-101-73-116-62-120 C-65-132-48-143-34-138 C-29-151-10-155 0-146 C13-157 31-149 35-141 C50-143 61-132 59-125 C75-123 79-107 68-98 C73-86 59-76 47-80 C39-69 23-66 13-74 C1-65-13-69-23-75 C-36-68-53-75-54-83 Q-63-82-66-91Z";
   shape(crown, crownMid, crownShade, -149, -68, 1.5);
   const clusters = [
     ['M-63-92 C-73-101 -64-122 -50-118 C-51-133 -37-141 -22-133 C-15-122 -26-108 -37-108 Q-40-88 -63-92Z', crownMid, crownShade],
@@ -161,29 +212,13 @@ function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_t
   g.save();
   g.clip(new Path2D(crown));
   const rand = seededInk(921 + variant * 383);
-  for (let i = 0; i < 42; i++) {
-    const x = rand() * 134 - 67, y = rand() * 74 - 149, r = rand();
+  for (let i = 0; i < (summer ? 62 : 42); i++) {
+    const x = rand() * (summer ? 154 : 134) - (summer ? 77 : 67), y = rand() * 87 - 154, r = rand();
     leaf(x, y, 3 + r * 6, (r - .5) * 2.6, i % 3 === 0 ? crownShade : crownLight, crownMid, .25);
   }
-  if (season === "winter") {
-    shape("M-64-123 Q-51-143-33-138 Q-19-151 0-146 Q19-157 36-141 Q55-145 62-128 Q52-122 42-129 Q33-121 22-129 Q10-124 2-134 Q-7-127-18-134 Q-27-124-38-131 Q-47-122-64-123Z",
-      "#e8e6c4", "#bac6a2", -151, -122, 0);
-    line("M-54-130 q9-9 19-6 M-23-140 q7-7 19-5 M11-145 q10-5 22 3 M44-137 q7 0 11 5", p.cream, 1.15, .72);
-  }
   const fruits = [[-51,-112],[-31,-94],[-13,-121],[2,-94],[15,-132],[24,-107],[42,-115],[51,-94],[-1,-84]];
-  for (const [i, [x, y]] of (fruit && stage === 3 ? fruits : []).entries()) {
-    if (fruit === "cherry_tree") {
-      g.save();
-      g.translate(x, y + 4);
-      g.scale(.64, .64);
-      paintCherries(a);
-      g.restore();
-      continue;
-    }
-    const r = 3.2 + (i % 3) * .6;
-    line('M' + x + ' ' + (y - 2) + ' l1 -4', p.woodDark, .85);
-    oval(x, y, r, r * .91, fruit === "peach_tree" ? "#E88B6A" : i % 3 === 0 ? p.brightRed : p.red, .17, .55);
-    oval(x - 1, y - 1.4, 1.2, .68, p.blossom, -.5);
+  if (fruit && stage === 3) {
+    for (const [i, [x, y]] of fruits.entries()) paintTreeFruit(a, fruit, x, y, i);
   }
   const blossoms = [[-46,-128],[-37,-113],[-20,-100],[9,-113],[28,-124],[42,-99],[-52,-99],[9,-138]];
   for (const [x, y] of season === "spring" || (fruit && stage === 2 && season === "summer") ? blossoms : []) {
@@ -195,6 +230,23 @@ function paintTree(a: Artist, stage: GrowthStage, fruit: "apple_tree" | "peach_t
     for (let i = 0; i < 5; i++) oval(x + 2.15 * Math.cos(i * TAU / 5), y + 1.8 * Math.sin(i * TAU / 5), 1.55, 1.23, p.blossom);
     oval(x, y, .92, .92, p.wheat);
   }
+  g.restore();
+}
+
+function paintWildTree(a: Artist, form: WildTreeForm, season: Season, variant: number) {
+  const { g, p, shape, line } = a;
+  if (form === "stump") {
+    shape("M-23 1 Q-11-3-12-11 L-14-25 Q-6-32 10-28 L14-24 L11-10 Q12-4 22-1 L13 1 L4-2 L-5 2 L-11-1Z",
+      p.woodLight, p.woodDark, -30, 1, 1.2);
+    shape("M-14-25 Q-8-31 3-30 Q12-30 14-24 Q12-20 4-20 Q-7-20-14-25Z", p.pathLight, p.woodLight, -29, -20, .74);
+    line("M-9-25 Q-3-28 4-27 Q10-26 7-24 Q2-22-4-24 M-8-19 Q-6-9-9-5 M4-17 L5-8 M10-12 l3 8", p.woodDark, .9, .8);
+    if (season === "winter") line("M-13-27 Q-7-31 3-31 M-18-1 l7-3", p.cream, 1.7, .8);
+    return;
+  }
+  g.save();
+  const size = form === "sapling" ? .43 : form === "young" ? .72 : 1;
+  g.scale(size, size);
+  paintTree(a, 3, null, variant, season, form === "sapling");
   g.restore();
 }
 
@@ -667,6 +719,11 @@ function paintCompanionPaws(a: Artist, pose: CompanionPose, dog: boolean, step: 
     paw(12, stride * 6, -3, false);
     paw(-17, stride * (dog ? 9 : 7), stride > 0 ? -3 : 0, true);
     paw(9, stride * (dog ? -9 : -8), stride < 0 ? -3 : 0, true);
+  } else if (pose === "hop") {
+    paw(-13, -2, dog ? -7 : -5, false);
+    paw(12, 3, dog ? -10 : -6, false);
+    paw(-18, 2, dog ? -5 : -3, true);
+    paw(10, 6, dog ? -7 : -4, true);
   } else if (pose === "active") {
     paw(-13, -9, dog ? -6 : -2, false);
     paw(12, 11, dog ? -7 : -1, false);
@@ -686,7 +743,7 @@ function paintDog(a: Artist, pose: CompanionPose, variant: number, step: number)
   const scarfShade = variant === 1 ? p.shade : p.red;
   const sleeping = pose === "nap";
   const seated = pose === "idle";
-  const bounding = pose === "active";
+  const bounding = pose === "active" || pose === "hop";
   if (sleeping) {
     shape("M-29-9 Q-36-24-21-31 C-12-36 8-33 17-26 Q30-21 29-10 Q28 1 11 1 L-17 1 Q-27 0-29-9Z",
       gold, russet, -33, 2, 1.35);
@@ -760,7 +817,7 @@ function paintCat(a: Artist, pose: CompanionPose, variant: number, step: number)
   const stripe = variant === 2 ? p.woodDark : "#a66140";
   const sleeping = pose === "nap";
   const seated = pose === "idle";
-  const pounce = pose === "active";
+  const pounce = pose === "active" || pose === "hop";
   if (sleeping) {
     shape("M-25-7 Q-32-14-23-23 Q-15-31 0-27 Q12-27 18-18 Q25-16 25-8"
       + " Q21 0 9 1 L-13 1 Q-21 0-25-7Z", ginger, p.wood, -28, 1, 1.3);
@@ -1279,8 +1336,11 @@ function hangingLantern(a: Artist, [x, y]: InkPoint, lit = false) {
     line("M-4-11 Q0-13 1-8 l-.5 2", p.ink, 1.15);
     shape("M-5-4 L-.5-8 L5-5 L4 5 Q0 7-4 5Z", "#a8814c", p.woodDark, -8, 7, .92);
   }
-  shape(LANTERN_GLASS, lit ? "#ffe2a3" : "#efba6d", lit ? "#e79745" : "#ae7747", -5, 4, 0);
-  oval(-.46, .4, 1.35, 2.55, lit ? "#fff0bc" : "#f4d292", .13);
+  if (lit) g.clip(new Path2D(LANTERN_GLASS));
+  const glass = lit ? "M-2.9-3.8 L-.4-4.6 V-.6 L-2.6-.5Z M.6-4.6 L3.1-3.8 L2.9-.6 H.6Z M-2.6 .6 L-.4 .5 V3.7 L-2.4 3.1Z M.6 .5 H2.8 L2.5 3.1 L.6 3.7Z"
+    : LANTERN_GLASS;
+  shape(glass, lit ? p.cream : "#efba6d", lit ? "#db8c41" : "#ae7747", -5, 4, 0);
+  if (!lit) oval(-.46, .4, 1.35, 2.55, "#f4d292", .13);
   if (!lit) line("M.1-4.3 L.1 3.7 M-3.1.5 L3 .1", p.woodDark, .66, .76);
   g.restore();
 }
@@ -1715,8 +1775,8 @@ function paintLantern(a: Artist) {
   line('M-3-1 L-1-34 Q2-39 8-39', p.pathLight, .91);
   line('M10-35 Q11-31 10-28', p.ink, 1.35);
   shape('M4-26 L10-31 L16-26 L14-14 L6-14Z', p.woodDark, p.ink, -31, -13, .82);
-  shape('M6-25 L14-25 L13-16 L7-16Z', '#ffd082', '#e3a35b', -26, -15, 0);
-  oval(10,-20,2.02,3.12,'#fff2bb');
+  shape('M6-25 L14-25 L13-16 L7-16Z', '#e9be80', '#be8b58', -26, -15, 0);
+  oval(10,-20,2.02,3.12,p.paper);
   line('M10-25 L10-16 M6-20 L14-20',p.wood,.7,.72);
 }
 
@@ -2019,6 +2079,12 @@ function paintCrop(a: Artist, id: CropId, stage: GrowthStage, variant: number, s
     const stalk = id === "wheat" || id === "sunflower" || id === "tomato";
     const h = sapling ? (stage ? 65 : 28) : 9 + stage * (broad ? 7 : stalk ? 14 : 10);
     line("M0 0 Q-3 " + -h * .55 + " 0 " + -h, sapling ? p.woodDark : p.shade, sapling ? 3 : 1.6);
+    if (sapling && season === "winter") {
+      line(`M-1 ${-h * .33} q-4 ${-h * .19} -9 ${-h * .29} M-1 ${-h * .51} q6 ${-h * .12} 8 ${-h * .27} M-1 ${-h * .69} l-5 ${-h * .15}`,
+        p.woodDark, 1.65);
+      line(`M0 -1 Q-2 ${-h * .32} 0 ${-h * .55}`, p.woodLight, .74);
+      return;
+    }
     for (let i = 0; i < (stage ? 6 : 3); i++) {
       const y = -h * (.37 + i * (stage ? .105 : .22));
       const angle = (i % 2 ? 1 : -1) * ((broad ? .9 : stalk ? .18 : .47) + rand() * .65);
@@ -2292,8 +2358,14 @@ function paintWorkshopWindow(a: Artist, lit: boolean) {
   if (!lit) shape("M-2-2 Q20-4 46-2 L47 24 L-3 24Z", p.woodLight, p.wood, -3, 24, 1.25);
   for (const x of [0, 15, 30]) {
     for (const y of [0, 11]) {
-      shape(`M${x} ${y} h13 v9 h-13Z`, lit ? p.paper : "#85999a", lit ? p.wheat : "#4d696b", y, y + 9, 0);
-      line(`M${x + 3} ${y + 5} l4-3`, lit ? p.cream : "#c1c7a9", .8, .67);
+      if (lit) {
+        // Keep the glow off the jars that sit in front of the lower panes.
+        const height = y ? 3.4 : 7.6;
+        shape(`M${x + .5} ${y + .6} h12 v${height} h-12Z`, y ? "#eabc69" : p.cream, "#d38141", y, y + height, 0);
+      } else {
+        shape(`M${x} ${y} h13 v9 h-13Z`, "#85999a", "#4d696b", y, y + 9, 0);
+        line(`M${x + 3} ${y + 5} l4-3`, "#c1c7a9", .8, .67);
+      }
     }
   }
   if (!lit) {
@@ -2304,18 +2376,21 @@ function paintWorkshopWindow(a: Artist, lit: boolean) {
 }
 
 function paintCreameryArch(a: Artist, lit: boolean) {
-  const { p, shape, line } = a;
-  if (!lit) shape("M-47-20 L-47-52 Q-47-72-25-68 Q-5-64-6-46 L-6-9Z",
-    p.woodLight, p.wood, -69, -11, 1.4);
-  shape("M-43-23 L-43-52 Q-42-67-25-64 Q-10-61-10-46 L-10-13Z",
-    lit ? p.paper : p.wood, lit ? "#d98142" : p.ink, -65, -13, 0);
+  const { g, p, shape, line } = a;
   if (lit) {
-    shape("M-42-31 L-41-55 Q-39-65-26-63 Q-15-60-13-51 L-13-27Z", "#f6c577", p.wheat, -63, -27, 0);
-    line("M-38-47 Q-25-48-15-41 M-35-61 L-35-30 M-23-62 L-23-26", "#bd7540", 1.35, .8);
-  } else {
-    line("M-42-49 Q-24-48-11-41 M-35-62 L-35-24 M-23-63 L-23-17 M-14-55 V-16", p.woodDark, .8, .8);
-    line("M-44-50 Q-41-68-26-66 M-46-23 L-8-12", p.paper, 1, .7);
+    g.save();
+    g.clip(new Path2D("M-40-25 L-40-51 Q-39-65-26-62 Q-14-59-14-47 L-14-17Z"));
+    shape("M-41-66 H-36 V-48 Q-39-49-41-50Z M-34-66 H-24 V-46 Q-29-47-34-48Z M-22-66 H-13 V-42 Q-17-44-22-45.5Z",
+      p.cream, "#eab15f", -64, -42, 0);
+    shape("M-41-48 L-36-46 V-17 H-41Z M-34-46 L-24-44 V-17 H-34Z M-22-43.5 L-13-40 V-16 H-22Z",
+      "#f0bb69", "#ae632e", -48, -20, 0);
+    g.restore();
+    return;
   }
+  shape("M-47-20 L-47-52 Q-47-72-25-68 Q-5-64-6-46 L-6-9Z", p.woodLight, p.wood, -69, -11, 1.4);
+  shape("M-43-23 L-43-52 Q-42-67-25-64 Q-10-61-10-46 L-10-13Z", p.wood, p.ink, -65, -13, 0);
+  line("M-42-49 Q-24-48-11-41 M-35-62 L-35-24 M-23-63 L-23-17 M-14-55 V-16", p.woodDark, .8, .8);
+  line("M-44-50 Q-41-68-26-66 M-46-23 L-8-12", p.paper, 1, .7);
 }
 
 function paintWorkshop(a: Artist, type: WorkshopArt) {
@@ -2624,7 +2699,7 @@ function paintItemParcel(a: Artist, id: HarvestItemId) {
   line("M-16-11 Q0-6 16-12 M-14-6 Q2-2 15-7 M-10-10 l1 8 m7-8 l1 9 m7-10 l1 8 m6-9 l-1 7", p.woodDark, .78, .84);
 }
 
-function paintCartWheel(a: Artist, x: number, y: number, scale: number) {
+function paintCartWheel(a: Artist, x: number, y: number, scale: number, turn: number) {
   const { g, p, oval, line } = a;
   g.save();
   g.translate(x, y);
@@ -2639,7 +2714,7 @@ function paintCartWheel(a: Artist, x: number, y: number, scale: number) {
   g.lineWidth = 3.2;
   g.stroke(rim);
   for (let i = 0; i < 8; i++) {
-    const angle = i * TAU / 8;
+    const angle = (i + turn) * TAU / 8;
     line(`M0 0 L${Math.cos(angle) * 13} ${Math.sin(angle) * 17.5}`, p.woodDark, 2);
     line(`M1 0 L${1 + Math.cos(angle) * 13} ${Math.sin(angle) * 17.5}`, p.woodLight, .78);
   }
@@ -2649,9 +2724,53 @@ function paintCartWheel(a: Artist, x: number, y: number, scale: number) {
   g.restore();
 }
 
-function paintMerchantCart(a: Artist, request: HarvestItemId) {
+/** Seated trader on the cart bench — reins in hand so the cart never ghosts alone. */
+function paintMerchantDriver(a: Artist) {
+  const { g, p, shape, line, oval, eye } = a;
+  const coat = "#6d8f78";
+  const coatShade = "#40584a";
+  const skin = "#e0a574";
+  const skinShade = "#b07852";
+  g.save();
+  g.translate(6, -62);
+  g.scale(.88, .88);
+  // Seated legs tucked under the bench rail.
+  shape("M-10-8 Q-14 2-6 6 Q2 4 4-2 L2-10Z", "#5a6f78", "#3a4a52", -10, 6, .9);
+  shape("M6-6 Q14 0 10 8 Q2 10-2 4 L2-8Z", "#6a838c", "#44555c", -8, 8, .9);
+  shape("M-8-4 Q-2 1 6-2 L5 4 Q-1 7-8 3Z", "#8a624c", "#65483b", -4, 7, .85);
+  // Coat torso + scarf.
+  shape("M-14-42 Q-6-48 8-45 Q16-42 15-30 L12-14 Q2-10-12-14 Q-18-22-16-34Z",
+    coat, coatShade, -48, -10, 1.2);
+  shape("M-8-36 Q0-34 8-37 L7-30 Q0-28-7-30Z", "#c45c4a", "#8a3a32", -37, -28, .55);
+  line("M-7-34 Q0-32 7-35 M-10-26 Q-1-23 8-26", p.cream, .7, .75);
+  // Far arm holding the reins forward.
+  shape("M10-34 Q18-30 22-22 Q24-16 18-16 Q14-20 10-26Z", coat, coatShade, -34, -16, .9);
+  oval(19, -16, 3.1, 2.6, skin, .05, .8);
+  line("M18-18 Q28-20 36-17 Q42-14 40-12", p.ink, 1.05, .85);
+  line("M19-16 Q30-18 38-15", p.woodLight, .7, .7);
+  // Near arm resting on the rail.
+  shape("M-12-32 Q-20-28-18-18 Q-14-14-10-18 Q-12-24-10-30Z", coat, coatShade, -32, -14, .9);
+  oval(-16, -16, 3, 2.5, skin, .05, .8);
+  // Head + wide trader hat.
+  shape("M-10-58 Q-12-70 0-72 Q14-71 13-58 L14-52 Q8-48-2-49 Q-12-50-10-58Z",
+    skin, skinShade, -72, -48, 1.05);
+  shape("M-18-62 Q-16-70-4-74 Q10-76 18-70 Q24-66 20-60 Q8-56-10-58 Q-20-58-18-62Z",
+    "#c9a05a", "#8a6a38", -76, -56, 1.15);
+  shape("M-6-72 Q0-78 8-74 Q6-70-1-70Z", "#d4b06a", "#9a7840", -78, -70, .7);
+  line("M-16-62 Q2-58 18-64", p.cream, .85, .7);
+  eye(2.5, -58, 1.15);
+  eye(9.2, -58.5, 1.05);
+  oval(1, -53.5, 2.4, 1.2, p.blossom);
+  line("M6-52 Q9-50 11-52", p.woodDark, .75);
+  // Satchel strap.
+  line("M-8-40 Q2-28 12-36", "#8a624c", 1.4, .85);
+  oval(11, -34, 4.5, 3.2, "#a6764e", .1, .75);
+  g.restore();
+}
+
+function paintMerchantCart(a: Artist, request: HarvestItemId, turn: number) {
   const { g, p, shape, line, oval } = a;
-  paintCartWheel(a, 34, -21, .74);
+  paintCartWheel(a, 34, -21, .74, turn);
   line("M-16-26 L38-20 L64-29 M21-23 L53-20 Q59-21 68-25", p.ink, 4);
   line("M-16-27 L38-21 L64-30 M21-24 L53-21 Q59-22 68-26", p.woodLight, 2);
   timberPost(a, 45, -90, -34, true);
@@ -2673,7 +2792,9 @@ function paintMerchantCart(a: Artist, request: HarvestItemId) {
   }
   timberPost(a, -50, -91, -39);
   timberPost(a, 23, -67, -26);
-  paintCartWheel(a, -22, -18, 1);
+  paintCartWheel(a, -22, -18, 1, turn);
+  // Driver sits on the bench before the awning so the canopy still shades them.
+  paintMerchantDriver(a);
   paintAwning(a, [-40,-106], [45,-82], [-60,-91], [27,-64], 7, "#ba7654");
   line("M24-68 L38-64 l1 9 M30-64 v11", p.ink, 1.12);
   g.save();
@@ -2689,7 +2810,7 @@ function paintMerchantCart(a: Artist, request: HarvestItemId) {
 
 function paintVillager(a: Artist, accent: string, variant: number, step: -1 | 0 | 1) {
   const { g, p, shape, line, oval, eye } = a;
-  const muted = new THREE.Color(p.woodLight).lerp(new THREE.Color(accent), .79);
+  const muted = new THREE.Color(p.woodLight).lerp(new THREE.Color(accent), .65);
   const wool = "#" + muted.getHexString();
   const hem = "#" + muted.lerp(new THREE.Color(p.woodDark), .45).getHexString();
   const height = variant === 1 ? 3 : variant === 2 ? -4 : 0;
@@ -2697,13 +2818,13 @@ function paintVillager(a: Artist, accent: string, variant: number, step: -1 | 0 
   const hair = [p.woodDark, p.ink, "#aea485"][variant];
   for (const [x, side] of [[-8, 1], [7, -1]]) {
     g.save();
-    g.translate(x + step * side * 5, step * side < 0 ? -2.5 : 0);
+    g.translate(x + step * side * 4.2, step * side < 0 ? -2.2 : 0);
     shape("M-4-15 L4-15 L3-6 Q7-4 7-1 Q3 2-5 0Z", "#7a6450", p.woodDark, -14, 0, .92);
     line("M-3-3 q4 1 8 0", p.woodLight, .79);
     g.restore();
   }
   g.save();
-  g.translate(0, -height);
+  g.translate(step * .7, -height - Math.abs(step) * .65);
   shape("M-12-39 Q-6-46 8-43 Q17-41 17-30 L22-13 Q15-9 7-11 Q-1-6-8-12 Q-16-10-21-15 Q-17-31-12-39Z",
     wool, hem, -43, -8, 1.3);
   line("M-11-34 Q-12-23-15-16 M3-40 Q1-23 5-12 M11-34 Q11-26 17-17", p.ink, .83, .62);
@@ -3017,15 +3138,12 @@ function paintWildlife(a: Artist, species: WildlifeSpecies, state: WildlifeInsta
 
 type IllustratedBuilding = "beehive" | "compost_bin" | "greenhouse" | "barn" | "warehouse" | "water_tower" | "coop" | "fishing_booth" | keyof typeof WORKSHOP_SIZES | "bench" | "water_pump" | "hedgerow";
 
-function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuilding>, damaged: boolean, lowFeed: boolean, season: Season) {
+function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuilding | "wild_tree" | "lantern">, damaged: boolean, lowFeed: boolean) {
   const { g, p, shape, line, oval } = a;
   switch (type) {
     case "fence":
     case "gate":
       paintFence(a, damaged);
-      break;
-    case "wild_tree":
-      paintTree(a, 3, null, 0, season);
       break;
     case "rock":
       shape("M-27-5 L-21-16 L-9-24 L8-26 L24-15 L30-5 L19 0 L-13 2Z", "#b2aaa0", "#746a62", -24, 1, 1.3);
@@ -3034,11 +3152,12 @@ function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuild
       hatch(a, 2, -3, 6);
       break;
     case "sprinkler":
+      // Pedestal only — the brass head spins as a separate decoration.
       oval(0, -2, 16, 4.5, p.woodDark, 0, 1);
       shape("M-7-2 L-5-18 L5-18 L8-2Z", p.wheat, p.woodDark, -18, -2, 1);
-      shape("M-21-22 Q-13-18-3-25 L6-26 Q11-29 20-23 L18-17 Q9-21 4-18 L-6-17 Q-16-13-22-16Z", p.pathLight, p.wood, -26, -14, 1);
-      oval(1, -23, 3.2, 3.7, p.pond, -.2, .65);
-      line("M-20-19 Q-11-17-4-23 M8-24 Q14-24 18-21", p.cream, .95);
+      oval(0, -19, 4.2, 3.4, p.pathLight, 0, .85);
+      oval(0, -19, 2.1, 1.7, p.pond, -.15, .7);
+      line("M-4-16 L4-16", p.cream, .9, .75);
       break;
     case "trough":
       shape("M-31-10 L-29 1 L-24 .5 L-22-13Z M21-12 L22 1 L27 1 L30-12Z", p.wood, p.woodDark, -12, 1, 1);
@@ -3116,9 +3235,6 @@ function paintStructure(a: Artist, type: Exclude<StructureType, IllustratedBuild
       }
       shape("M-3-61 L3-61 L0-57Z", p.wheat, p.woodLight, -62, -57, .45);
       line("M-7-57 q2 3 4 0 m5 1 q2 3 4 0 M-6-52 v4 m10-4 v4", p.woodDark, .93);
-      break;
-    case "lantern":
-      paintLantern(a);
       break;
   }
 }
@@ -3217,15 +3333,29 @@ function paintDecoration(a: Artist, type: Decoration, variant: number, season: S
   const { g, p, line, oval, shape, leaf } = a;
   if (type === "grass" || type === "wildflowers") {
     const rand = seededInk(999 + variant * 373);
-    const [light, mid, shade] = CANOPY_PIGMENTS[season];
-    for (let i = 0; i < 6; i++) {
-      leaf((rand() - .5) * 12, 0, (4 + rand() * 11) * (season === "winter" ? .64 : 1),
-        (i - 3) * .22, i % 3 ? mid : light, light, .28);
+    if (season === "winter") {
+      line("M-4 0 Q-6-3-7-6 M0 0 Q1-2 1-5 M3 0 l3-3", p.woodDark, .86, .72);
+      shape("M-13 1 Q-10-2-7-1 Q-4-4 0-1 Q3-2 5 1 Q0 3-5 2 Q-9 4-13 1Z", p.cream, "#d8caa7", -3, 3, 0);
+      oval(8, 1, 3.4, 1.3, p.paper, .08);
+      return;
     }
-    if (type === "wildflowers" && season !== "winter") for (let i = 0; i < 3; i++) {
-      const x = i * 8 - 8, y = -8 - rand() * 11;
-      line("M0 0 Q" + x + " -4 " + x + " " + y, shade, 1.1);
-      flower(a, x, y, 2.2, i === variant % 3 ? p.blossom : season === "autumn" ? p.wheat : p.cream, p.wheat, 5);
+    const autumn = season === "autumn";
+    const [light, mid, shade] = autumn ? ["#c3a574", "#977a50", p.woodDark] : CANOPY_PIGMENTS[season];
+    const blades = autumn ? 3 + variant % 2 : season === "summer" ? 10 : 8;
+    for (let i = 0; i < blades; i++) {
+      const fan = i / (blades - 1) - .5;
+      leaf(fan * 10 + (rand() - .5) * 4, 0, (6 + rand() * 12) * (autumn ? .68 : 1),
+        fan * 1.65, i % 3 ? mid : light, shade, .28);
+    }
+    if (type === "wildflowers") {
+      const count = autumn ? 2 : 4 + variant % 2;
+      for (let i = 0; i < count; i++) {
+        const x = (i / (count - 1) - .5) * 23 + (rand() - .5) * 3;
+        const y = -(autumn ? 6 + rand() * 7 : 10 + rand() * 12);
+        line(`M${x * .30} 0 Q${x * .72} -5 ${x} ${y}`, shade, .92);
+        flower(a, x, y, autumn ? 1.8 : 2.4 + rand() * .55,
+          autumn ? p.wheat : i % 3 === variant ? p.blossom : p.cream, p.wheat, 5);
+      }
     }
   } else if (type === "bee") {
     const wingY = variant ? -5 : -7;
@@ -3319,9 +3449,29 @@ function paintDecoration(a: Artist, type: Decoration, variant: number, season: S
     }
     oval(0, 0, 5.5, 5.5, p.woodDark, 0, .9);
     oval(0, 0, 2.1, 2.1, p.wheat, 0, .5);
+  } else if (type === "sprinkler_arm") {
+    // Two opposite brass arms with nozzle tips — spins in screen space like windmill sails.
+    for (let i = 0; i < 2; i++) {
+      g.save();
+      g.rotate(i * Math.PI);
+      shape("M-1.5 2 L-2-18 L2-18 L2 2Z", "#c9b07a", "#7a5a3d", -18, 2, .85);
+      shape("M-2-12 L-1.5-20 L14-19 L13-12Z", "#e8d4a0", "#9a7348", -20, -11, .9);
+      oval(14, -16, 3.2, 2.6, p.pond, -.1, .75);
+      oval(14, -16, 1.4, 1.1, "#d7ebe3", -.2, .55);
+      line("M1-15 L12-15", p.cream, .85, .7);
+      g.restore();
+    }
+    oval(0, 0, 4.2, 4.2, "#8a6a42", 0, .9);
+    oval(0, 0, 2.2, 2.2, p.pond, -.15, .7);
+    oval(0, 0, 1.1, 1.1, p.cream, 0, .5);
   } else if (type === "ripple") {
     line("M-26 0 C-17-13 21-13 28-1 C31 9-11 13-22 6", "#e7f0ca", 1.4, .8);
     line("M-20 0 C-12-6 13-8 22-1", "#aee0d1", .9, .73);
+  } else if (type === "pond_surface") {
+    line("M-27 3 Q-10-4 7-1 M12-1 Q20-1 25 2 M-15 8 Q-5 5 6 6", p.deep, 2.1, .7);
+    line("M-26 2 Q-11-4 6-2 M12-2 Q18-2 24 1", p.foam, 1.9, .85);
+    line("M-23-3 Q-18-6-12-6 M-13 7 Q-5 5 3 5 M15-7 Q19-7 22-6", p.cream, 1.65, .84);
+    shape("M-3-5 Q3-6.2 5-9 Q6-6.1 10-5 Q6-4.4 5-2 Q3-4.4-3-5Z", p.cream, p.foam, -9, -2, 0);
   } else if (type === "fish_shimmer") {
     line("M-28 2 C-25-12 20-14 28-3 C34 10-16 17-26 7 M-19 1 C-14-6 13-10 22-4", "#b6eee2", 2.1, .69);
     line("M-27 1 Q-24-7-10-8 M14 9 Q27 6 29 0 M18-8 l8 2 M22-11 l-1 8", "#ffedb2", 1.65);
@@ -3493,7 +3643,7 @@ export class StyleBAtlas {
     const [width, height] = tree ? (mature ? [166, 170] : [45, 85])
       : prizeMelon ? [96, 61]
         : mature ? MATURE_CROP_BOUNDS[id] ?? [66, 76] : [id === "blueberry" ? 50 : 42, 42];
-    const canopy = (tree && stage >= 2) || id === "cherry_tree" || id === "blueberry" ? season : "";
+    const canopy = tree || id === "blueberry" ? season : "";
     return this.sprite(`crop/${id}/${stage}/${variant}/${canopy}/${cultivar ?? ""}/${prizeMelon}`, width, height, 6,
       a => paintCrop(a, id, stage, variant, season, cultivar, prizeMelon));
   }
@@ -3532,8 +3682,11 @@ export class StyleBAtlas {
     return this.sprite("item_parcel/" + id, 62, 48, 6, a => paintItemParcel(a, id));
   }
 
-  merchantCart(request: HarvestItemId) {
-    return this.sprite("merchant_cart/" + request, 146, 122, 8, a => paintMerchantCart(a, request));
+  merchantCart(request: HarvestItemId, wheelPhase = 0) {
+    // Only the repeating interval between two spokes needs to animate.
+    const frames = 4;
+    const frame = THREE.MathUtils.euclideanModulo(Math.round(wheelPhase * frames), frames);
+    return this.sprite(`merchant_cart/${request}/${frame}`, 146, 122, 8, a => paintMerchantCart(a, request, frame / frames));
   }
 
   villager(accent: string, variant: number, step: -1 | 0 | 1) {
@@ -3583,8 +3736,11 @@ export class StyleBAtlas {
   }
 
   structure(type: StructureType, damaged = false, lowFeed = false, season: Season = "spring",
-    variants: { farmhouseTier?: 1 | 2 | 3; fair?: boolean; hedgeLinks?: number; overgrown?: boolean } = {}) {
-    const { farmhouseTier = 1, fair = false, hedgeLinks = 0, overgrown = false } = variants;
+    variants: { farmhouseTier?: 1 | 2 | 3; fair?: boolean; hedgeLinks?: number; overgrown?: boolean;
+      treeForm?: WildTreeForm; treeVariant?: number } = {}) {
+    const { farmhouseTier = 1, fair = false, hedgeLinks = 0, overgrown = false, treeForm = "mature", treeVariant = 0 } = variants;
+    if (type === "wild_tree") return this.sprite(`structure/wild_tree/${season}/${treeForm}/${treeVariant}`, 166, 170, 7,
+      a => paintWildTree(a, treeForm, season, treeVariant));
     if (type === "barn") return this.sprite(`structure/barn/${farmhouseTier}`, ...FARMHOUSE_SIZE, a => {
       paintFarmhouse(a);
       paintFarmhouseUpgrade(a, farmhouseTier);
@@ -3596,7 +3752,8 @@ export class StyleBAtlas {
     if (type === "water_pump") return this.sprite("structure/water_pump", 58, 61, 7, paintShorelinePump);
     if (type === "hedgerow") return this.sprite(`structure/hedgerow/${hedgeLinks}/${overgrown}`, 92, 62, 9,
       a => paintHedgerow(a, hedgeLinks, overgrown));
-    if (type === "warehouse") return this.sprite("structure/warehouse", 176, 150, 5, paintWarehouse);
+    if (type === "warehouse") return this.sprite("structure/warehouse", ...WAREHOUSE_SIZE, paintWarehouse);
+    if (type === "lantern") return this.sprite("structure/lantern", ...LANTERN_SIZE, paintLantern);
     if (type === "water_tower") return this.sprite("structure/water_tower", 116, 162, 24, paintWaterTower);
     if (type === "coop") return this.sprite("structure/coop", ...ANIMAL_HOUSE_SIZE, paintAnimalHouse);
     if (type === "fishing_booth") return this.sprite("structure/fishing_booth", ...FISHING_BOOTH_SIZE, paintFishingBooth);
@@ -3609,14 +3766,13 @@ export class StyleBAtlas {
       const [width, height, bottom] = WORKSHOP_SIZES[type];
       return this.sprite("structure/" + type, width, height, bottom, a => paintWorkshop(a, type));
     }
-    const dimensions: Record<Exclude<StructureType, IllustratedBuilding>, [number, number]> = {
-      fence: [66, 57], gate: [66, 57], wild_tree: [166, 170],
+    const dimensions: Record<Exclude<StructureType, IllustratedBuilding | "wild_tree" | "lantern">, [number, number]> = {
+      fence: [66, 57], gate: [66, 57],
       rock: [71, 38], sprinkler: [52, 38], trough: [87, 44], scarecrow: [88, 87], tractor: [92, 56],
-      windmill: [112, 117], ladybug_box: [62, 58], owl_perch: [54, 90], lantern: [43, 54],
+      windmill: [112, 117], ladybug_box: [62, 58], owl_perch: [54, 90],
     };
     const [width, height] = dimensions[type];
-    return this.sprite("structure/" + type + "/" + damaged + "/" + lowFeed + "/" + (type === "wild_tree" ? season : ""),
-      width, height, 7, a => paintStructure(a, type, damaged, lowFeed, season));
+    return this.sprite(`structure/${type}/${damaged}/${lowFeed}`, width, height, 7, a => paintStructure(a, type, damaged, lowFeed));
   }
 
   ecologyProp(kind: "honey_drop" | "note" | "ember" | "frost" | "blanket" | "bonfire" | "floating_lantern") {
@@ -3826,12 +3982,33 @@ export class StyleBAtlas {
     }, false);
   }
 
-  workshopLights(type: Exclude<WorkshopArt, "smokehouse"> | "farm_stand") {
+  lanternLights(type: "lantern" | "warehouse") {
+    const [width, height, bottom] = type === "warehouse" ? WAREHOUSE_SIZE : LANTERN_SIZE;
+    return this.sprite("lights/" + type, width, height, bottom, ({ g, p, shape }) => {
+      const [x, y] = type === "warehouse" ? WAREHOUSE_LANTERN : [10, -20];
+      const warehouse = type === "warehouse";
+      g.translate(x, y);
+      const panes = warehouse
+        ? "M-2.7-3.8 H-.5 V-.4 H-2.4Z M.5-3.8 H2.7 L2.4-.4 H.5Z M-2.3 .5 H-.5 V2.7 H-1.8Z M.5 .5 H2.3 L1.8 2.7 H.5Z"
+        : "M-3.6-4.5 H-.5 V-.5 H-3.1Z M.5-4.5 H3.6 L3.1-.5 H.5Z M-3 .5 H-.5 V3.6 H-2.6Z M.5 .5 H3 L2.6 3.6 H.5Z";
+      shape(panes, p.cream, "#e5a252", -4.5, 4, 0);
+    }, false);
+  }
+
+  workshopLights(type: WorkshopArt | "farm_stand") {
     const [width, height, bottom] = WORKSHOP_SIZES[type];
     return this.sprite("lights/" + type, width, height, bottom, a => {
       if (type === "preserves_kitchen") paintWorkshopWindow(a, true);
       else if (type === "creamery") paintCreameryArch(a, true);
-      else hangingLantern(a, STAND_LANTERN, true);
+      else if (type === "smokehouse") {
+        // Ember light peeks between louvers and through the jamb of the closed cedar door.
+        a.line("M12-130 L27-127 M12-127 L28-124 M13-124 L28-121", a.p.wheat, 1.15, .69);
+        a.line("M.5-48 L.5-30 M.5-22 L.5-13 M-15-15 L.5-11", a.p.pathLight, 1.3, .9);
+      }
+      else {
+        hangingLantern(a, STAND_LANTERN, true);
+        a.line("M35-17 L51-27", a.p.wheat, 1.8, .37);
+      }
     }, false);
   }
 
@@ -3942,11 +4119,13 @@ export class StyleBAtlas {
   decoration(type: Decoration, variant = 0, season: Season = "spring") {
     const centered = type !== "wildflowers" && type !== "grass" && type !== "butterfly";
     const tiny = type === "bee" || type === "petal" || type === "autumn_leaf" || type === "snow";
-    const size = type === "windmill_sails" ? 122 : tiny ? 22 : type === "fog_haze" ? 86 : centered ? 64 : 38;
+    const size = type === "windmill_sails" ? 122 : type === "sprinkler_arm" ? 48
+      : tiny ? 22 : type === "fog_haze" ? 86 : centered ? 64 : 38;
     const height = type === "fog_haze" ? 38 : centered ? size : 32;
     const foliage = type === "wildflowers" || type === "grass";
+    const transparentPivot = !centered || tiny || type === "windmill_sails" || type === "sprinkler_arm";
     return this.sprite("decor/" + type + "/" + variant + "/" + (foliage ? season : ""), size, height,
-      centered ? height / 2 : 5, a => paintDecoration(a, type, variant, season), !centered || tiny || type === "windmill_sails");
+      centered ? height / 2 : 5, a => paintDecoration(a, type, variant, season), transparentPivot);
   }
 
   dispose() {

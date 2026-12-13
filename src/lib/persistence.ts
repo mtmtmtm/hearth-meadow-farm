@@ -1,6 +1,8 @@
 import type { FarmState, NeighborFarmSummary } from "./types";
 
 const STORAGE_KEY = "hearth_meadow_farm_v1";
+const CLOUD_PUSHED_AT_KEY = "hearth_meadow_cloud_pushed_at";
+const CLOUD_OWNER_KEY = "hearth_meadow_cloud_owner";
 
 export function saveFarmToLocal(state: FarmState): void {
   if (typeof window === "undefined") return;
@@ -31,14 +33,47 @@ export function clearLocalFarm(): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(CLOUD_PUSHED_AT_KEY);
+    window.localStorage.removeItem(CLOUD_OWNER_KEY);
   } catch {
     // Ignore
   }
 }
 
+/** Last successful cloud upload time on this browser (not the live sim clock). */
+export function getLocalCloudPushedAt(): number {
+  if (typeof window === "undefined") return 0;
+  try {
+    const raw = window.localStorage.getItem(CLOUD_PUSHED_AT_KEY);
+    const value = raw ? Number(raw) : 0;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function markLocalCloudPushed(userId: string, pushedAt = Date.now()): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CLOUD_PUSHED_AT_KEY, String(pushedAt));
+    window.localStorage.setItem(CLOUD_OWNER_KEY, userId);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getLocalCloudOwnerId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(CLOUD_OWNER_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchNeighborDirectory(): Promise<NeighborFarmSummary[]> {
   try {
-    const res = await fetch("/api/farms", { cache: "no-store" });
+    const res = await fetch("/api/farms", { cache: "no-store", credentials: "same-origin" });
     if (!res.ok) return [];
     const data = (await res.json()) as { farms?: NeighborFarmSummary[] };
     return Array.isArray(data.farms) ? data.farms : [];
@@ -144,7 +179,8 @@ export async function fetchCloudFarm(): Promise<{
 }
 
 export async function pushCloudFarm(
-  state: FarmState
+  state: FarmState,
+  options?: { ownerUserId?: string }
 ): Promise<{ ok: boolean; id?: string; updatedAt?: number; ownerName?: string; error?: string }> {
   try {
     const res = await fetch("/api/farms/cloud", {
@@ -165,6 +201,9 @@ export async function pushCloudFarm(
     }
     if (!res.ok) {
       return { ok: false, error: data.error ?? "Could not save cloud farm." };
+    }
+    if (options?.ownerUserId) {
+      markLocalCloudPushed(options.ownerUserId, typeof data.updatedAt === "number" ? data.updatedAt : Date.now());
     }
     return {
       ok: true,

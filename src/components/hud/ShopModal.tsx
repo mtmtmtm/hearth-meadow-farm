@@ -3,12 +3,15 @@
 import {
   ANIMAL_CATALOG,
   ANIMAL_SPECIES_LIST,
+  animalProducesMilk,
   BABY_LABELS,
   COMPANION_CATALOG,
   COMPANION_SPECIES_LIST,
   CROP_CATALOG,
   CROP_IDS,
   FARMER_ROSTER,
+  FARMER_PAY_PERIOD_MS,
+  farmerWageCoins,
   FEED_BUNDLE_COST,
   FEED_BUNDLE_SIZE,
   FISH_CATALOG,
@@ -24,7 +27,9 @@ import {
 } from "@/lib/catalog";
 import {
   WORLD_SIZE,
+  type AnimalSex,
   type AnimalSpecies,
+  type FarmerAgent,
   type CompanionSpecies,
   type CropId,
   type FarmState,
@@ -36,7 +41,8 @@ import {
 } from "@/lib/types";
 import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPreviews";
 import { eventSellMultiplier } from "@/sim/events";
-import { unitPrice } from "@/sim/progression";
+import { farmerWageBreakdown, HARVEST_RUSH_WAGE_MULT, unitPrice } from "@/sim/progression";
+import { currentSeason } from "@/sim/weather";
 import {
   Check,
   Coins,
@@ -51,7 +57,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 export type ShopTab = "market" | "seeds" | "animals" | "buildings" | "machinery" | "expand" | "farmers";
 
@@ -59,7 +65,7 @@ const TABS: Array<{ id: ShopTab; label: string; short: string; icon: LucideIcon 
   { id: "market", label: "Market / Sell", short: "Market", icon: Store },
   { id: "seeds", label: "Seeds", short: "Seeds", icon: Sprout },
   { id: "animals", label: "Animals", short: "Animals", icon: PawPrint },
-  { id: "machinery", label: "Tractor Gear", short: "Tractor", icon: Tractor },
+  { id: "machinery", label: "Tractor Gear", short: "Tractor Gear", icon: Tractor },
   { id: "expand", label: "Expand Farm", short: "Expand", icon: MapIcon },
   { id: "farmers", label: "Farmhands", short: "Farmhands", icon: Users },
 ];
@@ -77,12 +83,54 @@ export interface ShopModalProps {
 }
 
 /** Shared Style B tactile button base. */
-const btn =
-  "ink-btn touch-target inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] tabular-nums disabled:cursor-not-allowed disabled:opacity-40";
-const btnWheat = `${btn} bg-[var(--wheat)]`;
-const btnForest = `${btn} bg-[var(--forest)] text-[var(--cream)]`;
+const btnBase =
+  "ink-btn touch-target inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold tabular-nums disabled:cursor-not-allowed disabled:opacity-40";
+const btn = `${btnBase} bg-[var(--cream)] text-[var(--ink)]`;
+const btnWheat = `${btnBase} bg-[var(--wheat)] text-[var(--ink)]`;
+const btnForest = `${btnBase} bg-[var(--forest)] text-[var(--cream)]`;
 
 const tag = "inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none";
+
+/** Old saves omit sex; an odd scaled variant seed reads as male. */
+function animalSex(animal: { sex?: AnimalSex; variantSeed: number }): AnimalSex {
+  if (animal.sex === "male" || animal.sex === "female") return animal.sex;
+  const scaled = Math.abs(Math.trunc(animal.variantSeed * 1_000_000));
+  return scaled % 2 === 1 ? "male" : "female";
+}
+
+function milkBlockedReason(species: AnimalSpecies, sex: AnimalSex): string | null {
+  if (sex !== "male" || !animalProducesMilk(species)) return null;
+  if (species === "cow") return "Bulls don't give milk.";
+  if (species === "goat") return "Bucks don't give milk.";
+  return "Males of this herd don't give milk.";
+}
+
+function formatPayRemain(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes <= 0) return `${seconds}s`;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+}
+
+function crewPayLine(state: FarmState, farmer: FarmerAgent, now = Date.now()): { line: string; warning: boolean } {
+  const { wage, reasons } = farmerWageBreakdown(state, farmer);
+  if (wage <= 0) return { line: "No wage — your own hand on the meadow", warning: false };
+  const stress = reasons.length > 0 ? ` · ${reasons.join(" · ")}` : "";
+  const missed = Math.max(0, Math.floor(farmer.missedPaydays ?? 0));
+  const next = farmer.nextPaydayAt;
+  const due = typeof next === "number" && next <= now;
+  const wait = typeof next === "number" && next > now ? formatPayRemain(next - now) : null;
+  if (missed > 0) {
+    const times = missed === 1 ? "1 payday" : `${missed} paydays`;
+    const when = wait ? ` · next try in ${wait}` : due ? " · payday is due" : "";
+    return { line: `Unpaid — missed ${times} · ${wage}c still due${when}${stress}`, warning: true };
+  }
+  if (due) return { line: `Payday due · ${wage}c${stress}`, warning: true };
+  if (wait) return { line: `Next payday in ${wait} · ${wage}c${stress}`, warning: false };
+  const every = Math.round(FARMER_PAY_PERIOD_MS / 60_000);
+  return { line: `Wage ${wage}c · payday every ${every} min${stress}`, warning: false };
+}
 
 function formatGrow(seconds: number): string {
   if (seconds < 90) return `${Math.round(seconds)}s`;
@@ -90,6 +138,12 @@ function formatGrow(seconds: number): string {
   if (minutes < 90) return `${minutes} min`;
   const hours = Math.round((minutes / 60) * 10) / 10;
   return `${hours} hr`;
+}
+
+function coinShortfall(coins: number, cost: number, option?: string): string | undefined {
+  if (coins >= cost) return;
+  const amount = (cost - coins).toLocaleString();
+  return option ? `${option} needs ${amount} more coins.` : `Need ${amount} more coins.`;
 }
 
 /** Same coin quote the warehouse uses: demand, Blue Ribbon, festival, and quality. */
@@ -127,7 +181,7 @@ function shopPreviewCacheKey(preview: ShopPreviewKey): string {
   }
 }
 
-function ItemPicture({ preview, alt, size = 44 }: { preview: ShopPreviewKey; alt: string; size?: number }) {
+function ItemPicture({ preview, alt, size = 36 }: { preview: ShopPreviewKey; alt: string; size?: number }) {
   const cacheKey = shopPreviewCacheKey(preview);
   const resolved = useMemo(() => getStyleBPreviewUrl(preview), [cacheKey]); // cacheKey encodes preview
   const [url, setUrl] = useState<string | null>(null);
@@ -195,6 +249,7 @@ function ShopCard({
   description,
   pills,
   actions,
+  disabledReason,
   accent,
   as: Tag = "li",
 }: {
@@ -204,28 +259,30 @@ function ShopCard({
   description?: ReactNode;
   pills?: ReactNode;
   actions?: ReactNode;
+  disabledReason?: string;
   accent?: string;
   as?: "li" | "article" | "div";
 }) {
   return (
     <Tag
-      className="ink-card animate-pop-in flex flex-col gap-2 rounded-2xl p-3"
+      className="ink-card animate-pop-in flex min-w-0 flex-col gap-1.5 rounded-2xl p-2.5 sm:gap-2 sm:p-3"
       style={accent ? { boxShadow: `inset 4px 0 0 ${accent}, inset 0 1px 0 rgba(255,255,255,0.72), 0 2px 0 rgba(73,51,43,0.14)` } : undefined}
     >
-      <div className="flex items-start gap-2.5">
+      <div className="flex items-start gap-2">
         {picture}
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-1.5 text-sm font-semibold leading-tight">
             <span>{title}</span>
             {badges}
           </p>
-          {description && <div className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">{description}</div>}
+          {description && <div className="pt-0.5 text-xs leading-snug text-[var(--ink-soft)]">{description}</div>}
         </div>
       </div>
       {(pills || actions) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1">{pills}</div>
-          {actions && <div className="ml-auto flex flex-wrap items-center gap-1.5">{actions}</div>}
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+          {pills && <div className="flex min-w-0 flex-wrap items-center gap-1">{pills}</div>}
+          {actions && <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">{actions}</div>}
+          {disabledReason && <p className="w-full text-right text-xs text-[var(--ink-soft)]">{disabledReason}</p>}
         </div>
       )}
     </Tag>
@@ -250,7 +307,7 @@ function Notice({ children }: { children: ReactNode }) {
   );
 }
 
-const grid = "grid grid-cols-1 gap-2.5 sm:grid-cols-2";
+const grid = "grid grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-2.5";
 
 export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopModalProps) {
   const requested: ShopTab = initialTab === "buildings" ? "machinery" : (initialTab ?? "market");
@@ -261,6 +318,9 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
     setTab(requested);
   }
   const titleId = useId();
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const dragStartY = useRef<number | null>(null);
+  const panelId = `${titleId}-panel`;
 
   useEffect(() => {
     if (!open) return;
@@ -291,33 +351,52 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
   const festival = festivalMult > 1;
   const sellAllTotal = harvestRows.reduce((sum, id) => sum + stockQuote(state, id, festivalMult), 0);
 
-  const badgeFor = (id: ShopTab): string | null => {
-    if (id === "market") return stockCount > 0 ? stockCount.toLocaleString() : null;
-    if (id === "farmers") return `${state.farmers.length}/${MAX_FARMERS}`;
-    return null;
-  };
-
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-40 flex items-end justify-center bg-[rgba(73,51,43,0.32)] p-0 sm:items-center sm:p-4"
+      className="pointer-events-auto fixed inset-0 z-40 flex items-end justify-center bg-[var(--ink)]/35 px-[max(var(--safe-left),var(--safe-right))] sm:items-center sm:px-[max(1rem,var(--safe-left),var(--safe-right))] sm:py-4"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
+        ref={sheetRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <div className="flex justify-center pt-2 sm:hidden" aria-hidden>
-          <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
+        <div className="flex shrink-0 justify-center sm:hidden" aria-hidden>
+          <span
+            className="flex h-5 w-20 touch-none items-center justify-center"
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return;
+              dragStartY.current = event.clientY;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId) || dragStartY.current === null) return;
+              const offset = Math.max(0, event.clientY - dragStartY.current);
+              sheetRef.current?.style.setProperty("translate", `0 ${offset}px`);
+            }}
+            onPointerUp={(event) => {
+              if (!event.isPrimary || dragStartY.current === null) return;
+              if (event.clientY - dragStartY.current >= 56) {
+                dragStartY.current = null;
+                onClose();
+              }
+            }}
+            onLostPointerCapture={() => {
+              dragStartY.current = null;
+              sheetRef.current?.style.removeProperty("translate");
+            }}
+          >
+            <span className="h-1 w-10 rounded-full bg-[var(--ink)]/30" />
+          </span>
         </div>
 
-        <header className="flex items-start justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
+        <header className="flex shrink-0 items-start justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
           <div className="min-w-0">
-            <p className="text-[10px] uppercase tracking-[0.18em] text-[var(--ink-muted)]">Village market</p>
             <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
               Market &amp; Farm Supply
             </h2>
@@ -330,84 +409,83 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
               {festival && (
                 <span className="ink-pill inline-flex items-center gap-1 rounded-full bg-[var(--terracotta)] px-2.5 py-0.5 text-xs font-semibold text-[var(--cream)]">
                   <PartyPopper className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
-                  Festival +35%
+                  Festival sales +35%
                 </span>
               )}
             </div>
           </div>
           <button
             type="button"
-            className="ink-btn touch-target flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
+            className="ink-btn touch-target flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
             onClick={onClose}
             aria-label="Close shop"
           >
-            <X className="h-4.5 w-4.5" strokeWidth={2.5} />
+            <X className="size-[18px]" strokeWidth={2.5} aria-hidden />
           </button>
         </header>
 
         <nav
-          className="no-scrollbar flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--ink)]/15 px-4 pb-2.5 pt-1 sm:px-5"
+          className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-[var(--ink)]/20 px-4 pb-3 pt-1 sm:grid-cols-6 sm:px-5"
           role="tablist"
           aria-label="Shop sections"
+          onKeyDown={(event) => {
+            const index = TABS.findIndex((item) => item.id === tab);
+            let next: number;
+            switch (event.key) {
+              case "ArrowLeft": next = (index + TABS.length - 1) % TABS.length; break;
+              case "ArrowRight": next = (index + 1) % TABS.length; break;
+              case "Home": next = 0; break;
+              case "End": next = TABS.length - 1; break;
+              default: return;
+            }
+            event.preventDefault();
+            setTab(TABS[next].id);
+            event.currentTarget.querySelectorAll("button")[next]?.focus();
+          }}
         >
           {TABS.map((item) => {
             const active = tab === item.id;
             const Icon = item.icon;
-            const badge = badgeFor(item.id);
             return (
               <button
                 key={item.id}
                 type="button"
                 role="tab"
+                id={`${titleId}-${item.id}`}
                 aria-selected={active}
+                aria-controls={panelId}
+                tabIndex={active ? 0 : -1}
                 title={item.label}
-                className={`ink-btn touch-target inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${
+                className={`ink-btn touch-target flex min-h-11 min-w-0 items-center justify-center gap-1 rounded-xl px-1 py-1.5 text-xs font-semibold leading-tight ${
                   active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => setTab(item.id)}
               >
-                <Icon className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
-                <span className="sm:hidden">{item.short}</span>
-                <span className="hidden sm:inline">{item.label}</span>
-                {badge && (
-                  <span
-                    className={`rounded-full px-1.5 text-[10px] leading-4 tabular-nums ${
-                      active ? "bg-[var(--cream)]/25 text-[var(--cream)]" : "bg-[var(--wheat-soft)] text-[var(--ink)]"
-                    }`}
-                  >
-                    {badge}
-                  </span>
-                )}
+                <Icon className="size-3.5 shrink-0" strokeWidth={2.25} aria-hidden />
+                <span>{item.short}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
+        <div
+          key={tab}
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={`${titleId}-${tab}`}
+          tabIndex={0}
+          className={`cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 pt-3 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--forest)] sm:px-5 sm:pb-5 ${
+            tab === "market" ? "pb-4" : "pb-[max(1rem,var(--safe-bottom))]"
+          }`}
+        >
           {tab === "market" && (
             <div className="flex flex-col gap-3">
-              <section className="ink-card flex flex-col gap-3 rounded-2xl bg-[var(--wheat-soft)]/70! p-3 sm:flex-row sm:items-center">
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <ItemPicture preview={{ kind: "harvest", id: state.market.featuredItem }} alt={featured.name} size={40} />
-                  <div className="min-w-0 text-sm leading-snug">
-                    <p className="text-[10px] uppercase tracking-[0.16em] text-[var(--ink-muted)]">Today&apos;s favorite</p>
-                    <p>
-                      The market is sweet on <strong>{featured.name}</strong>{" "}
-                      <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>
-                    </p>
-                  </div>
+              <section className="ink-card flex items-center gap-2.5 rounded-2xl bg-[var(--wheat-soft)]/70! p-2.5 sm:p-3">
+                <ItemPicture preview={{ kind: "harvest", id: state.market.featuredItem }} alt="" />
+                <div className="min-w-0">
+                  <h3 className="font-serif-cozy text-base leading-tight">Today&apos;s favorite</h3>
+                  <p className="text-xs text-[var(--ink-soft)]">{featured.name} sells for 1.35×</p>
                 </div>
-                <button
-                  type="button"
-                  className="ink-btn touch-target inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--wheat)] px-4 py-2.5 text-sm font-bold tabular-nums disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
-                  disabled={harvestRows.length === 0}
-                  onClick={() => onAction({ type: "sell_all_harvest" })}
-                >
-                  <Coins className="h-4 w-4" strokeWidth={2.25} aria-hidden />
-                  Sell All
-                  {sellAllTotal > 0 ? ` · ${sellAllTotal.toLocaleString()}c` : ""}
-                  {festival && sellAllTotal > 0 ? " · +35%" : ""}
-                </button>
               </section>
 
               <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
@@ -415,28 +493,34 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
               <SellGroup title="Pond fish" rows={fishRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               <SellGroup title="Artisan goods" rows={artisanRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               {harvestRows.length === 0 && (
-                <Notice>The larder is empty. Ripen a crop or collect from the herd.</Notice>
+                <Notice>Nothing to sell yet. Harvest one ripe bed and it shows up in this list.</Notice>
               )}
 
               <SectionHeading>Raised livestock</SectionHeading>
-              {state.animals.length === 0 && <p className="text-sm text-[var(--ink-soft)]">No animals in the meadow yet.</p>}
+              {state.animals.length === 0 && (
+                <Notice>No livestock yet. Open the Animals tab and bring home one hen.</Notice>
+              )}
               <ul className={grid}>
                 {state.animals.map((animal) => {
                   const def = ANIMAL_CATALOG[animal.species];
                   const kind = animal.isBaby ? `Baby ${BABY_LABELS[animal.species]}` : def.name;
+                  const sex = animalSex(animal);
+                  const milkBlock = milkBlockedReason(animal.species, sex);
                   return (
                     <ShopCard
                       key={animal.id}
                       picture={<ItemPicture preview={{ kind: "animal", species: animal.species }} alt={animal.name} />}
                       title={animal.name}
-                      description={kind}
+                      description={`${kind} · ${sex === "female" ? "Female" : "Male"}`}
                       pills={
                         <>
                           <StatPill>
                             <Coins className="h-3 w-3" strokeWidth={2.25} aria-hidden />
                             {def.sellPrice}c
                           </StatPill>
-                          {animal.isBaby ? (
+                          {milkBlock ? (
+                            <StatPill>{milkBlock}</StatPill>
+                          ) : animal.isBaby ? (
                             <StatPill>still growing</StatPill>
                           ) : animal.productReady && def.productName ? (
                             <StatPill tone="jade">{def.productName} ready</StatPill>
@@ -468,6 +552,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                     title={crop.name}
                     badges={crop.regrows ? <span className={`${tag} bg-[var(--jade)] text-[var(--ink)]`}>Regrows</span> : null}
                     description={`Grows in ${formatGrow(crop.growSeconds)}`}
+                    disabledReason={coinShortfall(coins, crop.seedCost) ?? coinShortfall(coins, crop.seedCost * 5, "Buy ×5")}
                     pills={
                       <>
                         <PricePill cost={crop.seedCost} coins={coins} />
@@ -502,11 +587,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
 
           {tab === "animals" && (
             <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <Notice>Build a closed fence pen before the herd arrives. An open gap and they will wander off.</Notice>
-                <Notice>Keep 2+ happy adults of the same species in a closed pen—they can give birth to baby animals!</Notice>
-                <Notice>Pigs root black truffles, goats fill the creamery, geese lay large eggs, and a happy horse quickens the crew.</Notice>
-              </div>
+              <Notice>Build a closed pen before buying livestock. Two happy adults of the same species can raise babies.</Notice>
               <ul className={grid}>
                 {ANIMAL_SPECIES_LIST.map((species: AnimalSpecies) => {
                   const animal = ANIMAL_CATALOG[species];
@@ -516,6 +597,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       picture={<ItemPicture preview={{ kind: "animal", species }} alt={animal.name} />}
                       title={animal.name}
                       description={animal.description}
+                      disabledReason={coinShortfall(coins, animal.buyPrice)}
                       pills={
                         <>
                           <PricePill cost={animal.buyPrice} coins={coins} />
@@ -559,6 +641,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       picture={<ItemPicture preview={{ kind: "companion", species }} alt={companion.name} />}
                       title={companion.name}
                       description={companion.description}
+                      disabledReason={full ? "Adoption limit reached." : coinShortfall(coins, companion.adoptCost)}
                       pills={
                         <>
                           <PricePill cost={companion.adoptCost} coins={coins} />
@@ -574,7 +657,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                           disabled={full || coins < companion.adoptCost}
                           onClick={() => onAction({ type: "adopt_companion", species })}
                         >
-                          {full ? "Family full" : "Adopt"}
+                          Adopt
                         </button>
                       }
                     />
@@ -596,6 +679,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       picture={<ItemPicture preview={{ kind: "fish", species }} alt={fish.name} />}
                       title={fish.name}
                       description={`Grows in ${formatGrow(fish.growSeconds)} · sells ${fish.sellPrice}c`}
+                      disabledReason={coinShortfall(coins, fish.fryCost) ?? coinShortfall(coins, fish.fryCost * 3, "Buy ×3")}
                       pills={
                         <>
                           <PricePill cost={fish.fryCost} coins={coins} />
@@ -634,6 +718,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                 title="Feed sacks"
                 badges={<StatPill tone="jade">{feedOnHand} in Warehouse</StatPill>}
                 description="Farmers haul sacks to troughs, hungry animals, and pond fish."
+                disabledReason={coinShortfall(coins, FEED_BUNDLE_COST) ?? coinShortfall(coins, feedPackCost, `The ${feedPackSize}-feed pack`)}
                 actions={
                   <>
                     <button
@@ -669,7 +754,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       <ItemPicture preview={{ kind: "harvest", id: cropId }} alt="" size={22} />
                       <span className="min-w-0 flex-1">
                         Craft 3 Feed from 1 {CROP_CATALOG[cropId].name}
-                        {owned > 0 ? <span className="font-normal text-[var(--ink-soft)]"> · {owned} owned</span> : ""}
+                        <span className="font-normal text-[var(--ink-soft)]"> · {owned} in Warehouse</span>
                       </span>
                     </button>
                   );
@@ -708,6 +793,7 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                     }
                     title={parcel.name}
                     description={parcel.description}
+                    disabledReason={unlocked ? undefined : coinShortfall(coins, parcel.cost)}
                     pills={
                       <>
                         {!unlocked && <PricePill cost={parcel.cost} coins={coins} />}
@@ -741,18 +827,30 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
             <div className="flex flex-col gap-3">
               <SectionHeading hint={`${state.farmers.length} of ${MAX_FARMERS} farmhands on the crew`}>Your crew</SectionHeading>
               {state.farmers.length === 0 ? (
-                <p className="text-sm text-[var(--ink-soft)]">The meadow is waiting for its first farmhand.</p>
+                <Notice>No one else is on the crew yet. Hire the hand below and they&apos;ll take the next chore.</Notice>
               ) : (
                 <ul className={grid}>
-                  {state.farmers.map((farmer) => (
-                    <ShopCard
-                      key={farmer.id}
-                      accent={farmer.accentColor}
-                      picture={<ItemPicture preview={{ kind: "farmer", accentColor: farmer.accentColor }} alt={farmer.name} size={40} />}
-                      title={farmer.name}
-                      description={farmer.status?.trim() || "Tending the farm"}
-                    />
-                  ))}
+                  {state.farmers.map((farmer) => {
+                    const pay = crewPayLine(state, farmer);
+                    return (
+                      <ShopCard
+                        key={farmer.id}
+                        accent={farmer.accentColor}
+                        picture={<ItemPicture preview={{ kind: "farmer", accentColor: farmer.accentColor }} alt={farmer.name} size={40} />}
+                        title={farmer.name}
+                        description={farmer.status?.trim() || "Tending the farm"}
+                        pills={
+                          <span
+                            className={`text-[11px] leading-snug ${
+                              pay.warning ? "font-semibold text-[var(--terracotta)]" : "text-[var(--ink-soft)]"
+                            }`}
+                          >
+                            {pay.line}
+                          </span>
+                        }
+                      />
+                    );
+                  })}
                 </ul>
               )}
 
@@ -772,7 +870,23 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
                       picture={<ItemPicture preview={{ kind: "farmer", accentColor: nextFarmer.accentColor }} alt={nextFarmer.name} />}
                       title={nextFarmer.name}
                       description={nextFarmer.bio}
-                      pills={hireCost === 0 ? <StatPill tone="jade">Ready to start</StatPill> : <PricePill cost={hireCost} coins={coins} />}
+                      disabledReason={coinShortfall(coins, hireCost)}
+                      pills={
+                        <>
+                          {hireCost === 0 ? <StatPill tone="jade">Ready to start</StatPill> : <PricePill cost={hireCost} coins={coins} />}
+                          <StatPill>
+                            {(() => {
+                              const base = farmerWageCoins(state.farmers.length);
+                              if (base <= 0) return "No wage";
+                              const autumn = currentSeason(state) === "autumn";
+                              const wage = autumn ? Math.round(base * HARVEST_RUSH_WAGE_MULT) : base;
+                              return autumn
+                                ? `Wage ${wage}c · Harvest rush +${Math.round((HARVEST_RUSH_WAGE_MULT - 1) * 100)}%`
+                                : `Wage ${wage}c each payday`;
+                            })()}
+                          </StatPill>
+                        </>
+                      }
                       actions={
                         <button
                           type="button"
@@ -790,6 +904,22 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
             </div>
           )}
         </div>
+        {tab === "market" && (
+          <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--ink)]/20 bg-[var(--parchment)] px-4 pb-[max(0.75rem,var(--safe-bottom))] pt-2.5 sm:px-5 sm:pb-3">
+            <p className="min-w-0 text-xs leading-snug text-[var(--ink-soft)]">
+              {stockCount > 0 ? `Warehouse stock · ${stockCount.toLocaleString()}` : "Warehouse is empty. Harvest a bed, then sell it here."}
+            </p>
+            <button
+              type="button"
+              className={`${btnWheat} shrink-0 px-4 text-sm font-bold`}
+              disabled={stockCount === 0}
+              onClick={() => onAction({ type: "sell_all_harvest" })}
+            >
+              <Coins className="size-4 shrink-0" strokeWidth={2.25} aria-hidden />
+              Sell all{sellAllTotal > 0 ? ` · ${sellAllTotal.toLocaleString()}c` : ""}
+            </button>
+          </footer>
+        )}
       </div>
     </div>
   );
@@ -820,7 +950,8 @@ function HitchRack({
                 </span>
               }
               description={item.description}
-              pills={<PricePill cost={item.cost} coins={state.coins} />}
+              pills={owned ? undefined : <PricePill cost={item.cost} coins={state.coins} />}
+              disabledReason={owned ? undefined : coinShortfall(state.coins, item.cost)}
               actions={
                 owned ? (
                   <StatPill tone="forest">

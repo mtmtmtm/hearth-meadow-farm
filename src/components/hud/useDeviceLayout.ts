@@ -51,12 +51,19 @@ export function useDeviceLayout(): DeviceLayout {
     update();
     window.addEventListener("resize", update, { passive: true });
     window.addEventListener("orientationchange", update, { passive: true });
-    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
-    mq?.addEventListener?.("change", update);
+    const queries =
+      typeof window.matchMedia === "function"
+        ? [
+            window.matchMedia("(pointer: coarse)"),
+            window.matchMedia("(hover: none)"),
+            window.matchMedia("(max-height: 479px) and (orientation: landscape)"),
+          ]
+        : [];
+    for (const mq of queries) mq.addEventListener?.("change", update);
     return () => {
       window.removeEventListener("resize", update);
       window.removeEventListener("orientationchange", update);
-      mq?.removeEventListener?.("change", update);
+      for (const mq of queries) mq.removeEventListener?.("change", update);
     };
   }, []);
 

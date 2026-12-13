@@ -1,8 +1,12 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Droplets, Fence, Layers, Locate, Minus, Mountain, Plus, Sprout, X } from "lucide-react";
+import { CableCar, Droplets, Fence, Layers, Locate, Minus, Mountain, Plus, Sprout, X } from "lucide-react";
+import { LogisticsBoard } from "./BasketLines";
+import { PenBoard } from "./PenHealth";
+import { penReports } from "@/sim/animals";
 import type {
+  ActivityToast,
   CropId,
   FarmState,
   FishSpecies,
@@ -18,9 +22,9 @@ import { InspectorPanel } from "@/components/hud/InspectorPanel";
 import { JournalModal } from "@/components/hud/JournalModal";
 import { NeighborsModal } from "@/components/hud/NeighborsModal";
 import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
-import { TopBar } from "@/components/hud/TopBar";
+import { readNextBeat, TopBar } from "@/components/hud/TopBar";
 import { WelcomeBackModal } from "@/components/hud/WelcomeBackModal";
-import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
+import { useDeviceLayout, type DeviceLayout } from "@/components/hud/useDeviceLayout";
 
 export interface FarmHUDProps {
   state: FarmState;
@@ -61,6 +65,140 @@ export interface FarmHUDProps {
   onSelectTarget?: (target: SelectedTarget | null) => void;
   carryingAnimalId?: string | null;
   onSetCarryingAnimal?: (animalId: string | null) => void;
+}
+
+/** Extra top-bar row that notices must clear (mirrors TopBar's status strip). */
+function topStatusRow(state: FarmState, isVisiting: boolean, mobile: boolean): boolean {
+  const now = Date.now();
+  if (isVisiting) return true;
+  if (state.activeEvent && now < state.activeEvent.endsAt) return true;
+  if (!mobile) return false;
+  if (readNextBeat(state, now)) return true;
+  if (state.countyFair?.fairWeekActive) return true;
+  const enclosure = state.enclosure;
+  if (enclosure.escapedAnimalIds.length > 0 || enclosure.openGaps.length > 0 || enclosure.damagedFences.length > 0) {
+    return true;
+  }
+  const transit = state.transit?.activeOrder;
+  return Boolean(transit && !transit.fulfilled && transit.departsAt > now);
+}
+
+function noticeOffsetRem(layout: DeviceLayout, statusRow: boolean): number {
+  const base = layout.isShortLandscape ? 3.2 : layout.isMobile ? 3.95 : 4.25;
+  return base + (statusRow ? (layout.isShortLandscape ? 1.9 : 2.25) : 0);
+}
+
+function namedCart(text: string): string | undefined {
+  return text.match(/^(.+?)'s cart/)?.[1];
+}
+
+/** Calm, slightly juicier faces for thrills, recoveries, and the merchant's walk. Other toasts stay as the sim wrote them. */
+function presentToast(event: ActivityToast): { kicker: string | null; text: string } {
+  const { id, text } = event;
+  if (id.startsWith("merchant-arrive-")) {
+    const name = namedCart(text);
+    return {
+      kicker: "Cart",
+      text: name
+        ? `${name}'s cart rolled up to the gate. Trade while the awning is up.`
+        : "A cart rolled up to the gate. Trade while the awning is up.",
+    };
+  }
+  if (id.startsWith("merchant-leave-")) {
+    const name = namedCart(text);
+    return {
+      kicker: "Cart",
+      text: name ? `${name}'s cart is walking out along the lane.` : "The cart is walking out along the lane.",
+    };
+  }
+  if (id.startsWith("merchant-trade-")) {
+    return { kicker: "Trade", text: text.replace(" traded with ", " shook hands with ").replace(/!$/, ".") };
+  }
+  if (id.startsWith("pest-raid-")) {
+    if (event.tone === "success") {
+      return { kicker: "All clear", text: "A pest raid buzzed by — your guards turned it away." };
+    }
+    return { kicker: "Thrill", text };
+  }
+  if (id.startsWith("crow-flock-")) {
+    if (event.tone === "success") {
+      return { kicker: "All clear", text: "A crow flock circled, but the guards kept them off the beds." };
+    }
+    return { kicker: "Thrill", text };
+  }
+  if (id.startsWith("fox-herd-") || id.startsWith("fox-fence-")) {
+    return { kicker: "Thrill", text };
+  }
+  if (id.startsWith("payday-recover-")) {
+    return { kicker: "Crew", text };
+  }
+  if (id.startsWith("neglect-hungry-")) {
+    return { kicker: "Care", text };
+  }
+  if (id.startsWith("parched-")) {
+    return { kicker: "Care", text };
+  }
+  if (id.startsWith("crowd-death-")) {
+    return { kicker: "Crowded", text };
+  }
+  if (id.startsWith("worldevent-")) {
+    if (text.startsWith("Sudden Pest Raid")) {
+      return { kicker: "Thrill", text: "A pest raid is on the beds. Tend them and it passes." };
+    }
+    if (text.startsWith("Fox at the Fence")) {
+      return { kicker: "Thrill", text: "A fox is at the fence. The herd stays jumpy until the scare passes." };
+    }
+    if (text.startsWith("Crow Flock")) {
+      return { kicker: "Thrill", text: "A crow flock is overhead. Shoo the grain and the orchard." };
+    }
+  }
+  if (id.startsWith("honk-")) {
+    const name = text.match(/^(.+?) honked/)?.[1];
+    return { kicker: "All clear", text: name ? `${name} honked the crows off. The beds are quiet.` : "The crows are off the beds." };
+  }
+  if (id.startsWith("companionpest-")) {
+    return { kicker: "All clear", text: text.replace(/! Woof!$/, ".").replace(/!$/, ".") };
+  }
+  if (id.startsWith("peck-")) {
+    return { kicker: "All clear", text: text.replace(" — tasty garden patrol!", ". The bed is clear.") };
+  }
+  if (id.startsWith("hedgehog-snack-")) {
+    return { kicker: "All clear", text: "A hedgehog snuffled up a slug. The garden is a little safer." };
+  }
+  if (id.startsWith("douse-")) return { kicker: "All clear", text };
+  if (id.startsWith("fire-out-")) return { kicker: "All clear", text: "The ember is out. The grass is quiet again." };
+  if (id.startsWith("fire-rain-")) return { kicker: "All clear", text: "Rain settled the meadow embers." };
+  if (id.startsWith("silt-")) return { kicker: "All clear", text: "The flood slipped away and left rich silt on the low ground." };
+  if (id.startsWith("goat-tidy-")) {
+    const name = text.match(/^(.+?) nibbled/)?.[1];
+    return { kicker: "All clear", text: name ? `${name} nibbled the hedgerow tidy again.` : "The hedgerow is tidy again." };
+  }
+  return { kicker: null, text };
+}
+
+/** Calm entrance for every toast. Stress kickers also breathe; reduced motion strips both. */
+function toastKickerClass(kicker: string): string {
+  const tone =
+    kicker === "Thrill"
+      ? "toast-kicker-thrill"
+      : kicker === "Care"
+        ? "toast-kicker-care"
+        : kicker === "Crowded"
+          ? "toast-kicker-crowded"
+          : kicker === "Crew"
+            ? "toast-kicker-crew"
+            : "toast-kicker-quiet";
+  const pulse = kicker === "Thrill" || kicker === "Care" || kicker === "Crowded" || kicker === "Crew" ? " toast-kicker-pulse" : "";
+  return `toast-kicker ${tone}${pulse}`;
+}
+
+function isGenericThrillToast(event: ActivityToast): boolean {
+  if (!event.id.startsWith("worldevent-")) return false;
+  return (
+    event.text.startsWith("Sudden Pest Raid") ||
+    event.text.startsWith("Fox at the Fence") ||
+    event.text.startsWith("Crow Flock")
+  );
 }
 
 export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
@@ -115,6 +253,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
+  const [coffeeEnabled, setCoffeeEnabled] = useState(false);
+  const [coffeeNotice, setCoffeeNotice] = useState<string | null>(null);
 
   // Return from Google OAuth with ?neighbors=1 and reopen the visit sheet.
   useEffect(() => {
@@ -126,6 +266,43 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", next);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/coffee/status")
+      .then((res) => res.json())
+      .then((data: { configured?: boolean }) => {
+        if (!cancelled) setCoffeeEnabled(Boolean(data.configured));
+      })
+      .catch(() => {
+        if (!cancelled) setCoffeeEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Stripe Checkout return: thank-you / cancel banners.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const coffee = params.get("coffee");
+    if (coffee !== "thanks" && coffee !== "cancel") return;
+    setCoffeeNotice(
+      coffee === "thanks"
+        ? "Thank you for the coffee — the meadow appreciates you."
+        : "Coffee checkout cancelled. The kettle stays warm."
+    );
+    params.delete("coffee");
+    const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", next);
+  }, []);
+
+  useEffect(() => {
+    if (!coffeeNotice) return;
+    const timer = window.setTimeout(() => setCoffeeNotice(null), 5500);
+    return () => window.clearTimeout(timer);
+  }, [coffeeNotice]);
 
   const modalOpen = shopOpen || neighborsOpen || noteOpen || journalOpen || welcomeBack !== null;
 
@@ -145,6 +322,10 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (lensMenuOpen) {
+        setLensMenuOpen(false);
+        return;
+      }
       if (noteOpen) {
         setNoteOpen(false);
         return;
@@ -180,12 +361,17 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onSelectTarget?.(null);
         return;
       }
+      if (toolMode === "none" && mapLens !== "none") onMapLensChange?.("none");
       onToolModeChange("none");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
     carryingAnimalId,
+    lensMenuOpen,
+    mapLens,
+    onMapLensChange,
+    toolMode,
     journalOpen,
     neighborsOpen,
     noteOpen,
@@ -226,17 +412,46 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   };
 
   const maxToasts = layout.isMobile || layout.isShortLandscape ? 1 : 3;
-  const freshEvents = state.recentEvents
-    .filter((event) => !event.createdAt || Date.now() - event.createdAt < 6500)
+  const freshPool = state.recentEvents.filter((event) => !event.createdAt || Date.now() - event.createdAt < 6500);
+  const specificThrill = freshPool.some(
+    (event) => event.id.startsWith("pest-raid-") || event.id.startsWith("crow-flock-") || event.id.startsWith("fox-fence-")
+  );
+  const freshEvents = freshPool
+    .filter((event) => !(specificThrill && isGenericThrillToast(event)))
     .slice(-maxToasts);
 
-  const hideBottomDockForMobileInspector = layout.isMobile && selectedTarget !== null;
-  const showCameraRail = !modalOpen && !(layout.isMobile && selectedTarget !== null);
+  const sheetInspector = selectedTarget !== null && (layout.isMobile || layout.isShortLandscape);
+  const hideBottomDockForMobileInspector = sheetInspector;
+  const showCameraRail = !modalOpen && !sheetInspector;
+  const pens = penReports(state);
+  const stressed = pens.find(p => p.tier !== "ok");
+  const statusRow = topStatusRow(state, isVisiting, layout.isMobile) || (layout.isMobile && !!stressed);
+  const noticeTopRem = noticeOffsetRem(layout, statusRow);
+  const bannerCount = (carriedAnimal ? 1 : 0) + (coffeeNotice ? 1 : 0);
+  const noticeTop = `calc(var(--safe-top) + ${noticeTopRem}rem)`;
+  const toastTop = `calc(var(--safe-top) + ${noticeTopRem + (bannerCount === 0 ? 0.4 : bannerCount * 2.75)}rem)`;
+  const paletteOpen =
+    toolMode === "till" ||
+    toolMode === "plant" ||
+    toolMode === "fish" ||
+    toolMode === "herd" ||
+    toolMode === "building" ||
+    toolMode === "machinery";
+  const dockRem = layout.isShortLandscape ? (paletteOpen ? 8 : 5.25) : paletteOpen ? 13 : layout.isMobile ? 9 : 8;
+  const railBtn = layout.isTouch || layout.isMobile || layout.isShortLandscape ? "h-11 w-11" : "h-9 w-9";
 
   return (
     <div className="pointer-events-none fixed inset-0 z-30 font-ui text-[var(--ink)]">
       <TopBar
         state={state}
+        penWarning={stressed ? `${stressed.label} pen · ${stressed.residents}/${stressed.capacity}` : undefined}
+        onInspectPens={() => {
+          setLensMenuOpen(false);
+          onSelectTarget?.(null);
+          onToolModeChange("none");
+          onMapLensChange?.(mapLens === "enclosure" ? "none" : "enclosure");
+          if (stressed?.first) onFocusCoord?.(stressed.first.x, stressed.first.z);
+        }}
         muted={muted}
         isVisiting={isVisiting}
         visitingFarmLabel={visitingFarmLabel}
@@ -260,75 +475,114 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
           onUiClick?.("open");
           setJournalOpen(true);
         }}
+        coffeeEnabled={coffeeEnabled}
+        onCoffeeNotice={setCoffeeNotice}
       />
 
-      {carriedAnimal && (
+      {(carriedAnimal || coffeeNotice) && (
         <div
-          className="pointer-events-auto animate-pop-in absolute left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-xs font-medium shadow-[0_3px_0_rgba(73,51,43,0.3)]"
-          style={{ top: layout.isMobile ? "calc(var(--safe-top) + 3.5rem)" : "4.25rem" }}
+          className="absolute left-1/2 z-40 flex w-[min(22rem,calc(100vw-1.5rem))] -translate-x-1/2 flex-col items-stretch gap-1.5"
+          style={{ top: noticeTop }}
         >
-          <span className="truncate">
-            Holding <strong>{carriedAnimal.name}</strong> ·{" "}
-            {layout.isTouch ? "Tap a fenced pen to drop" : "Click inside a fenced pen to drop"}
-          </span>
-          <button
-            type="button"
-            onClick={() => onSetCarryingAnimal?.(null)}
-            className="ink-btn inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-[11px] font-semibold"
-          >
-            <X className="h-3 w-3" strokeWidth={2.5} />
-            Cancel
-          </button>
+          {carriedAnimal && (
+            <div className="pointer-events-auto animate-pop-in flex items-center gap-2 rounded-full border-2 border-[var(--ink)] bg-[var(--wheat)] px-3 py-1.5 text-xs font-medium shadow-[0_3px_0_rgba(73,51,43,0.3)]">
+              <span className="min-w-0 truncate">
+                Holding <strong>{carriedAnimal.name}</strong> ·{" "}
+                {layout.isTouch ? "Tap a fenced pen to drop" : "Click inside a fenced pen to drop"}
+              </span>
+              <button
+                type="button"
+                onClick={() => onSetCarryingAnimal?.(null)}
+                className="ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-[11px] font-semibold"
+              >
+                <X className="h-3 w-3" strokeWidth={2.5} />
+                Cancel
+              </button>
+            </div>
+          )}
+          {coffeeNotice && (
+            <div
+              role="status"
+              className="pointer-events-none rounded-2xl border-2 border-[var(--ink)] bg-[var(--wheat)] px-3.5 py-2 text-center text-xs font-medium shadow-[0_3px_0_rgba(73,51,43,0.3)]"
+            >
+              {coffeeNotice}
+            </div>
+          )}
         </div>
       )}
 
-      {!modalOpen && freshEvents.length > 0 && !(layout.isMobile && selectedTarget) && (
+      {!modalOpen && freshEvents.length > 0 && !sheetInspector && (
         <div
-          className="pointer-events-none absolute left-2.5 z-20 flex max-w-[min(19rem,calc(100vw-4.5rem))] flex-col gap-1.5 sm:left-3"
-          style={{
-            top: carriedAnimal
-              ? layout.isMobile
-                ? "calc(var(--safe-top) + 6.5rem)"
-                : "7.25rem"
-              : layout.isMobile
-                ? "calc(var(--safe-top) + 3.75rem)"
-                : "4.75rem",
-          }}
+          className="pointer-events-none absolute z-20 flex max-w-[min(19rem,calc(100vw-5.5rem))] flex-col gap-1.5"
+          style={{ top: toastTop, left: "max(0.625rem, var(--safe-left))" }}
         >
-          {freshEvents.map((event) => (
-            <div
-              key={event.id}
-              className="ink-panel animate-pop-in rounded-2xl px-3 py-1.5 text-xs leading-snug"
-              style={{
-                borderColor:
-                  event.tone === "warn" ? "var(--terracotta)" : event.tone === "success" ? "var(--forest)" : "var(--ink)",
-              }}
-            >
-              {event.text}
-            </div>
-          ))}
+          {freshEvents.map((event) => {
+            const face = presentToast(event);
+            return (
+              <div
+                key={event.id}
+                className="ink-panel toast-slide-in rounded-2xl px-3 py-1.5 text-xs leading-snug"
+                style={{
+                  borderColor:
+                    event.tone === "warn" ? "var(--terracotta)" : event.tone === "success" ? "var(--forest)" : "var(--ink)",
+                }}
+              >
+                {face.kicker && <p className={toastKickerClass(face.kicker)}>{face.kicker}</p>}
+                <p>{face.text}</p>
+              </div>
+            );
+          })}
         </div>
       )}
 
       {showCameraRail && (onZoomIn || onZoomOut || onMapLensChange) && (
         <div
-          className="pointer-events-auto absolute right-2.5 z-20 flex flex-col items-end gap-1.5 sm:right-3"
+          className="pointer-events-none absolute z-50 flex flex-col items-end justify-end pb-1"
           style={{
-            top: layout.isShortLandscape ? "48%" : layout.isMobile ? "42%" : "50%",
-            transform: "translateY(-50%)",
+            top: noticeTop,
+            bottom: `calc(var(--safe-bottom) + ${dockRem}rem)`,
+            right: "max(0.625rem, var(--safe-right))",
           }}
+        >
+        {mapLens === "enclosure" && !lensMenuOpen && !selectedTarget && !carriedAnimal && toolMode === "none" && (
+          <PenBoard reports={pens} onClose={() => onMapLensChange?.("none")}
+            inspect={pen => {
+              if (pen.first) {
+                onFocusCoord?.(pen.first.x, pen.first.z);
+                onSelectTarget?.({ kind: "animal", id: pen.first.id });
+              } else {
+                const tile = state.tiles.find(t => t.enclosureId === pen.id);
+                if (tile) onFocusCoord?.(tile.x + .5, tile.z + .5);
+              }
+            }}
+          />
+        )}
+        {mapLens === "logistics" && !lensMenuOpen && !selectedTarget && !carriedAnimal && toolMode === "none" && (
+          <LogisticsBoard state={state} onClose={() => onMapLensChange?.("none")}
+            inspect={({ x, z }) => {
+              onFocusCoord?.(x, z);
+              onSelectTarget?.({ kind: "building", x, z });
+            }}
+            build={isVisiting ? undefined : id => {
+              onSelectedMachineryChange(id);
+              onToolModeChange("building");
+            }}
+          />
+        )}
+        <div
+          className="pointer-events-auto no-scrollbar flex max-h-full flex-col items-end gap-2 overflow-y-auto overscroll-y-contain"
           role="group"
           aria-label="Camera and map lens controls"
         >
           {onMapLensChange && (
-            <div className="relative">
+            <div>
               <button
                 type="button"
                 onClick={() => setLensMenuOpen((open) => !open)}
                 aria-expanded={lensMenuOpen}
                 aria-label="Map lenses"
-                title={mapLens === "none" ? "Map Lenses (Moisture, Soil, Flow, Pens)" : `Active lens: ${mapLens}`}
-                className={`ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full ${
+                title={mapLens === "none" ? "Map lenses · Moisture, Soil, Flow, Pens & Logistics" : `Active lens: ${mapLens}`}
+                className={`ink-btn touch-target flex ${railBtn} items-center justify-center rounded-full ${
                   mapLens !== "none"
                     ? "bg-[var(--forest)] text-[var(--cream)]"
                     : "bg-[var(--wheat-soft)]/95 text-[var(--ink)]"
@@ -337,7 +591,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
                 <Layers className="h-4 w-4" strokeWidth={2.3} />
               </button>
               {lensMenuOpen && (
-                <div className="ink-sheet animate-pop-in absolute right-[calc(100%+0.5rem)] top-0 z-30 flex w-44 flex-col gap-1 rounded-2xl p-2">
+                <div className="ink-sheet animate-pop-in cozy-scroll absolute bottom-1 right-[calc(100%+0.5rem)] z-30 flex max-h-full w-44 flex-col gap-1 overflow-y-auto overscroll-contain rounded-2xl p-2">
                   <div className="flex items-center justify-between px-1 pb-0.5">
                     <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
                       Field Lenses
@@ -357,7 +611,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
                       { id: "moisture", label: "Moisture", icon: Droplets },
                       { id: "fertility", label: "Soil Fertility", icon: Sprout },
                       { id: "elevation", label: "Slope & Flow", icon: Mountain },
-                      { id: "enclosure", label: "Pen Bounds", icon: Fence },
+                      { id: "enclosure", label: "Pen Health", icon: Fence },
+                      { id: "logistics", label: "Logistics", icon: CableCar },
                     ] as const
                   ).map((item) => {
                     const Icon = item.icon;
@@ -368,10 +623,11 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
                         type="button"
                         aria-pressed={active}
                         onClick={() => {
+                          if (item.id === "logistics" || item.id === "enclosure") onSelectTarget?.(null);
                           onMapLensChange(item.id);
                           setLensMenuOpen(false);
                         }}
-                        className={`ink-btn flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium ${
+                        className={`ink-btn flex min-h-11 items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium ${
                           active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                         }`}
                       >
@@ -390,7 +646,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               onClick={onZoomIn}
               aria-label="Zoom in"
               title="Zoom in"
-              className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+              className={`ink-btn touch-target flex ${railBtn} items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)]`}
             >
               <Plus className="h-4 w-4" strokeWidth={2.5} />
             </button>
@@ -401,7 +657,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
               onClick={onZoomOut}
               aria-label="Zoom out"
               title="Zoom out"
-              className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+              className={`ink-btn touch-target flex ${railBtn} items-center justify-center rounded-full bg-[var(--cream)]/95 text-[var(--ink)]`}
             >
               <Minus className="h-4 w-4" strokeWidth={2.5} />
             </button>
@@ -411,10 +667,11 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
             onClick={onCenterCamera}
             aria-label="Center camera"
             title="Center camera"
-            className="ink-btn touch-target flex h-9 w-9 items-center justify-center rounded-full bg-[var(--parchment)]/95 text-[var(--ink)] sm:h-9 sm:w-9"
+            className={`ink-btn touch-target flex ${railBtn} items-center justify-center rounded-full bg-[var(--parchment)]/95 text-[var(--ink)]`}
           >
             <Locate className="h-4 w-4" strokeWidth={2.3} />
           </button>
+        </div>
         </div>
       )}
 

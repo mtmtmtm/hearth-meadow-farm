@@ -1,7 +1,9 @@
 import type { CropId, FarmEventType, FarmState, FarmWorldEvent, Season, WeatherType } from "../lib/types";
+import { getTile, WORLD_SIZE } from "../lib/types";
 import { CROP_CATALOG, CROP_IDS, FARM_EVENTS_CATALOG } from "../lib/catalog";
-import { createRng, currentSeason, hash32, isRainy, pushFarmEvent } from "./weather";
+import { clamp, createRng, currentSeason, hash32, isNightTime, isRainy, pushFarmEvent } from "./weather";
 import { hasScrapbook } from "./progression";
+import { CROW_FLOCK_INITIAL_CROWS, isCrowBait, PEST_RAID_INITIAL_PESTS, spawnPestSurge } from "./crops";
 
 /* ------------------------------------------------------------------ */
 /* Cozy dynamic farm world events                                      */
@@ -57,6 +59,90 @@ export const SEASON_CELEBRATIONS: Record<Season, FarmEventType> = {
 };
 /** Field Sketch · Pond Frog: +5% pond-fish growth while it rains. */
 export const FROG_SKETCH_RAIN_FISH = 1.05;
+
+/* Thrilling events ------------------------------------------------------ */
+/** The thrilling (non-cozy) world events: they bring trouble the crew must handle. */
+export const THRILL_EVENTS: readonly FarmEventType[] = ["pest_raid", "fox_scare", "crow_flock"];
+/** Scheduler weight for each thrilling event when it fits the farm. */
+export const THRILL_EVENT_WEIGHT = 1.2;
+/** Fox Scare: instant happiness hit for every penned grown animal. */
+export const FOX_SCARE_STARTLE = 12;
+/** Fox Scare: happiness target drop while the fox prowls (see animals.ts). */
+export const FOX_SCARE_UNHAPPINESS = 10;
+/** Fox Scare: the jumpy herd may knock a pen fence post loose (escape gap). */
+export const FOX_SCARE_FENCE_KNOCK_CHANCE = 0.6;
+
+/* Thriving farms draw sharper trouble -------------------------------- */
+/** Planted beds at which the farm counts as "thriving" for pests & crows. */
+export const THRIVING_BEDS = 12;
+/** Grown, penned animals at which the herd counts as "thriving" for the fox. */
+export const THRIVING_HERD = 6;
+/** A thriving farm rolls each fitting thrill this many times more often. */
+export const THRIVING_THRILL_WEIGHT_MULT = 1.75;
+/** Extra pests (Pest Raid) / crows (Crow Flock) that swarm a thriving farm. */
+export const THRIVING_EXTRA_PESTS = 4;
+export const THRIVING_EXTRA_CROWS = 3;
+/** Extra Fox Scare startle on a thriving herd, and a likelier knocked-loose post. */
+export const THRIVING_FOX_STARTLE = 4;
+export const THRIVING_FOX_FENCE_KNOCK_CHANCE = 0.8;
+
+export interface ThrillPressure {
+  /** Planted beds on unlocked parcels */
+  beds: number;
+  /** Beds crows love (grain, orchard, ripening) */
+  bait: number;
+  /** Grown animals inside a pen */
+  herd: number;
+  /** Many beds → bigger pest raids & crow flocks, rolled more often */
+  bedsThriving: boolean;
+  /** Big penned herd → sharper fox scares, rolled more often */
+  herdThriving: boolean;
+}
+
+/** How tempting is this farm to pests, crows and foxes? */
+export function farmThrillPressure(state: FarmState): ThrillPressure {
+  const unlocked = new Set(state.unlockedParcels);
+  let beds = 0;
+  let bait = 0;
+  for (const t of state.tiles) {
+    if (!t.crop || !unlocked.has(t.parcelId)) continue;
+    beds++;
+    if (isCrowBait(t)) bait++;
+  }
+  let herd = 0;
+  for (const a of state.animals ?? []) if (a.enclosed && !a.isBaby) herd++;
+  return { beds, bait, herd, bedsThriving: beds >= THRIVING_BEDS, herdThriving: herd >= THRIVING_HERD };
+}
+
+/**
+ * Scheduler weight for a thrilling event on this farm (0 = it doesn't fit).
+ * Thriving farms draw trouble more often — still never on an empty farm.
+ */
+export function thrillEventWeight(state: FarmState, type: FarmEventType, pressure = farmThrillPressure(state)): number {
+  const tod = state.clock.timeOfDay;
+  if (type === "pest_raid") {
+    if (pressure.beds < 3 || currentSeason(state) === "winter") return 0;
+    return THRILL_EVENT_WEIGHT * (pressure.bedsThriving ? THRIVING_THRILL_WEIGHT_MULT : 1);
+  }
+  if (type === "crow_flock") {
+    if (pressure.bait < 2 || isNightTime(tod)) return 0;
+    return THRILL_EVENT_WEIGHT * (pressure.bedsThriving ? THRIVING_THRILL_WEIGHT_MULT : 1);
+  }
+  if (type === "fox_scare") {
+    if (pressure.herd <= 0 || !(isNightTime(tod) || tod >= 0.72)) return 0;
+    return THRILL_EVENT_WEIGHT * (pressure.herdThriving ? THRIVING_THRILL_WEIGHT_MULT : 1);
+  }
+  return 0;
+}
+
+export function isThrillEvent(type: FarmEventType | null | undefined): boolean {
+  return !!type && THRILL_EVENTS.includes(type);
+}
+
+/** Is a fox prowling the lane (Fox Scare running)? */
+export function isFoxScareActive(state: FarmState, nowMs?: number): boolean {
+  return isWorldEventActive(state, "fox_scare", nowMs);
+}
 
 const VISITOR_CRITTERS = ["hedgehog", "fox kit", "badger", "bunny", "field mouse"] as const;
 
@@ -130,6 +216,96 @@ function applyMeadowVisitor(state: FarmState, rng: () => number, nowMs: number):
   );
 }
 
+/** Pest Raid: a wave of aphids, slugs & crows lands across the beds at once. */
+function applyPestRaid(state: FarmState, rng: () => number, nowMs: number): void {
+  const thriving = farmThrillPressure(state).bedsThriving;
+  const n = spawnPestSurge(state, nowMs, rng, { count: PEST_RAID_INITIAL_PESTS + (thriving ? THRIVING_EXTRA_PESTS : 0) });
+  if (n <= 0) {
+    pushFarmEvent(state, "A pest raid buzzed by — your scarecrows, owls & ladybugs turned it away!", "success", nowMs, "pest-raid");
+    return;
+  }
+  const lead = thriving ? `Your thriving beds drew a big swarm: ${n} pests landed` : `${n} pests swarmed the beds`;
+  pushFarmEvent(state, `${lead} — spray them or send Scout & Miso! Scarecrows & owls guard nearby beds.`, "warn", nowMs, "pest-raid");
+}
+
+/** Crow Flock: crows drop onto grain, orchard and ripening beds. */
+function applyCrowFlock(state: FarmState, rng: () => number, nowMs: number): void {
+  const thriving = farmThrillPressure(state).bedsThriving;
+  const n = spawnPestSurge(state, nowMs, rng, { count: CROW_FLOCK_INITIAL_CROWS + (thriving ? THRIVING_EXTRA_CROWS : 0), crowsOnly: true });
+  if (n <= 0) {
+    pushFarmEvent(state, "A crow flock circled, but the scarecrows & geese kept them off the beds!", "success", nowMs, "crow-flock");
+    return;
+  }
+  const lead = thriving ? `Your rich fields drew a big flock: ${n} crows landed` : `${n} crows landed on the beds`;
+  pushFarmEvent(state, `${lead} — shoo them before they peck the harvest! Guard geese & scarecrows help.`, "warn", nowMs, "crow-flock");
+}
+
+/**
+ * Fox Scare: the herd startles, a jumpy animal may knock a pen fence post
+ * loose (an escape gap), and a red fox appears beside the pen.
+ */
+function applyFoxScare(state: FarmState, rng: () => number, nowMs: number): void {
+  const thriving = farmThrillPressure(state).herdThriving;
+  const startle = FOX_SCARE_STARTLE + (thriving ? THRIVING_FOX_STARTLE : 0);
+  for (const a of state.animals ?? []) {
+    if (a.isBaby) continue;
+    a.happiness = clamp(a.happiness - startle, 0, 100);
+  }
+  if (thriving) pushFarmEvent(state, "Your big herd caught a fox's eye — it's circling the pen. Dogs & guard geese will chase it off!", "warn", nowMs, "fox-herd");
+  const penned = (state.animals ?? []).filter((a) => a.enclosed && a.enclosureId !== null);
+  // Cozy rule (as with storms): never more than one loose post at a time.
+  const anyDamaged = state.tiles.some((t) => t.structure?.type === "fence" && t.structure.damaged);
+  if (penned.length > 0 && !anyDamaged && rng() < (thriving ? THRIVING_FOX_FENCE_KNOCK_CHANCE : FOX_SCARE_FENCE_KNOCK_CHANCE)) {
+    const unlocked = new Set(state.unlockedParcels);
+    const posts = state.tiles.filter(
+      (t) =>
+        unlocked.has(t.parcelId) &&
+        t.structure?.type === "fence" &&
+        !t.structure.damaged &&
+        [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => {
+          const n = getTile(state, t.x + dx, t.z + dz);
+          return !!n && n.enclosureId !== null && penned.some((a) => a.enclosureId === n.enclosureId);
+        })
+    );
+    if (posts.length > 0) {
+      const post = posts[Math.floor(rng() * posts.length)];
+      post.structure!.damaged = true;
+      pushFarmEvent(state, "A spooked animal bumped a fence post loose — mend it before the herd bolts!", "warn", nowMs, "fox-fence");
+    }
+  }
+  // The culprit: a red fox slinking near the pen (dogs & geese chase it off).
+  const list = (state.wildlife ??= []);
+  if (!list.some((w) => w.species === "fox") && list.length < 6) {
+    const anchor = penned[Math.floor(rng() * Math.max(1, penned.length))] ?? state.farmers?.[0];
+    const ax = anchor ? Math.floor(anchor.x) : Math.floor(WORLD_SIZE / 2);
+    const az = anchor ? Math.floor(anchor.z) : Math.floor(WORLD_SIZE / 2);
+    const unlocked = new Set(state.unlockedParcels);
+    for (let r = 3; r <= 6; r++) {
+      const ring = state.tiles.filter(
+        (t) =>
+          Math.max(Math.abs(t.x - ax), Math.abs(t.z - az)) === r &&
+          unlocked.has(t.parcelId) &&
+          (t.ground === "grass" || t.ground === "meadow_flower") &&
+          !t.structure &&
+          t.enclosureId === null
+      );
+      if (ring.length === 0) continue;
+      const t = ring[Math.floor(rng() * ring.length)];
+      list.push({
+        id: `wild-fox-scare-${Math.floor(nowMs)}`,
+        species: "fox",
+        x: t.x + 0.5,
+        z: t.z + 0.5,
+        facing: t.x >= ax ? -1 : 1,
+        state: "idle",
+        stateTimer: 8 + rng() * 6,
+        variantSeed: rng(),
+      });
+      break;
+    }
+  }
+}
+
 /**
  * Start a world event right now (replacing any running one) and apply its
  * on-trigger effects. Returns the new event.
@@ -151,6 +327,9 @@ export function triggerWorldEvent(state: FarmState, eventType: FarmEventType, no
   const rng = createRng(hash32(state.seed ?? 0, Math.floor(nowMs), 0x6e7e, eventType.length));
   if (eventType === "morning_dew") applyMorningDew(state);
   else if (eventType === "meadow_visitor") applyMeadowVisitor(state, rng, nowMs);
+  else if (eventType === "pest_raid") applyPestRaid(state, rng, nowMs);
+  else if (eventType === "crow_flock") applyCrowFlock(state, rng, nowMs);
+  else if (eventType === "fox_scare") applyFoxScare(state, rng, nowMs);
   return event;
 }
 
@@ -163,6 +342,13 @@ function pickContextualEvent(state: FarmState, rng: () => number): FarmEventType
   if (tod >= 0.78 || tod < 0.22) options.push(["firefly_night", 3]);
   if ((weather === "sunny" || weather === "breezy") && tod > 0.25 && tod < 0.78) options.push(["butterfly_swarm", 3]);
   options.push(["market_festival", 2], ["meadow_visitor", 2]);
+  // Thrilling trouble, now and then — only when there is something to threaten;
+  // a thriving farm (many beds / a big penned herd) tempts it more often.
+  const pressure = farmThrillPressure(state);
+  for (const type of THRILL_EVENTS) {
+    const w = thrillEventWeight(state, type, pressure);
+    if (w > 0) options.push([type, w]);
+  }
   // Seasonal meadow celebrations: the season's signature party is strongly favored on Day 3.
   const signature = SEASON_CELEBRATIONS[currentSeason(state)];
   if (state.clock.dayInSeason === CELEBRATION_DAY) options.push([signature, 12]);

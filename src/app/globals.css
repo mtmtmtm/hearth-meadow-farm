@@ -117,6 +117,7 @@
       0 4px 0 rgba(81, 54, 43, 0.3),
       0 18px 42px rgba(81, 54, 43, 0.24);
     backdrop-filter: blur(10px);
+    overscroll-behavior: contain;
   }
 
   .ink-pill {
@@ -124,6 +125,73 @@
     box-shadow:
       inset 0 1px 0 rgba(255, 235, 188, 0.52),
       0 1.5px 0 rgba(81, 54, 43, 0.24);
+  }
+
+  /* Blissful → Miserable: forest, pale wheat, blush clay, terracotta. No neon. */
+  .emotion-blissful {
+    background-color: var(--forest);
+    color: var(--cream);
+  }
+
+  .emotion-content {
+    background-color: var(--wheat-soft);
+    color: var(--ink);
+  }
+
+  .emotion-unhappy {
+    background-color: var(--terracotta-soft);
+    color: var(--ink);
+  }
+
+  .emotion-miserable {
+    background-color: var(--terracotta);
+    color: var(--cream);
+  }
+
+  .toast-slide-in {
+    animation: toast-slide-in 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .toast-kicker {
+    width: fit-content;
+    margin-bottom: 0.12rem;
+    border-radius: 999px;
+    padding: 0.05rem 0.45rem;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    line-height: 1.25;
+    text-transform: uppercase;
+  }
+
+  .toast-kicker-quiet {
+    padding: 0;
+    font-weight: 600;
+    color: var(--ink-soft);
+  }
+
+  .toast-kicker-thrill {
+    color: var(--terracotta);
+    background-color: rgba(184, 75, 61, 0.14);
+  }
+
+  .toast-kicker-care {
+    color: #6e4a28;
+    background-color: rgba(230, 168, 58, 0.38);
+  }
+
+  .toast-kicker-crowded {
+    color: #8a3b32;
+    background-color: var(--terracotta-soft);
+  }
+
+  .toast-kicker-crew {
+    color: var(--forest);
+    background-color: rgba(53, 81, 55, 0.12);
+  }
+
+  .toast-kicker-pulse {
+    animation: toast-kicker-breathe 2.8s ease-in-out infinite;
   }
 
   .ink-btn {
@@ -139,11 +207,23 @@
     touch-action: manipulation;
   }
 
-  .ink-btn:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 235, 188, 0.65),
-      0 3px 0 rgba(81, 54, 43, 0.34);
+  .ink-btn:disabled {
+    cursor: not-allowed;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .ink-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 235, 188, 0.65),
+        0 3px 0 rgba(81, 54, 43, 0.34);
+    }
+
+    .ink-btn.dock-tool-on:hover:not(:disabled) {
+      box-shadow:
+        inset 0 0 0 2px var(--wheat-soft),
+        0 3px 0 rgba(81, 54, 43, 0.34);
+    }
   }
 
   .ink-btn:active:not(:disabled) {
@@ -151,12 +231,27 @@
     box-shadow: 0 1px 0 rgba(81, 54, 43, 0.28);
   }
 
+  .ink-btn.dock-tool-on {
+    box-shadow:
+      inset 0 0 0 2px var(--wheat),
+      0 2px 0 rgba(81, 54, 43, 0.34);
+  }
+
   .ink-btn:focus-visible,
   button:focus-visible,
   input:focus-visible,
-  textarea:focus-visible {
-    outline: 2.5px solid var(--forest);
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 3px solid var(--forest);
     outline-offset: 2px;
+  }
+
+  .dock-edge-left {
+    background: linear-gradient(to right, var(--parchment) 18%, transparent);
+  }
+
+  .dock-edge-right {
+    background: linear-gradient(to left, var(--parchment) 18%, transparent);
   }
 
   /* Tactile touch target comfort on touch devices */
@@ -198,7 +293,7 @@
   }
 
   .animate-sheet-in {
-    animation: sheet-in 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: sheet-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .animate-pop-in {
@@ -210,11 +305,11 @@
 @keyframes sheet-in {
   from {
     opacity: 0;
-    transform: translateY(16px) scale(0.985);
+    transform: translateY(12px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -226,6 +321,27 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-12px, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes toast-kicker-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.62;
   }
 }
 
@@ -241,10 +357,18 @@
 
 @media (prefers-reduced-motion: reduce) {
   .animate-sheet-in,
-  .animate-pop-in {
+  .animate-pop-in,
+  .toast-slide-in,
+  .toast-kicker-pulse {
     animation: none !important;
   }
-  .ink-btn {
+  .ink-btn,
+  .ink-btn:hover:not(:disabled),
+  .ink-btn:active:not(:disabled) {
     transition: none !important;
+    transform: none !important;
+  }
+  [class*="fence-gap-pulse"] {
+    animation: none !important;
   }
 }

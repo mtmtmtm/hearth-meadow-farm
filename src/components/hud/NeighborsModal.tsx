@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { signIn, signOut, useSession } from "next-auth/react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 export interface NeighborsModalProps {
   open: boolean;
@@ -31,7 +31,9 @@ export interface NeighborsModalProps {
 }
 
 const btn =
-  "ink-btn touch-target inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40";
+  "ink-btn touch-target inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40";
+const input =
+  "select-text min-h-11 min-w-0 flex-1 rounded-full border-2 border-[var(--ink)] px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--forest)]";
 
 function weatherWord(weather: WeatherType): string {
   if (weather === "sunny") return "Sunny";
@@ -48,7 +50,7 @@ function WeatherBadge({ weather }: { weather: WeatherType }) {
       : weather === "breezy"
         ? "bg-[var(--jade)]/25"
         : weather === "rain"
-          ? "bg-[#cfe1e3]"
+          ? "bg-[var(--jade)]/45"
           : "bg-[var(--terracotta-soft)]";
   return (
     <span className={`inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 px-2 py-0.5 text-[11px] ${tone}`}>
@@ -93,9 +95,12 @@ async function copyText(text: string): Promise<boolean> {
 
 export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFarm, cloudSyncNote = null }: NeighborsModalProps) {
   const titleId = useId();
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const dragStartY = useRef<number | null>(null);
+  const codeId = `${titleId}-code`;
   const { data: session, status } = useSession();
   const [farms, setFarms] = useState<NeighborFarmSummary[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [visitCode, setVisitCode] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -104,6 +109,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
   const [publishing, setPublishing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [googleConfigured, setGoogleConfigured] = useState(true);
 
   const signedIn = status === "authenticated" && !!session?.user;
@@ -126,7 +132,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
     return () => {
       cancelled = true;
     };
-  }, [open, signedIn]);
+  }, [open, signedIn, state.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -139,6 +145,8 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
 
   if (!open) return null;
 
+  const visibleFarms = farms.filter((farm) => farm.id !== state.id);
+  const hasPlayers = visibleFarms.some((farm) => !farm.isCurated);
   const notes = [...state.guestbook].sort((a, b) => b.timestamp - a.timestamp);
 
   const visit = async (farmId: string) => {
@@ -181,19 +189,22 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
 
   const googleSignIn = async () => {
     setAuthBusy(true);
-    setShareError(null);
+    setAuthError(null);
     try {
       await signIn("google", { callbackUrl: "/?neighbors=1" });
     } catch {
-      setShareError("Google sign-in failed. Check that OAuth credentials are configured.");
+      setAuthError("Could not open Google sign-in. Try again.");
       setAuthBusy(false);
     }
   };
 
   const googleSignOut = async () => {
     setAuthBusy(true);
+    setAuthError(null);
     try {
       await signOut({ callbackUrl: "/" });
+    } catch {
+      setAuthError("Could not sign out. Try again.");
     } finally {
       setAuthBusy(false);
     }
@@ -201,52 +212,165 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-40 flex items-end justify-center bg-[rgba(73,51,43,0.32)] p-0 sm:items-center sm:p-4"
+      className="pointer-events-auto fixed inset-0 z-40 flex items-end justify-center bg-[var(--ink)]/35 px-[max(var(--safe-left),var(--safe-right))] sm:items-center sm:px-[max(1rem,var(--safe-left),var(--safe-right))] sm:py-4"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
+        ref={sheetRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl sm:max-h-[min(84dvh,46rem)] sm:rounded-3xl"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <div className="flex justify-center pt-2 sm:hidden" aria-hidden>
-          <span className="h-1.5 w-11 rounded-full bg-[var(--ink)]/25" />
+        <div className="flex shrink-0 justify-center sm:hidden" aria-hidden>
+          <span
+            className="flex h-5 w-20 touch-none items-center justify-center"
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return;
+              dragStartY.current = event.clientY;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId) || dragStartY.current === null) return;
+              const offset = Math.max(0, event.clientY - dragStartY.current);
+              sheetRef.current?.style.setProperty("translate", `0 ${offset}px`);
+            }}
+            onPointerUp={(event) => {
+              if (!event.isPrimary || dragStartY.current === null) return;
+              if (event.clientY - dragStartY.current >= 56) {
+                dragStartY.current = null;
+                onClose();
+              }
+            }}
+            onLostPointerCapture={() => {
+              dragStartY.current = null;
+              sheetRef.current?.style.removeProperty("translate");
+            }}
+          >
+            <span className="h-1 w-10 rounded-full bg-[var(--ink)]/30" />
+          </span>
         </div>
-        <header className="flex items-start justify-between gap-3 border-b border-[var(--ink)]/15 px-4 pb-3 pt-2 sm:px-5 sm:pt-4">
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--ink)]/20 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
           <div className="min-w-0">
-            <p className="text-[10px] uppercase tracking-[0.18em] text-[var(--ink-muted)]">Down the lane</p>
             <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
               Visit Other Farms
             </h2>
-            <p className="pt-0.5 text-xs text-[var(--ink-soft)]">Sign in with Google, share your meadow, and visit friends</p>
           </div>
           <button
             type="button"
-            className="ink-btn touch-target flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
+            className="ink-btn touch-target flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--cream)]"
             onClick={onClose}
             aria-label="Close neighbors"
           >
-            <X className="h-4.5 w-4.5" strokeWidth={2.5} />
+            <X className="size-[18px]" strokeWidth={2.5} aria-hidden />
           </button>
         </header>
 
-        <div className="cozy-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
-          <section className="ink-card animate-pop-in rounded-2xl bg-[var(--jade)]/20! p-3 sm:p-4">
+        <div className="cozy-scroll min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-y-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
+          <section className="space-y-3">
+            <h3 className="font-serif-cozy text-lg leading-tight">Neighbor directory</h3>
+            <form
+              className="flex flex-col gap-1.5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void visit(visitCode);
+              }}
+            >
+              <label className="text-xs font-semibold" htmlFor={codeId}>
+                Visit by farm code
+              </label>
+              <div className="flex min-w-0 gap-1.5">
+                <input
+                  id={codeId}
+                  value={visitCode}
+                  onChange={(event) => setVisitCode(event.target.value)}
+                  placeholder="Enter a friend’s farm code"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  className={`${input} bg-[var(--cream)] text-base sm:text-sm`}
+                />
+                <button
+                  type="submit"
+                  className={`${btn} shrink-0 bg-[var(--forest)] text-[var(--cream)]`}
+                  disabled={!visitCode.trim() || busyId !== null}
+                >
+                  {busyId !== null && busyId === visitCode.trim() ? "Visiting…" : "Visit"}
+                </button>
+              </div>
+            </form>
+            {error && <p role="alert" className="text-xs font-semibold text-[var(--terracotta)]">{error}</p>}
+            {loading && <p role="status" className="text-sm text-[var(--ink-soft)]">Looking down the lane…</p>}
+            {!loading && !hasPlayers && (
+              <div className="rounded-2xl border border-dashed border-[var(--ink)]/35 bg-[var(--parchment-deep)]/50 px-3 py-3">
+                <p className="font-serif-cozy text-base font-semibold">No player farms in the directory yet</p>
+                <p className="mt-1 text-xs leading-snug text-[var(--ink-soft)]">
+                  {visibleFarms.length > 0
+                    ? "Visit a sample farm below or enter a friend’s farm code."
+                    : "Enter a friend’s farm code or publish your own farm using the Share section below."}
+                </p>
+              </div>
+            )}
+            {visibleFarms.length > 0 && (
+              <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {visibleFarms.map((farm) => (
+                  <li key={farm.id} className="ink-card flex min-w-0 flex-col gap-2 rounded-2xl p-3">
+                    <div>
+                      <h4 className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+                        <span className="[overflow-wrap:anywhere]">{farm.name}</span>
+                        {farm.isCurated ? (
+                          <span className="rounded-full bg-[var(--jade)] px-1.5 py-0.5 text-[10px] leading-none">Sample</span>
+                        ) : (
+                          <span className="rounded-full bg-[var(--forest)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--cream)]">Player</span>
+                        )}
+                      </h4>
+                      <p className="pt-1 text-xs leading-snug [overflow-wrap:anywhere] text-[var(--ink-soft)]">
+                        {farm.ownerName} · {farm.tagline}
+                      </p>
+                    </div>
+                    <div className="mt-auto flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-1">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--parchment)] px-2 py-0.5 text-[11px] tabular-nums">
+                          <Sprout className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                          {farm.cropCount} crops
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--parchment)] px-2 py-0.5 text-[11px] tabular-nums">
+                          <PawPrint className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                          {farm.animalCount} animals
+                        </span>
+                        <WeatherBadge weather={farm.weather} />
+                      </div>
+                      <button
+                        type="button"
+                        className={`${btn} ml-auto bg-[var(--wheat)]`}
+                        aria-label={busyId === farm.id ? `Visiting ${farm.name}` : `Visit ${farm.name}`}
+                        disabled={busyId !== null}
+                        onClick={() => void visit(farm.id)}
+                      >
+                        <Home className="h-4 w-4" strokeWidth={2.25} aria-hidden />
+                        {busyId === farm.id ? "Visiting…" : "Visit farm"}
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="ink-card rounded-2xl p-3 sm:p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
-                <h3 className="font-serif-cozy text-base leading-tight">Google Neighbor Pass</h3>
+                <h3 className="font-serif-cozy text-lg leading-tight">Google sign-in</h3>
                 {signedIn ? (
-                  <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
-                    Signed in as <span className="font-semibold text-[var(--ink)]">{session?.user?.name ?? session?.user?.email}</span>
-                    . Your meadow cloud-saves to this account on any device.
+                  <p className="pt-1 text-xs [overflow-wrap:anywhere] text-[var(--ink-soft)]">
+                    Signed in as <span className="font-semibold text-[var(--ink)]">{session?.user?.name ?? session?.user?.email ?? "a Google user"}</span>.
                   </p>
                 ) : (
-                  <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
-                    Sign in to cloud-save your farm and visit the same meadow from any computer.
+                  <p className="pt-1 text-xs text-[var(--ink-soft)]">
+                    Use your Google account to save your farm across devices.
                   </p>
                 )}
                 {signedIn && cloudSyncNote && (
@@ -254,14 +378,14 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
                 )}
                 {!googleConfigured && (
                   <p className="pt-1 text-[11px] font-semibold text-[var(--terracotta)]">
-                    Google OAuth is not configured on this deploy yet (AUTH_GOOGLE_ID / AUTH_GOOGLE_SECRET).
+                    Google sign-in is currently unavailable.
                   </p>
                 )}
               </div>
               {signedIn ? (
                 <button
                   type="button"
-                  className={`${btn} w-full sm:w-auto`}
+                  className={`${btn} w-full sm:w-auto sm:shrink-0`}
                   disabled={authBusy}
                   onClick={() => void googleSignOut()}
                 >
@@ -276,39 +400,40 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
               ) : (
                 <button
                   type="button"
-                  className={`${btn} w-full bg-[var(--forest)] text-[var(--cream)] sm:w-auto`}
+                  className={`${btn} w-full bg-[var(--forest)] text-[var(--cream)] sm:w-auto sm:shrink-0`}
                   disabled={authBusy || !googleConfigured || status === "loading"}
                   onClick={() => void googleSignIn()}
                 >
                   <LogIn className="h-4 w-4" strokeWidth={2.25} aria-hidden />
-                  {authBusy || status === "loading" ? "Opening Google…" : "Sign in with Google"}
+                  {status === "loading" ? "Checking sign-in…" : authBusy ? "Opening Google…" : "Sign in with Google"}
                 </button>
               )}
             </div>
+            {authError && <p role="alert" className="pt-2 text-xs font-semibold text-[var(--terracotta)]">{authError}</p>}
           </section>
 
-          <section className="ink-card animate-pop-in rounded-2xl bg-[var(--wheat-soft)]/60! p-3 sm:p-4">
+          <section className="ink-card rounded-2xl p-3 sm:p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
-                <h3 className="font-serif-cozy text-base leading-tight">Share Your Farm</h3>
-                <p className="pt-0.5 text-[11px] text-[var(--ink-soft)]">
+                <h3 className="font-serif-cozy text-lg leading-tight">Share your farm</h3>
+                <p className="pt-1 text-xs text-[var(--ink-soft)]">
                   {signedIn
-                    ? "Publish a live snapshot friends can visit with your link or farm code."
-                    : "Sign in with Google first, then publish your meadow to the neighbor directory."}
+                    ? "Publish a snapshot friends can visit with your link or farm code."
+                    : "Sign in with Google to publish your farm and get a shareable link."}
                 </p>
                 <span className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--ink)]/25 bg-[var(--cream)] px-2.5 py-0.5 text-[11px]">
-                  <span className="text-[var(--ink-soft)]">Farm code</span>
-                  <code className="select-text truncate font-semibold tabular-nums">{state.id}</code>
+                  <span className="shrink-0 text-[var(--ink-soft)]">Farm code</span>
+                  <code className="select-text font-semibold tabular-nums [overflow-wrap:anywhere]">{state.id}</code>
                 </span>
               </div>
               <button
                 type="button"
-                className={`${btn} w-full bg-[var(--wheat)] text-sm sm:w-auto`}
+                className={`${btn} w-full bg-[var(--wheat)] text-sm sm:w-auto sm:shrink-0`}
                 disabled={publishing || !signedIn}
                 onClick={() => void publish()}
               >
                 <Share2 className="h-4 w-4" strokeWidth={2.25} aria-hidden />
-                {publishing ? "Sharing…" : "Share Your Farm"}
+                {publishing ? "Publishing…" : "Publish farm"}
               </button>
             </div>
             {shareUrl && (
@@ -318,7 +443,7 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
                   value={shareUrl}
                   aria-label="Shareable farm URL"
                   onFocus={(event) => event.currentTarget.select()}
-                  className="select-text min-w-0 flex-1 rounded-full border-2 border-[var(--ink)] bg-[var(--parchment)] px-3 py-2 text-xs outline-none"
+                  className={`${input} bg-[var(--parchment)] text-base sm:text-sm`}
                 />
                 <button
                   type="button"
@@ -332,100 +457,15 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
                   }}
                 >
                   {copied ? <Check className="h-3.5 w-3.5" strokeWidth={2.75} /> : <Copy className="h-3.5 w-3.5" strokeWidth={2.25} />}
-                  {copied ? "Copied!" : "Copy Link"}
+                  {copied ? "Copied!" : "Copy link"}
                 </button>
               </div>
             )}
-            {shareError && <p className="pt-2 text-xs font-semibold text-[var(--terracotta)]">{shareError}</p>}
-          </section>
-
-          <form
-            className="ink-card flex flex-col gap-2 rounded-2xl p-3 sm:flex-row sm:items-center"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void visit(visitCode);
-            }}
-          >
-            <label className="text-sm font-semibold sm:shrink-0" htmlFor="farm-code">
-              Visit by Farm Code / ID
-            </label>
-            <div className="flex min-w-0 flex-1 gap-1.5">
-              <input
-                id="farm-code"
-                value={visitCode}
-                onChange={(event) => setVisitCode(event.target.value)}
-                placeholder="friend's farm id"
-                autoComplete="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                className="select-text min-w-0 flex-1 rounded-full border-2 border-[var(--ink)] bg-[var(--cream)] px-3 py-2 text-base outline-none sm:text-sm"
-              />
-              <button
-                type="submit"
-                className={`${btn} shrink-0 bg-[var(--forest)] text-[var(--cream)]`}
-                disabled={!visitCode.trim() || busyId !== null}
-              >
-                {busyId !== null && busyId === visitCode.trim() ? "Visiting…" : "Visit"}
-              </button>
-            </div>
-          </form>
-          {error && <p className="-mt-2 text-xs font-semibold text-[var(--terracotta)]">{error}</p>}
-
-          <section className="flex flex-col gap-2">
-            <h3 className="font-serif-cozy text-base leading-tight">Neighbor Directory</h3>
-            {loading && <p className="text-sm text-[var(--ink-soft)]">Looking down the lane…</p>}
-            {!loading && farms.length === 0 && (
-              <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
-                No published meadows yet. Sign in, share yours, or try a friend&apos;s farm code.
-              </p>
-            )}
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {farms.map((farm) => {
-                const mine = farm.id === state.id;
-                return (
-                  <article key={farm.id} className="ink-card animate-pop-in flex flex-col gap-2 rounded-2xl p-3">
-                    <div className="min-w-0">
-                      <p className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
-                        <span className="truncate">{farm.name}</span>
-                        {farm.isCurated && (
-                          <span className="rounded-full bg-[var(--jade)] px-1.5 py-0.5 text-[10px] leading-none">Neighbor</span>
-                        )}
-                        {mine && (
-                          <span className="rounded-full bg-[var(--wheat)] px-1.5 py-0.5 text-[10px] leading-none">Yours</span>
-                        )}
-                      </p>
-                      <p className="pt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">
-                        {farm.ownerName} · {farm.tagline}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--parchment)] px-2 py-0.5 text-[11px] tabular-nums">
-                        <Sprout className="h-3 w-3" strokeWidth={2.25} aria-hidden />
-                        {farm.cropCount} crops
-                      </span>
-                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--ink)]/20 bg-[var(--parchment)] px-2 py-0.5 text-[11px] tabular-nums">
-                        <PawPrint className="h-3 w-3" strokeWidth={2.25} aria-hidden />
-                        {farm.animalCount} animals
-                      </span>
-                      <WeatherBadge weather={farm.weather} />
-                    </div>
-                    <button
-                      type="button"
-                      className={`${btn} mt-auto w-full bg-[var(--wheat)] text-sm`}
-                      disabled={busyId !== null || mine}
-                      onClick={() => void visit(farm.id)}
-                    >
-                      <Home className="h-4 w-4" strokeWidth={2.25} aria-hidden />
-                      {mine ? "This meadow" : busyId === farm.id ? "Visiting…" : "Visit Farm"}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
+            {shareError && <p role="alert" className="pt-2 text-xs font-semibold text-[var(--terracotta)]">{shareError}</p>}
           </section>
 
           <section className="flex flex-col gap-2">
-            <h3 className="font-serif-cozy text-base leading-tight">Guestbook Notes</h3>
+            <h3 className="font-serif-cozy text-lg leading-tight">Guestbook notes</h3>
             {notes.length === 0 && (
               <p className="rounded-2xl border border-dashed border-[var(--ink)]/30 px-3 py-3 text-sm text-[var(--ink-soft)]">
                 No notes yet. Visitors will leave kind words here.
@@ -441,8 +481,8 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
                     >
                       <MessageCircle className="h-2.5 w-2.5" strokeWidth={2.75} />
                     </span>
-                    <p className="font-serif-cozy text-sm italic leading-snug">“{note.message}”</p>
-                    <p className="pt-1 text-[11px] text-[var(--ink-soft)]">
+                    <p className="font-serif-cozy text-sm italic leading-snug [overflow-wrap:anywhere]">“{note.message}”</p>
+                    <p className="pt-1 text-[11px] [overflow-wrap:anywhere] text-[var(--ink-soft)]">
                       <span className="font-semibold text-[var(--ink)]">{note.visitorName}</span> · {formatWhen(note.timestamp)}
                       {note.helpedWaterCount > 0
                         ? ` · Watered ${note.helpedWaterCount} crop${note.helpedWaterCount === 1 ? "" : "s"}`

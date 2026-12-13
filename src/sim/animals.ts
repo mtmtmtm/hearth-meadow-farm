@@ -1,6 +1,7 @@
 import type {
   AnimalBehaviorState,
   AnimalInstance,
+  AnimalSex,
   AnimalSpecies,
   AnimalTraitId,
   FarmState,
@@ -19,11 +20,88 @@ import {
   BABY_GROW_SECONDS,
   BABY_LABELS,
   MACHINERY_CATALOG,
+  MILK_SPECIES,
 } from "../lib/catalog";
 import { buildingFootprintTiles, DIRS4, isAnimalBarrier, isShoreWaterFor } from "./enclosure";
 import { collectStructures } from "./crops";
-import { isRainbowEventActive, isWorldEventActive } from "./events";
+import { FOX_SCARE_UNHAPPINESS, isFoxScareActive, isRainbowEventActive, isWorldEventActive } from "./events";
 import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isStormy, pushFarmEvent } from "./weather";
+
+/* Animal sex ------------------------------------------------------- */
+/** Starter herd sexes: Clover milks, Woolly & Pippin are the breeding pair. */
+export const STARTER_ANIMAL_SEX: Readonly<Record<string, AnimalSex>> = {
+  Clover: "female",
+  Woolly: "female",
+  Pippin: "male",
+  Ginger: "female",
+  Puddle: "female",
+};
+
+/** Undefined sex (pre-upgrade saves) counts as female so milk never vanishes mid-load. */
+export function isFemale(a: AnimalInstance): boolean {
+  return a.sex !== "male";
+}
+
+/** Milk (cow / goat) only flows from grown females; eggs, wool & truffles come from either sex. */
+export function canAnimalGiveProduct(a: AnimalInstance): boolean {
+  if (a.isBaby) return false;
+  if (!ANIMAL_CATALOG[a.species]?.productId) return false;
+  if (MILK_SPECIES.has(a.species) && !isFemale(a)) return false;
+  return true;
+}
+
+/**
+ * Sex for a newly bought animal: balance the herd of that species
+ * (fewer of a sex → that sex). Ties lean female for milk species, else coin-flip.
+ */
+export function pickBalancedSex(state: FarmState, species: AnimalSpecies, roll: number): AnimalSex {
+  let females = 0;
+  let males = 0;
+  for (const a of state.animals ?? []) {
+    if (a.species !== species) continue;
+    if (a.sex === "male") males++;
+    else females++;
+  }
+  if (females < males) return "female";
+  if (males < females) return "male";
+  if (MILK_SPECIES.has(species)) {
+    // A farm's first cow / goat is always a milker.
+    if (females === 0) return "female";
+    return roll < 0.7 ? "female" : "male";
+  }
+  return roll < 0.5 ? "female" : "male";
+}
+
+/**
+ * Old saves predate animal sex. Starter names keep their story sexes; everyone
+ * else alternates female → male per species (in herd order), so milk species
+ * keep a dairy female and herds of two still pair up. Idempotent.
+ */
+export function ensureAnimalSexes(state: FarmState): void {
+  const animals = state.animals ?? [];
+  const counts = new Map<AnimalSpecies, { f: number; m: number }>();
+  for (const a of animals) {
+    if (!a || (a.sex !== "male" && a.sex !== "female")) continue;
+    const c = counts.get(a.species) ?? { f: 0, m: 0 };
+    if (a.sex === "male") c.m++;
+    else c.f++;
+    counts.set(a.species, c);
+  }
+  for (const a of animals) {
+    if (!a || a.sex === "male" || a.sex === "female") continue;
+    const c = counts.get(a.species) ?? { f: 0, m: 0 };
+    const starter = STARTER_ANIMAL_SEX[a.name];
+    const sex: AnimalSex = starter ?? (c.f <= c.m ? "female" : "male");
+    a.sex = sex;
+    if (sex === "male") c.m++;
+    else c.f++;
+    counts.set(a.species, c);
+    if (MILK_SPECIES.has(a.species) && sex === "male") {
+      a.productReady = false;
+      a.productProgress = 0;
+    }
+  }
+}
 
 /** Seconds a herd bell keeps animals following the farmer. */
 export const HERD_FOLLOW_SECONDS = 12;
@@ -41,6 +119,122 @@ export const BIRTH_COOLDOWN_MS = 360_000;
 /** A freshly grown-up adult waits this long before its first litter. */
 export const GROWN_UP_BREED_DELAY_MS = 180_000;
 const BREED_MIN_HAPPINESS = 68;
+
+/* Pen overcrowding (Oxygen Not Included–style space stress) ----------- */
+/** Walkable pen tiles each animal wants before the pen feels cramped. */
+export const PEN_TILES_PER_ANIMAL = 2.2;
+/** Above this multiple of capacity the pen is "packed" (severe stress). */
+export const PACKED_RATIO = 1.35;
+/** Happiness-target penalty while residents exceed comfortable capacity. */
+export const CROWDED_UNHAPPINESS = 28;
+/** Extra happiness-target penalty while the pen is packed. */
+export const PACKED_UNHAPPINESS = 22;
+/** Happiness at or below this while packed starts the misery death clock. */
+export const CROWD_DEATH_HAPPINESS = 12;
+/** Seconds of packed misery before an adult may die of overcrowding. */
+export const CROWD_DEATH_SECONDS = 480;
+/** How fast the misery timer fades once the pen has room again. */
+export const CROWD_MISERY_DECAY = 2;
+
+/** Cozy emotion face for the HUD — driven by happiness (crowding drains it). */
+export type AnimalEmotion = "blissful" | "content" | "unhappy" | "miserable";
+
+export function animalEmotion(a: AnimalInstance): AnimalEmotion {
+  const h = a.happiness ?? 0;
+  if (h >= 80) return "blissful";
+  if (h >= 55) return "content";
+  if (h >= 25) return "unhappy";
+  return "miserable";
+}
+
+export function animalEmotionLabel(emotion: AnimalEmotion): string {
+  switch (emotion) {
+    case "blissful":
+      return "Blissful";
+    case "content":
+      return "Content";
+    case "unhappy":
+      return "Unhappy";
+    case "miserable":
+      return "Miserable";
+  }
+}
+
+/** Comfortable headcount for a pen of this many walkable tiles. */
+export function penCapacityForTiles(walkableTiles: number): number {
+  return Math.max(4, Math.floor(walkableTiles / PEN_TILES_PER_ANIMAL));
+}
+
+export type CrowdingTier = "ok" | "crowded" | "packed";
+
+export function crowdingTier(residents: number, capacity: number): CrowdingTier {
+  if (capacity <= 0) return residents > 0 ? "packed" : "ok";
+  if (residents > capacity * PACKED_RATIO) return "packed";
+  if (residents > capacity) return "crowded";
+  return "ok";
+}
+
+/** Walkable tiles and resident counts per enclosure id. */
+export function buildPenOccupancy(state: FarmState): {
+  walkable: Map<number, number>;
+  residents: Map<number, number>;
+} {
+  const walkable = new Map<number, number>();
+  for (const t of state.tiles) {
+    if (t.enclosureId === null || isAnimalBarrier(t)) continue;
+    walkable.set(t.enclosureId, (walkable.get(t.enclosureId) ?? 0) + 1);
+  }
+  const residents = new Map<number, number>();
+  for (const a of state.animals ?? []) {
+    if (a.enclosureId === null) continue;
+    residents.set(a.enclosureId, (residents.get(a.enclosureId) ?? 0) + 1);
+  }
+  return { walkable, residents };
+}
+
+export function crowdingForAnimal(
+  a: AnimalInstance,
+  occupancy: { walkable: Map<number, number>; residents: Map<number, number> }
+): CrowdingTier {
+  if (a.enclosureId === null || a.escaped || !a.enclosed) return "ok";
+  const tiles = occupancy.walkable.get(a.enclosureId) ?? 0;
+  const heads = occupancy.residents.get(a.enclosureId) ?? 0;
+  return crowdingTier(heads, penCapacityForTiles(tiles));
+}
+
+/** Use the simulation's exact thresholds for the map, HUD warning and animal inspector. */
+export function penReports(state: FarmState) {
+  const occupancy = buildPenOccupancy(state);
+  const reports = Array.from(occupancy.walkable, ([id, tiles]) => {
+    const residents = occupancy.residents.get(id) ?? 0;
+    const capacity = penCapacityForTiles(tiles);
+    const tier = crowdingTier(residents, capacity);
+    const risk = (a: AnimalInstance) => tier === "packed" && !a.isBaby && a.happiness <= CROWD_DEATH_HAPPINESS;
+    const animals = state.animals.filter(a => a.enclosureId === id)
+      .sort((a, b) => Number(risk(b)) - Number(risk(a)) || (b.crowdMiserySec ?? 0) - (a.crowdMiserySec ?? 0) || a.happiness - b.happiness);
+    const first = animals[0];
+    const dangerSeconds = first && risk(first) ? Math.max(0, Math.ceil(CROWD_DEATH_SECONDS - (first.crowdMiserySec ?? 0))) : null;
+    // Find the smallest expansion that relieves stress, or makes room for one birth when full.
+    let extra = 0;
+    const goal = residents > capacity ? residents : residents + 1;
+    while (penCapacityForTiles(tiles + extra) < goal) extra++;
+    const label = tier === "packed" ? "Packed" : tier === "crowded" ? "Crowded" : residents === capacity ? "Full" : "Roomy";
+    return { id, tiles, residents, capacity, tier, label, extra, first, dangerSeconds };
+  });
+  return reports.sort((a, b) => (a.dangerSeconds ?? Infinity) - (b.dangerSeconds ?? Infinity)
+    || b.residents / b.capacity - a.residents / a.capacity || a.id - b.id);
+}
+
+export type PenReport = ReturnType<typeof penReports>[number];
+
+/** Choose a dry, empty square for a player-requested transfer. Never drop onto another animal. */
+export function penLanding(state: FarmState, id: number, animal: AnimalInstance) {
+  if (animal.enclosureId === id) return null;
+  const target = { ...animal, enclosureId: id };
+  return state.tiles.find(t => t.enclosureId === id && !t.structure && !t.crop && !t.onFire && !t.flooded &&
+    t.ground !== "water" && canAnimalOccupy(state, target, t.x, t.z) &&
+    !state.animals.some(a => Math.floor(a.x) === t.x && Math.floor(a.z) === t.z)) ?? null;
+}
 /** Firefly Night makes the herd extra cozy: births arrive this much more often. */
 export const FIREFLY_BIRTH_HARMONY = 1.5;
 
@@ -136,6 +330,8 @@ interface TickContext {
   shelters: Point[];
   coops: CoopRef[];
   gapSet: Set<number>;
+  /** Pen walkable tiles + headcounts for overcrowding stress. */
+  occupancy: { walkable: Map<number, number>; residents: Map<number, number> };
   night: boolean;
   storm: boolean;
   rng: () => number;
@@ -708,8 +904,10 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
           Math.floor(a.z),
           (_i, t) =>
             DIRS4.some(([dx, dz]) => {
-              const s = getTile(state, t.x + dx, t.z + dz)?.structure?.type;
-              return s === "wild_tree" || s === "barn" || s === "coop" || s === "warehouse";
+              const st = getTile(state, t.x + dx, t.z + dz)?.structure;
+              const s = st?.type;
+              // A dead, leafless trunk gives no shade.
+              return (s === "wild_tree" && !st?.treeDead) || s === "barn" || s === "coop" || s === "warehouse";
             }),
           5
         );
@@ -930,6 +1128,27 @@ function stockedTroughNear(ctx: TickContext, a: AnimalInstance): TroughRef | nul
   return best;
 }
 
+/* Neglect: sharp short-term downs that recover with care ------------- */
+/** Below this hunger an animal is going hungry from neglect. */
+export const NEGLECT_HUNGER = 15;
+/** Extra mood target drop while going hungry (on top of the usual hungry dip). */
+export const NEGLECT_UNHAPPINESS = 12;
+/** Neglected animals sulk fast (mood time constant, seconds; normal is 90). */
+export const NEGLECT_MOOD_TAU = 40;
+/** Fed & recently petted animals bounce back fast (mood time constant, seconds). */
+export const CARE_RECOVERY_TAU = 45;
+/** Minimum hunger for the quick care bounce-back. */
+export const CARE_RECOVERY_HUNGER = 55;
+/** Window during which a pet still counts as fresh care (ms). */
+export const CARE_PET_WINDOW_MS = 600_000;
+/** Quiet window between "going hungry" toasts. */
+export const NEGLECT_ALERT_WINDOW_MS = 300_000;
+
+/** Is this animal going hungry from neglect (the HUD can flag it)? */
+export function isAnimalNeglected(a: AnimalInstance): boolean {
+  return a.hunger < NEGLECT_HUNGER;
+}
+
 function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   const def = ANIMAL_CATALOG[a.species];
   const tile = getTile(ctx.state, Math.floor(a.x), Math.floor(a.z));
@@ -961,14 +1180,26 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
     }
   }
   a.hunger = clamp(a.hunger, 0, 100);
+  const neglected = isAnimalNeglected(a);
+  if (neglected && !hasRecentEvent(ctx.state, "neglect-hungry", NEGLECT_ALERT_WINDOW_MS, ctx.nowMs)) {
+    pushFarmEvent(
+      ctx.state,
+      `${a.name} is going hungry and sulking fast — stock a trough or open fresh pasture. A meal and a pet win them right back.`,
+      "warn",
+      ctx.nowMs,
+      "neglect-hungry"
+    );
+  }
 
   // Happiness drifts toward a mood target.
+  const petRecently = ctx.nowMs - a.lastPetAt < CARE_PET_WINDOW_MS;
   let target = 62;
   if (a.hunger > 60) target += 14;
   else if (a.hunger < 25) target -= 22;
+  if (neglected) target -= NEGLECT_UNHAPPINESS;
   if (a.enclosed) target += 10;
   if (nearTrough) target += 6;
-  if (ctx.nowMs - a.lastPetAt < 600_000) target += 10;
+  if (petRecently) target += 10;
   const hardy = hasTrait(a, "hardy");
   if (ctx.storm && a.state !== "huddling" && !hardy) target -= 12;
   if (!hardy && currentSeason(ctx.state) === "winter") target -= WINTER_HAPPINESS_DIP;
@@ -987,10 +1218,31 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (isRainbowEventActive(ctx.state, ctx.nowMs)) target += isWorldEventActive(ctx.state, "double_rainbow", ctx.nowMs) ? 8 : 5;
   else if (ctx.state.clock.weather === "rainbow") target += 4;
   if (a.escaped) target -= 4;
+  // Fox Scare: a fox prowling the lane leaves the grown herd jumpy.
+  if (!a.isBaby && isFoxScareActive(ctx.state, ctx.nowMs)) target -= FOX_SCARE_UNHAPPINESS;
+  // Overcrowding (ONI-style): too many bodies in a small pen drains morale hard.
+  const crowd = crowdingForAnimal(a, ctx.occupancy);
+  if (crowd === "crowded") target -= CROWDED_UNHAPPINESS;
+  else if (crowd === "packed") target -= CROWDED_UNHAPPINESS + PACKED_UNHAPPINESS;
   const goal = clamp(target, 0, 100);
   // Calm animals keep their good mood twice as long.
-  const tau = goal < a.happiness && hasTrait(a, "calm") ? 180 : 90;
+  // Neglect bites quickly; fed + petted animals perk back up quickly.
+  const falling = goal < a.happiness;
+  const tau = falling
+    ? neglected
+      ? hasTrait(a, "calm") ? NEGLECT_MOOD_TAU * 2 : NEGLECT_MOOD_TAU
+      : hasTrait(a, "calm") ? 180 : 90
+    : a.hunger >= CARE_RECOVERY_HUNGER && petRecently
+      ? CARE_RECOVERY_TAU
+      : 90;
   a.happiness = clamp(a.happiness + (goal - a.happiness) * (1 - Math.exp(-dt / tau)), 0, 100);
+
+  // Packed + miserable → misery clock (relief decays it). Adults only — babies don't die of space stress.
+  if (!a.isBaby && crowd === "packed" && a.happiness <= CROWD_DEATH_HAPPINESS) {
+    a.crowdMiserySec = (a.crowdMiserySec ?? 0) + dt;
+  } else if ((a.crowdMiserySec ?? 0) > 0) {
+    a.crowdMiserySec = Math.max(0, (a.crowdMiserySec ?? 0) - dt * CROWD_MISERY_DECAY);
+  }
 
   // Product generation (babies are too young to give milk, wool or eggs).
   if (a.isBaby) {
@@ -998,8 +1250,9 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
     a.productProgress = 0;
     return 0;
   }
-  // Landmark animals (the Clydesdale) give morale, not market goods.
-  if (!def.productId) {
+  // Landmark animals (the Clydesdale) give morale, not market goods;
+  // bulls and billy goats never give milk.
+  if (!def.productId || !canAnimalGiveProduct(a)) {
     a.productReady = false;
     a.productProgress = 0;
     return 0;
@@ -1053,6 +1306,8 @@ export function tickAnimals(
     if (t.crop?.id === "lavender" && t.crop.growth >= 0.5) lavender.push([t.x + 0.5, t.z + 0.5]);
   }
   const goats: Point[] = state.animals.filter((o) => o.species === "goat" && !o.isBaby).map((o) => [o.x, o.z] as const);
+  const occupancy = buildPenOccupancy(state);
+  const died: string[] = [];
 
   state.animals.forEach((a, i) => {
     const ctx: TickContext = {
@@ -1066,6 +1321,7 @@ export function tickAnimals(
       shelters,
       coops,
       gapSet,
+      occupancy,
       night: isNightTime(state.clock.timeOfDay),
       storm: isStormy(state.clock.weather),
       rng: createRng(hash32(state.seed, Math.floor(nowMs), i, Math.floor(a.variantSeed * 1e6))),
@@ -1077,6 +1333,11 @@ export function tickAnimals(
 
     out.productsReady += updateNeeds(ctx, a, dt);
     growBaby(state, a, dt, nowMs);
+
+    if (!a.isBaby && (a.crowdMiserySec ?? 0) >= CROWD_DEATH_SECONDS) {
+      died.push(a.id);
+      return;
+    }
 
     const speed = ANIMAL_CATALOG[a.species].speed;
     let remaining = Math.min(dt, MAX_MOVE_SECONDS_PER_TICK);
@@ -1096,6 +1357,21 @@ export function tickAnimals(
     else if (a.species === "goose") honkAwayCrows(state, a, nowMs);
     else if (a.species === "goat") tidyHedgerows(state, a, dt, nowMs);
   });
+
+  if (died.length > 0) {
+    const doomed = new Set(died);
+    for (const a of state.animals) {
+      if (!doomed.has(a.id)) continue;
+      pushFarmEvent(
+        state,
+        `${a.name} couldn't bear the packed pen any longer — expand the yard or find a new home before more hearts break.`,
+        "warn",
+        nowMs,
+        "crowd-death"
+      );
+    }
+    state.animals = state.animals.filter((a) => !doomed.has(a.id));
+  }
 
   out.animalsEscaped = counters.escaped;
   if (!isStormy(state.clock.weather)) out.babiesBorn = tickBirths(state, dt, nowMs);
@@ -1187,35 +1463,38 @@ function tickBirths(state: FarmState, dt: number, nowMs: number): number {
 
   for (const parents of groups.values()) {
     if (parents.length < 2 || state.animals.length >= MAX_FARM_ANIMALS) continue;
-    const pairs = Math.floor(parents.length / 2);
+    // Only a mother (female) with a male partner can welcome a baby.
+    const mothers = parents.filter((p) => isFemale(p));
+    const sires = parents.filter((p) => !isFemale(p));
+    const pairs = Math.min(mothers.length, sires.length);
+    if (pairs <= 0) continue;
     const harmony = isWorldEventActive(state, "firefly_night", nowMs) ? FIREFLY_BIRTH_HARMONY : 1;
     const chance = 1 - Math.exp(-(dt * pairs * harmony) / BIRTH_MEAN_SECONDS_PER_PAIR);
     if (rng() >= chance) continue;
 
     const enclosureId = parents[0].enclosureId as number;
     if (!penTileCounts) {
-      penTileCounts = new Map();
-      for (const t of state.tiles) {
-        if (t.enclosureId === null || isAnimalBarrier(t)) continue;
-        penTileCounts.set(t.enclosureId, (penTileCounts.get(t.enclosureId) ?? 0) + 1);
-      }
+      penTileCounts = buildPenOccupancy(state).walkable;
     }
-    const capacity = Math.max(4, Math.floor((penTileCounts.get(enclosureId) ?? 0) / 2.2));
+    const capacity = penCapacityForTiles(penTileCounts.get(enclosureId) ?? 0);
     const residents = state.animals.filter((a) => a.enclosureId === enclosureId).length;
-    if (residents >= capacity) continue;
+    // Crowded pens never welcome new lives — expand the yard first (ONI space stress).
+    if (crowdingTier(residents, capacity) !== "ok" || residents >= capacity) continue;
 
-    const mother = parents[Math.floor(rng() * parents.length)];
-    const partner = parents.find((p) => p !== mother) as AnimalInstance;
+    const mother = mothers[Math.floor(rng() * mothers.length)];
+    const partner = sires[Math.floor(rng() * sires.length)];
     const spot = findNurserySpot(state, mother, rng);
     if (!spot) continue;
 
     const species = mother.species;
     const babyName = uniqueAnimalName(state, species, rng);
     const variantSeed = rng();
+    const babySex: AnimalSex = rng() < 0.5 ? "female" : "male";
     const baby: AnimalInstance = {
       id: `animal-baby-${Math.floor(nowMs).toString(36)}-${state.animals.length}-${Math.floor(rng() * 1e6).toString(36)}`,
       species,
       name: babyName,
+      sex: babySex,
       x: spot.x,
       z: spot.z,
       vx: 0,
@@ -1620,4 +1899,5 @@ export function ensureAnimalLineage(state: FarmState): void {
     }
     if (typeof a.generation !== "number" || !Number.isFinite(a.generation) || a.generation < 1) a.generation = 1;
   }
+  ensureAnimalSexes(state);
 }

@@ -1,6 +1,7 @@
 import type {
   ActionResult,
   AnimalInstance,
+  AnimalSex,
   AnimalSpecies,
   CropId,
   CultivarId,
@@ -14,6 +15,7 @@ import type {
   HarvestItemId,
   HoneyVariety,
   MachineryId,
+  PlanKind,
   ParcelId,
   PlayerAction,
   QualityTier,
@@ -41,7 +43,9 @@ import {
   FILL_POND_COST,
   FISH_CATALOG,
   FISH_SPECIES_LIST,
+  FARMER_PAY_PERIOD_MS,
   FARMER_ROSTER,
+  farmerWageCoins,
   FARM_EVENTS_CATALOG,
   FENCE_REPAIR_COST,
   GATE_COST,
@@ -110,6 +114,7 @@ import {
 } from "./crops";
 import {
   addToWarehouse,
+  bestTier,
   advanceWish,
   awardXp,
   buildAwayLetter,
@@ -147,16 +152,18 @@ import {
   isWorkshopType,
   pickupMerchantTrade,
   pickupWorkshopInput,
+  packWorkshop,
+  setBasketLine,
   pinWish,
   queueMerchantTrade,
   restAtBench,
   sellFromWarehouse,
   setChatter,
   setFarmerLeaning,
-  spawnMerchantCart,
   stashCarry,
   takeFromWarehouse,
   tendWorkshop,
+  tickFarmerWages,
   tickProgression,
   unlockedScrapbookIds,
   unlockScrapbook,
@@ -166,14 +173,17 @@ import { createStarterCompanions, findCompanionSpawn, makeCompanion, tickCompani
 import { EVENT_MIN_GAP_MS, eventSellMultiplier, tickWorldEvents, triggerWorldEvent } from "./events";
 import {
   bordersPen,
+  canAnimalGiveProduct,
   canAnimalOccupy,
   coopAccepts,
   coopSpecies,
   DEFAULT_COOP_SPECIES,
   ensureAnimalLineage,
+  pickBalancedSex,
   ringHerdBell,
   rollAnimalProductQuality,
   rollPurchasedTrait,
+  STARTER_ANIMAL_SEX,
   STARTER_ANIMAL_TRAITS,
   tickAnimals,
   uniqueAnimalName,
@@ -300,12 +310,14 @@ function makeAnimal(
   z: number,
   variantSeed: number,
   progress = 0,
-  traits: AnimalInstance["traits"] = []
+  traits: AnimalInstance["traits"] = [],
+  sex: AnimalSex = STARTER_ANIMAL_SEX[name] ?? "female"
 ): AnimalInstance {
   return {
     id,
     species,
     name,
+    sex,
     x,
     z,
     vx: 0,
@@ -579,6 +591,70 @@ export function buildingTiles(state: FarmState, anchor: FarmTile): FarmTile[] {
 }
 
 /** Why a `type` footprint can't go at anchor (x,z), or null when every tile is free. */
+/** Rocks and wild trees: natural clutter the crew clears on the way to a planned build. */
+const CLEARABLE_NATURE: ReadonlySet<StructureType> = new Set<StructureType>(["rock", "wild_tree"]);
+
+export function isClearableNature(tile: FarmTile | null | undefined): boolean {
+  return !!tile?.structure && !tile.structure.isPart && CLEARABLE_NATURE.has(tile.structure.type);
+}
+
+/** Plan kinds that may sit on a rock / wild tree — the crew clears it first. */
+const PLAN_CLEARS_NATURE: ReadonlySet<PlanKind> = new Set<PlanKind>([
+  "till", "fence", "gate", "ditch", "dig_pond", "hedgerow", "place_machinery",
+]);
+
+/** Rock / wild-tree tiles under a plan's footprint, if that plan kind clears them. */
+function natureUnderPlan(
+  state: FarmState, kind: PlanKind, x: number, z: number, machineryId?: MachineryId | null,
+): FarmTile[] {
+  if (!PLAN_CLEARS_NATURE.has(kind)) return [];
+  const fp = kind === "place_machinery" && machineryId ? getStructureFootprint(machineryId) : { w: 1, h: 1 };
+  const out: FarmTile[] = [];
+  for (const p of getFootprintTiles(x, z, fp.w, fp.h)) {
+    const t = getTile(state, p.x, p.z);
+    if (t && isUnlocked(state, t) && isClearableNature(t)) out.push(t);
+  }
+  return out;
+}
+
+/** Plan kind a crew action fulfils, for the planned-build nature clearing. */
+const ACTION_PLAN_KIND: Partial<Record<PlayerAction["type"], PlanKind>> = {
+  till: "till",
+  place_fence: "fence",
+  place_gate: "gate",
+  dig_ditch: "ditch",
+  dig_pond: "dig_pond",
+  place_hedgerow: "hedgerow",
+  place_machinery: "place_machinery",
+};
+
+/**
+ * A crew action arriving at a planned build: haul away any rock / wild tree
+ * in the way first. Unplanned actions never clear nature.
+ */
+function clearNatureForPlannedAction(state: FarmState, action: PlayerAction): string | null {
+  const kind = ACTION_PLAN_KIND[action.type];
+  if (!kind || !("x" in action) || !("z" in action)) return null;
+  const x = Math.floor(action.x as number);
+  const z = Math.floor(action.z as number);
+  const plan = state.plans.find((p) => p.kind === kind && p.x === x && p.z === z);
+  if (!plan) return null;
+  const blocked = natureUnderPlan(state, kind, x, z, plan.machineryId);
+  if (blocked.length === 0) return null;
+  let rocks = 0;
+  let trees = 0;
+  for (const t of blocked) {
+    if (t.structure?.type === "rock") rocks++;
+    else trees++;
+    clearBuilding(state, t);
+    t.wildflower = 0;
+  }
+  const parts: string[] = [];
+  if (trees) parts.push(trees === 1 ? "felled a wild tree" : `felled ${trees} wild trees`);
+  if (rocks) parts.push(rocks === 1 ? "hauled a rock away" : `hauled ${rocks} rocks away`);
+  return `Cleared the site — ${parts.join(" and ")}.`;
+}
+
 function footprintBlocker(state: FarmState, x: number, z: number, type: StructureType): string | null {
   const { w, h } = getStructureFootprint(type);
   const big = w * h > 1;
@@ -939,6 +1015,10 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   }
   tickHearthKitchen(state, nowMs);
   acc.standCoins += tickProgression(state, dt, nowMs, a.babiesBorn).standCoins;
+  // Paydays: hired hands draw wages; unpaid hands eventually walk off.
+  for (const gone of tickFarmerWages(state, nowMs).walkedOut) {
+    if (gone.ridingTractor) relocateParkedTractor(state, gone.x, gone.z);
+  }
   tickTransit(state, nowMs);
   refreshMarketIfDue(state, nowMs);
   tickLedgerAutoSell(state, nowMs - dt * 1000, nowMs, eventSellMultiplier(state, nowMs));
@@ -974,6 +1054,8 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   const elapsedMs = Math.max(0, nowMs - (state.lastSimulatedAt || nowMs));
   const acc = emptyStats();
   const keepsakesBefore = unlockedScrapbookIds(state);
+  const delivered = () => state.tiles.reduce((n, tile) => n + (tile.structure?.line?.delivered ?? 0), 0);
+  const deliveredBefore = delivered();
   const simulateMs = Math.min(elapsedMs, MAX_OFFLINE_MS);
   if (simulateMs > 0) {
     // Anything beyond the cap simply passes: start the replay at (now - cap).
@@ -1000,6 +1082,7 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   );
   return {
     ...letter,
+    basketDeliveries: delivered() - deliveredBefore,
     scrapbookUnlocked,
     standCoinsEarned: acc.standCoins,
     elapsedMs,
@@ -1292,12 +1375,17 @@ function noteCultivarHarvest(state: FarmState, cultivar: CultivarId, nowMs: numb
 /** Ground a ditch can be carved across. */
 const DITCH_GROUND: ReadonlySet<GroundType> = new Set<GroundType>(["grass", "meadow_flower", "soil", "path"]);
 
+/** Brass Sprinklers sit over the furrow; every other structure still blocks digs. */
+export function structureBlocksDitch(tile: FarmTile): boolean {
+  return !!tile.structure && tile.structure.type !== "sprinkler";
+}
+
 function ditchBlocker(state: FarmState, tile: FarmTile): string | null {
   if (tile.ground === "water") return "The pond is already full of water!";
   if (!DITCH_GROUND.has(tile.ground)) return "Ditches are dug across grass, meadow, soil or path.";
   if (tile.hasDitch) return "There's already a ditch here.";
-  if (tile.structure) return "Clear the structure before digging a ditch.";
-  if (tile.crop) return "Harvest or clear the crop first.";
+  if (structureBlocksDitch(tile)) return "Clear the structure before digging a ditch.";
+  // Planted beds / sprinklers are fine: the furrow runs under the mist head and keeps beds watered.
   return null;
 }
 
@@ -1333,6 +1421,49 @@ function hedgerowBlocker(state: FarmState, tile: FarmTile): string | null {
   const occupant = animalAt(state, tile.x, tile.z);
   if (occupant) return `${occupant.name} is standing there!`;
   return null;
+}
+
+/** Matches the Style B wildflower draw threshold in FarmScene. */
+export const WEED_WILDFLOWER = 0.49;
+
+/** Fences & gates don't count as "buildings" for tidy margins. */
+const WEED_MARGIN_SKIP: ReadonlySet<StructureType> = new Set<StructureType>(["fence", "gate"]);
+
+/** Tall weeds / meadow flowers the crew will scythe. */
+export function tileLooksWeedy(tile: FarmTile): boolean {
+  if (tile.structure || tile.crop || tile.hasDitch) return false;
+  if (tile.ground !== "grass" && tile.ground !== "meadow_flower") return false;
+  return tile.ground === "meadow_flower" || (tile.wildflower ?? 0) > WEED_WILDFLOWER;
+}
+
+/** True when this tile sits beside a tilled bed or a building/machine. */
+export function isBesideFarmMargin(state: FarmState, x: number, z: number): boolean {
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dz === 0) continue;
+      const n = getTile(state, x + dx, z + dz);
+      if (!n || !isUnlocked(state, n)) continue;
+      if (n.ground === "soil") return true;
+      const s = n.structure;
+      if (s && !WEED_MARGIN_SKIP.has(s.type)) return true;
+    }
+  }
+  return false;
+}
+
+/** Weedy grass beside beds or buildings that farmers will clear. */
+export function isClearableWeedTile(state: FarmState, tile: FarmTile): boolean {
+  return (
+    isUnlocked(state, tile) &&
+    tileLooksWeedy(tile) &&
+    isBesideFarmMargin(state, tile.x, tile.z)
+  );
+}
+
+function clearWeedTile(tile: FarmTile): void {
+  if (tile.ground === "meadow_flower") tile.ground = "grass";
+  tile.wildflower = 0;
+  tile.grazed = Math.max(tile.grazed ?? 0, 0.35);
 }
 
 /** Is the acting farmer on the tractor with this implement owned? Hitches it for the renderer. */
@@ -1480,6 +1611,20 @@ function plannedBuildingOverlaps(state: FarmState, x: number, z: number, type: S
     if (p.x < x + w && x < p.x + o.w && p.z < z + h && z < p.z + o.h) return true;
   }
   return false;
+}
+
+/** A tile the Field tool marked: it carries a till plan or an assigned crop. */
+function markedForField(state: FarmState, tile: FarmTile): boolean {
+  if (tile.plannedCrop) return true;
+  return state.plans.some((p) => p.kind === "till" && p.x === tile.x && p.z === tile.z);
+}
+
+function removeTillPlansAt(state: FarmState, x: number, z: number): void {
+  const removed = state.plans.filter((p) => p.kind === "till" && p.x === x && p.z === z);
+  if (removed.length === 0) return;
+  const ids = new Set(removed.map((p) => p.id));
+  state.plans = state.plans.filter((p) => !ids.has(p.id));
+  releasePlanTasks(state, ids);
 }
 
 function removePlansAt(state: FarmState, x: number, z: number): number {
@@ -1686,6 +1831,10 @@ function expenseKindFor(type: PlayerAction["type"]): "seeds" | "animals" | "buil
   switch (type) {
     case "buy_seed":
     case "buy_fish_fry":
+    case "set_field_crop":
+    case "set_pond_fish":
+    case "plant":
+    case "stock_fish":
       return "seeds";
     case "buy_animal":
     case "buy_feed":
@@ -1706,7 +1855,9 @@ function expenseKindFor(type: PlayerAction["type"]): "seeds" | "animals" | "buil
 export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs: number = Date.now()): ActionResult {
   ensureFarmStateUpgraded(state);
   const coinsBefore = state.coins;
+  const cleared = clearNatureForPlannedAction(state, action);
   const result = applyPlayerActionInner(state, action, nowMs);
+  if (cleared && result.message) result.message = `${cleared} ${result.message}`;
   const delta = state.coins - coinsBefore;
   if (delta < 0) recordExpense(state, expenseKindFor(action.type), -delta);
   else if (delta > 0 && (action.type === "sell_harvest" || action.type === "sell_all_harvest" || action.type === "sell_animal")) {
@@ -1735,7 +1886,12 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const tilled = [tile];
       for (const [x, z] of tractorSwath(riding, tile.x, tile.z, heading)) {
         const t = getTile(state, x, z);
-        if (t && isUnlocked(state, t) && t.ground !== "soil" && !tillOne(t)) tilled.push(t);
+        // The tractor only widens into tiles the player marked as field — never stray grass.
+        if (!t || !isUnlocked(state, t) || t.ground === "soil" || !markedForField(state, t)) continue;
+        if (!tillOne(t)) {
+          tilled.push(t);
+          removeTillPlansAt(state, t.x, t.z);
+        }
       }
       for (const t of tilled) {
         if (plow) t.fertility = clamp(fertilityOf(t) + PLOW_FERTILITY_BOOST, 0, 1);
@@ -1758,6 +1914,17 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (tile.ground !== "soil") return fail("Till the ground before planting.");
       if (tile.crop) return fail("Something is already growing here.");
       if (tile.structure) return fail("There's something in the way.");
+      // Assigned beds (or matching plant plans) quietly top up one seed so the crew keeps sowing.
+      if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) {
+        const assigned = tile.plannedCrop === action.cropId;
+        const planned = (state.plans ?? []).some(
+          (p) => p.x === tile.x && p.z === tile.z && p.kind === "plant" && p.cropId === action.cropId
+        );
+        if ((assigned || planned) && state.coins >= def.seedCost) {
+          spend(state, def.seedCost);
+          state.inventory.seeds[action.cropId] = (state.inventory.seeds[action.cropId] ?? 0) + 1;
+        }
+      }
       if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) return fail(`No ${def.name} seeds — buy some at the market.`);
       const { farmer, riding, heading } = resolveDriver(state, action.farmerId);
       const drill = useImplement(state, farmer, riding, "seed_drill");
@@ -1861,6 +2028,17 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!def) return fail("Unknown fish.");
       if (tile.ground !== "water") return fail("Fish fry need pond water.");
       if (tile.fish) return fail("Fish are already growing in this patch of pond.");
+      // Standing pond plans (or matching stock plans) top up one fry so restocking keeps going.
+      if ((state.inventory.fishFry[action.species] ?? 0) <= 0) {
+        const assigned = tile.plannedFish === action.species;
+        const planned = (state.plans ?? []).some(
+          (p) => p.x === tile.x && p.z === tile.z && p.kind === "stock_fish" && p.fishSpecies === action.species
+        );
+        if ((assigned || planned) && state.coins >= def.fryCost) {
+          spend(state, def.fryCost);
+          state.inventory.fishFry[action.species] = (state.inventory.fishFry[action.species] ?? 0) + 1;
+        }
+      }
       if ((state.inventory.fishFry[action.species] ?? 0) <= 0) return fail(`No ${def.name} fry — buy some at the market.`);
       state.inventory.fishFry[action.species] -= 1;
       tile.fish = { species: action.species, stockedAt: nowMs, growth: 0.05, fedBoost: 0.4, variantSeed: rng() };
@@ -1956,12 +2134,15 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const farmer = findFarmer(state, action.farmerId);
       if (!farmer) return fail("That farmer isn't on the farm.");
       if (farmer.carrying?.kind === "wheat_to_mill" && farmer.carrying.quantity > 0) {
-        return { ok: true, message: `${farmer.name} is already carrying wheat to the windmill.`, sound: "plant" };
+        return { ok: true, message: `${farmer.name} is already carrying grain to the windmill.`, sound: "plant" };
       }
       stashCarry(state, farmer); // drop off any cargo first (may include wheat)
-      const grain = MILL_GRAINS.find((g) => takeFromWarehouse(state, g, 1, "common"));
-      if (!grain) return fail("No wheat or sweet corn in the Warehouse to mill.");
-      farmer.carrying = { kind: "wheat_to_mill", quantity: 1 };
+      const grain = MILL_GRAINS.find(g => state.inventory.harvest[g] > 0);
+      const taken = grain && takeFromWarehouse(state, grain, 1, "common");
+      if (!taken) return fail("No wheat or sweet corn in the Warehouse to mill.");
+      const quality = bestTier(taken);
+      farmer.carrying = { kind: "wheat_to_mill", quantity: 1,
+        ...(grain === "sweet_corn" ? { grain } : {}), ...(quality === "common" ? {} : { quality }) };
       return { ok: true, message: `${farmer.name} picked up ${grain === "wheat" ? "wheat" : "sweet corn"} for the windmill.`, sound: "plant" };
     }
 
@@ -2051,6 +2232,10 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
             crew.hitchedImplement = null;
           }
           state.player.ridingTractor = false;
+          // Climb into the seat: the driver now sits on the pad, not beside it on a bed or pen edge.
+          const seat = driver ?? state.player;
+          seat.x = tile.x + 0.5;
+          seat.z = tile.z + 0.5;
           if (driver) {
             driver.ridingTractor = true;
             if (driver === state.farmers[0]) state.player.ridingTractor = true;
@@ -2265,6 +2450,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (s.type === "barn") return fail("The barn is a permanent farm landmark.");
       if (s.type === "coop" && coopCount(state) <= 1) return fail("Your last Animal House is a permanent farm landmark.");
       const before = snapshotEnclosure(state);
+      packWorkshop(state, tile, nowMs);
       clearBuilding(state, tile);
       let base: string;
       if ((MACHINERY_IDS as string[]).includes(s.type)) {
@@ -2290,6 +2476,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (s && isProtectedStructure(state, s)) return fail("Keep at least one Animal House on the farm.");
       if (s) {
         const before = snapshotEnclosure(state);
+        packWorkshop(state, tile, nowMs);
         clearBuilding(state, tile);
         let base: string;
         if (isMachinery(s.type)) {
@@ -2345,6 +2532,11 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
             z = anchor.z;
           }
         }
+        // Rocks / wild trees under a planned build don't block it — the crew clears them on arrival.
+        const lifted = natureUnderPlan(state, raw.kind, x, z, raw.machineryId);
+        const liftedStructures = lifted.map((t) => t.structure);
+        for (const t of lifted) t.structure = null;
+        try {
         if (raw.kind === "stock_fish") {
           // Fry only go into open pond water.
           if (tile.ground !== "water" || tile.fish) continue;
@@ -2378,6 +2570,9 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
             pendingCostHint = `Planned ${def.name} — farmers will build it once you have ${def.cost} coins.`;
           }
         }
+        } finally {
+          lifted.forEach((t, i) => { t.structure = liftedStructures[i]; });
+        }
         removePlansAt(state, x, z);
         const plan: FarmPlan = {
           id: `plan-${Math.floor(nowMs).toString(36)}-${(planCounter = (planCounter + 1) % 1_000_000).toString(36)}-${Math.floor(rng() * 1e6).toString(36)}`,
@@ -2394,13 +2589,48 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         added++;
       }
       if (added === 0 && cancelled === 0) return fail("No valid spots for those plans.");
-      if (pendingCostHint && added === 1 && cancelled === 0) {
+      // Top up seeds / fry so every named plant & stock plan can actually run.
+      const seedNeed = new Map<CropId, number>();
+      const fryNeed = new Map<FishSpecies, number>();
+      for (const p of state.plans) {
+        if (p.kind === "plant" && p.cropId) seedNeed.set(p.cropId, (seedNeed.get(p.cropId) ?? 0) + 1);
+        if (p.kind === "stock_fish" && p.fishSpecies) fryNeed.set(p.fishSpecies, (fryNeed.get(p.fishSpecies) ?? 0) + 1);
+      }
+      let autoBought = 0;
+      for (const [cropId, need] of seedNeed) {
+        const def = CROP_CATALOG[cropId];
+        if (!def) continue;
+        const have = state.inventory.seeds[cropId] ?? 0;
+        const short = Math.max(0, need - have);
+        const buy = def.seedCost > 0 ? Math.min(short, Math.floor(state.coins / def.seedCost)) : 0;
+        if (buy <= 0) continue;
+        spend(state, def.seedCost * buy);
+        state.inventory.seeds[cropId] = have + buy;
+        autoBought += buy;
+      }
+      for (const [species, need] of fryNeed) {
+        const def = FISH_CATALOG[species];
+        if (!def) continue;
+        const have = state.inventory.fishFry[species] ?? 0;
+        const short = Math.max(0, need - have);
+        const buy = def.fryCost > 0 ? Math.min(short, Math.floor(state.coins / def.fryCost)) : 0;
+        if (buy <= 0) continue;
+        spend(state, def.fryCost * buy);
+        state.inventory.fishFry[species] = have + buy;
+        autoBought += buy;
+      }
+      if (pendingCostHint && added === 1 && cancelled === 0 && autoBought === 0) {
         return { ok: true, message: pendingCostHint, sound: "plant" };
       }
       const parts: string[] = [];
       if (added > 0) parts.push(`Added ${added} plan${added === 1 ? "" : "s"} for your farm crew.`);
       if (cancelled > 0) parts.push(`Cancelled ${cancelled} unbuilt plan${cancelled === 1 ? "" : "s"}.`);
-      return { ok: true, message: parts.join(" "), sound: cancelled > 0 && added === 0 ? "fence" : "plant" };
+      if (autoBought > 0) parts.push(`Auto-bought supplies for the queue.`);
+      return {
+        ok: true,
+        message: parts.join(" "),
+        sound: autoBought > 0 ? "coin" : cancelled > 0 && added === 0 ? "fence" : "plant",
+      };
     }
 
     case "cancel_plan": {
@@ -2419,14 +2649,20 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
     case "hire_farmer": {
       const count = state.farmers.length;
       const cost = getNextFarmerHireCost(count);
-      const entry = FARMER_ROSTER[count];
+      // After a walkout, rehire the first roster hand who isn't on the crew (never a duplicate).
+      const onCrew = new Set(state.farmers.map((f) => f.name));
+      const rosterIndex = FARMER_ROSTER.findIndex((e, i) => i > 0 && !onCrew.has(e.name));
+      const entry = rosterIndex > 0 ? FARMER_ROSTER[rosterIndex] : undefined;
       if (cost === null || !entry) return fail("Your farm crew is full!");
       if (!spend(state, cost)) return fail(`Hiring ${entry.name} costs ${cost} coins.`);
       const spot = findFarmerSpawn(state);
-      const farmer = makeFarmer(count, spot.x, spot.z);
+      const farmer = makeFarmer(rosterIndex, spot.x, spot.z);
+      farmer.nextPaydayAt = nowMs + FARMER_PAY_PERIOD_MS;
+      farmer.missedPaydays = 0;
       state.farmers.push(farmer);
-      pushFarmEvent(state, `${entry.name} joined your farm crew!`, "success", nowMs, "hire");
-      return { ok: true, message: `${entry.name} joined your farm crew!`, sound: "expand", coinsDelta: -cost };
+      const wage = farmerWageCoins(rosterIndex);
+      pushFarmEvent(state, `${entry.name} joined your farm crew! Wage: ${wage} coins every payday.`, "success", nowMs, "hire");
+      return { ok: true, message: `${entry.name} joined your farm crew! (${wage} coins per payday)`, sound: "expand", coinsDelta: -cost };
     }
 
     case "place_machinery": {
@@ -2498,10 +2734,70 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       }
       if (updated === 0) return fail("Select unlocked farm tiles to assign a crop plan.");
       const label = crop === "anything" ? "Anything" : cropName(crop);
+      let boughtNote = "";
+      let coinsDelta = 0;
+      if (crop !== "anything") {
+        const def = CROP_CATALOG[crop];
+        const have = state.inventory.seeds[crop] ?? 0;
+        const short = Math.max(0, updated - have);
+        const affordable = def.seedCost > 0 ? Math.min(short, Math.floor(state.coins / def.seedCost)) : 0;
+        if (affordable > 0) {
+          const cost = def.seedCost * affordable;
+          spend(state, cost);
+          state.inventory.seeds[crop] = have + affordable;
+          coinsDelta = -cost;
+          boughtNote = ` Bought ${affordable} ${def.name} seed${affordable === 1 ? "" : "s"} (−${cost}c).`;
+        } else if (short > 0) {
+          boughtNote = ` Need ${short} more ${def.name} seed${short === 1 ? "" : "s"} — visit the market when you can.`;
+        }
+      }
       return {
         ok: true,
-        message: `Assigned ${updated} field plot${updated === 1 ? "" : "s"} to grow ${label}.`,
-        sound: "plant",
+        message: `Assigned ${updated} field plot${updated === 1 ? "" : "s"} to grow ${label}.${boughtNote}`,
+        sound: coinsDelta < 0 ? "coin" : "plant",
+        coinsDelta: coinsDelta || undefined,
+      };
+    }
+
+    case "set_pond_fish": {
+      const species = action.species && FISH_CATALOG[action.species] ? action.species : null;
+      let updated = 0;
+      let empty = 0;
+      for (const pt of action.tiles) {
+        const tile = getTile(state, Math.floor(pt.x), Math.floor(pt.z));
+        if (!tile || !isUnlocked(state, tile) || tile.ground !== "water") continue;
+        tile.plannedFish = species;
+        updated++;
+        if (!tile.fish) empty++;
+      }
+      if (updated === 0) return fail("Select unlocked pond tiles to assign a fish plan.");
+      if (!species) {
+        return {
+          ok: true,
+          message: `Cleared the fish plan on ${updated} pond tile${updated === 1 ? "" : "s"}.`,
+          sound: "water",
+        };
+      }
+      const def = FISH_CATALOG[species];
+      const have = state.inventory.fishFry[species] ?? 0;
+      const short = Math.max(0, empty - have);
+      const affordable = def.fryCost > 0 ? Math.min(short, Math.floor(state.coins / def.fryCost)) : 0;
+      let boughtNote = "";
+      let coinsDelta = 0;
+      if (affordable > 0) {
+        const cost = def.fryCost * affordable;
+        spend(state, cost);
+        state.inventory.fishFry[species] = have + affordable;
+        coinsDelta = -cost;
+        boughtNote = ` Bought ${affordable} ${def.name} fry (−${cost}c).`;
+      } else if (short > 0) {
+        boughtNote = ` Need ${short} more ${def.name} fry — visit the market when you can.`;
+      }
+      return {
+        ok: true,
+        message: `Assigned ${updated} pond tile${updated === 1 ? "" : "s"} to raise ${def.name}.${boughtNote}`,
+        sound: coinsDelta < 0 ? "coin" : "water",
+        coinsDelta: coinsDelta || undefined,
       };
     }
 
@@ -2510,7 +2806,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (!a) return fail("That animal isn't here.");
       const def = ANIMAL_CATALOG[a.species];
       const parts: string[] = [];
-      if (a.productReady && def.productId) {
+      if (a.productReady && def.productId && canAnimalGiveProduct(a)) {
         const collector = findFarmer(state, action.farmerId);
         // Lineage traits (Rich Milk, Fluffy, Golden Clutch) favour Fine & Heirloom goods.
         const quality = rollAnimalProductQuality(a, hash01(state.seed, Math.floor(nowMs / 1000), Math.floor(a.variantSeed * 1e6), 0x9e11));
@@ -2630,11 +2926,12 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       spend(state, def.buyPrice);
       const name = uniqueAnimalName(state, action.species, rng);
       const id = `animal-${Math.floor(nowMs).toString(36)}-${state.animals.length}-${Math.floor(rng() * 1e6).toString(36)}`;
-      const animal = makeAnimal(id, action.species, name, spot.x, spot.z, rng(), 0.1, [rollPurchasedTrait(action.species, rng())]);
+      const sex = pickBalancedSex(state, action.species, rng());
+      const animal = makeAnimal(id, action.species, name, spot.x, spot.z, rng(), 0.1, [rollPurchasedTrait(action.species, rng())], sex);
       state.animals.push(animal);
       recomputeEnclosures(state);
       const home = animal.enclosed ? "settled into the pen" : "is waiting by the coop — fence them in!";
-      pushFarmEvent(state, `Welcome ${name} the ${def.name}!`, "success", nowMs, "animal");
+      pushFarmEvent(state, `Welcome ${name} the ${sex === "male" ? "male" : "female"} ${def.name}!`, "success", nowMs, "animal");
       return { ok: true, message: `${name} the ${def.name} ${home}`, sound: SPECIES_SOUND[action.species], coinsDelta: -def.buyPrice };
     }
 
@@ -2899,6 +3196,12 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       return { ok: true, sound: "fence", message };
     }
 
+    case "set_basket_line": {
+      const tile = anchorTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      return setBasketLine(state, tile, action);
+    }
+
     case "pickup_workshop_input":
       return pickupWorkshopInput(state, findFarmer(state, action.farmerId), action.targetType, action.itemId);
 
@@ -2923,14 +3226,9 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
     case "deliver_merchant_trade":
       return deliverMerchantTrade(state, findFarmer(state, action.farmerId), nowMs);
 
-    case "spawn_merchant_debug": {
-      const cart = spawnMerchantCart(state, nowMs, Math.floor(nowMs / 1000));
-      return {
-        ok: true,
-        sound: "event",
-        message: `${cart.traderName} arrived at the south gate asking for ${cart.requestQty} ${itemName(cart.requestItem)}!`,
-      };
-    }
+    case "spawn_merchant_debug":
+      state.merchantCart = null;
+      return { ok: false, message: "The traveling merchant cart has been retired from the meadow." };
 
     case "complete_village_order":
       return completeVillageOrder(state, action.orderId, nowMs);
@@ -2971,9 +3269,14 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.wildflower = Math.min(tile.wildflower ?? 0, 0.1);
       recomputeIrrigation(state, nowMs);
       removePlansAt(state, tile.x, tile.z);
-      const msg = tile.ditchWet
+      const besideCrop = tile.crop ? ` The ${cropName(tile.crop.id)} keeps growing beside the furrow.` : "";
+      const underSprinkler =
+        tile.structure?.type === "sprinkler" ? " The Brass Sprinkler draws straight from the furrow." : "";
+      const msg = (tile.ditchWet
         ? "Dug an irrigation ditch — pond water is flowing in!"
-        : "Dug an irrigation ditch. Connect it downhill to the pond (or a Shoreline Pump) to fill it.";
+        : "Dug an irrigation ditch. Connect it downhill to the pond (or a Shoreline Pump) to fill it.") +
+        besideCrop +
+        underSprinkler;
       return { ok: true, message: msg, sound: "till", coinsDelta: -DITCH_COST };
     }
 
@@ -2990,6 +3293,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.moisture = 1;
       tile.crop = null;
       tile.plannedCrop = null;
+      tile.plannedFish = null;
       tile.pest = null;
       tile.flooded = false;
       tile.onFire = false;
@@ -3023,6 +3327,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.elevation = computeTerrainElevation(tile.x, tile.z, state.seed);
       tile.moisture = 0.55;
       tile.fish = null;
+      tile.plannedFish = null;
       tile.flooded = false;
       tile.fertility = Math.min(1, (tile.fertility ?? 0.72) + 0.08);
       recomputeIrrigation(state, nowMs);
@@ -3074,6 +3379,17 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.structure.overgrown = false;
       const clip = feedNearestCompost(state, tile.x, tile.z) ? " Clippings went into the Compost Tumbler." : "";
       return { ok: true, message: "Trimmed the hedgerow neat and tidy." + clip, sound: "plant" };
+    }
+
+    case "clear_weeds": {
+      const tile = landTile(state, action.x, action.z);
+      if (isResult(tile)) return tile;
+      if (!isClearableWeedTile(state, tile)) {
+        return fail("Nothing weedy to clear beside the beds or buildings here.");
+      }
+      clearWeedTile(tile);
+      const clip = feedNearestCompost(state, tile.x, tile.z) ? " Clippings went into the Compost Tumbler." : "";
+      return { ok: true, message: "Cleared the weeds beside the farm." + clip, sound: "till" };
     }
 
     case "buy_implement": {

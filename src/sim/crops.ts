@@ -209,6 +209,20 @@ function inSprinklerSpray(sprinklers: MachineContext["sprinklers"], x: number, z
 /** Soil above this moisture grows lush (×1.35); below it crops crawl (×0.55). */
 export const MOIST_SOIL_GROWTH = 1.35;
 export const DRY_SOIL_GROWTH = 0.55;
+/** Neglected beds below this moisture are parched: growth nearly stalls until watered. */
+export const PARCHED_MOISTURE = 0.18;
+export const PARCHED_SOIL_GROWTH = 0.35;
+/** Stressed, parched plants draw pests this many times more often. */
+export const PARCHED_PEST_MULT = 1.5;
+/** Growing beds that must be parched at once before the crew gets a heads-up toast. */
+export const PARCHED_ALERT_BEDS = 3;
+/** Quiet window between parched-bed toasts. */
+export const PARCHED_ALERT_WINDOW_MS = 240_000;
+
+/** Is this planted bed parched from neglect (and still growing)? */
+export function isParchedBed(tile: FarmTile): boolean {
+  return !!tile.crop && tile.crop.growth < 1 && tile.ground === "soil" && tile.moisture < PARCHED_MOISTURE;
+}
 export const SPRINKLER_MIST_GROWTH = 1.18;
 export const WARM_SUN_GROWTH = 1.2;
 export const RAIN_GROWTH = 1.25;
@@ -620,6 +634,7 @@ export function computeCropEnvironment(
 
   // 1. Soil moisture
   if (tile.moisture > WATERED_THRESHOLD) apply(MOIST_SOIL_GROWTH, "Moist Soil");
+  else if (tile.moisture < PARCHED_MOISTURE) apply(PARCHED_SOIL_GROWTH, "Parched Soil");
   else apply(DRY_SOIL_GROWTH, "Dry Soil");
 
   // 2. Sprinkler microclimate
@@ -715,6 +730,124 @@ export function computeCropEnvironment(
   return { multiplier: mult, factors };
 }
 
+/* ------------------------------------------------------------------ */
+/* Thrilling pest surges (Pest Raid / Crow Flock world events)          */
+/* ------------------------------------------------------------------ */
+
+/** Pest Raid: pests arrive this many times more often on every bed. */
+export const PEST_RAID_SPAWN_MULT = 5;
+/** Crow Flock: crows land on grain, orchard & ripening beds this many times more often. */
+export const CROW_FLOCK_SPAWN_MULT = 4;
+/** Pests (or crows) that swarm in the instant a raid / flock begins. */
+export const PEST_RAID_INITIAL_PESTS = 8;
+export const CROW_FLOCK_INITIAL_CROWS = 6;
+/** Surge pests arrive a little bolder than everyday ones. */
+export const SURGE_PEST_SEVERITY = 0.35;
+/** Untended pests worsen this much faster while a surge event runs. */
+const SURGE_SEVERITY_GROWTH = 1.6;
+
+/** Crows favour grain, orchard trees and ripening beds. */
+export function isCrowBait(tile: FarmTile): boolean {
+  const crop = tile.crop;
+  if (!crop) return false;
+  const def = CROP_CATALOG[crop.id];
+  return crop.growth >= 0.55 || !!def?.isTree || def?.category === "grain";
+}
+
+/**
+ * A wave of pests lands at once (Pest Raid → mixed pests, Crow Flock → crows
+ * on crow bait). Eco-guardians, owls and guard geese still protect their beds.
+ * Returns how many pests arrived.
+ */
+export function spawnPestSurge(
+  state: FarmState,
+  nowMs: number,
+  rng: () => number,
+  opts: { count: number; crowsOnly?: boolean }
+): number {
+  const unlocked = new Set(state.unlockedParcels);
+  const beds = state.tiles.filter((t) => unlocked.has(t.parcelId) && t.crop && !t.pest && (!opts.crowsOnly || isCrowBait(t)));
+  if (beds.length === 0 || opts.count <= 0) return 0;
+  const structures = collectStructures(state);
+  const night = isNightTime(state.clock.timeOfDay);
+  const geese = collectGuardGeese(state);
+  const hedgehogs = hasScrapbook(state, "sketch_hedgehog");
+  // Fisher–Yates shuffle so the swarm scatters across the farm.
+  for (let i = beds.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [beds[i], beds[j]] = [beds[j], beds[i]];
+  }
+  let arrived = 0;
+  for (const t of beds) {
+    if (arrived >= opts.count) break;
+    const type: PestType | null = opts.crowsOnly ? "crow" : choosePest(t, rng, hedgehogs);
+    if (!type) continue;
+    if (type === "crow" && withinRadius(geese, t.x, t.z, GOOSE_GUARD_RADIUS)) continue;
+    if (isPestGuarded(structures, type, t.x, t.z, night)) continue;
+    t.pest = { type, spawnedAt: nowMs, severity: SURGE_PEST_SEVERITY };
+    arrived++;
+  }
+  return arrived;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wild trees: age, winter-kill & stumps                               */
+/* ------------------------------------------------------------------ */
+
+/** Seconds for a wild sapling to become an elder tree (≈ 3 farm years). */
+export const WILD_TREE_MATURE_SECONDS = 3 * 4 * 4 * 720;
+/** Base per-second winter-kill hazard for an elder tree in a blizzard (scaled by age²). */
+export const TREE_BLIZZARD_KILL_RATE = 1 / 6000;
+/** Winter storms are harsh too, just less so. */
+export const TREE_WINTER_STORM_KILL_RATE = 1 / 20000;
+/** Mean seconds a dead stump stands before crumbling back into meadow (≈ 2 farm days). */
+export const DEAD_TREE_ROT_SECONDS = 2 * 720;
+/** Cozy cap: never more than this many dead trees on the farm at once. */
+export const MAX_DEAD_TREES = 3;
+/** Young saplings (below this age) bend with the snow instead of dying. */
+const TREE_KILL_MIN_AGE = 0.25;
+
+/** Initial maturity for wild trees on older saves / fresh maps (deterministic per tile). */
+export function initialTreeAge(seed: number, x: number, z: number): number {
+  return 0.35 + hash01(seed ?? 0, x, z, 0x7aee) * 0.6;
+}
+
+/**
+ * Wild trees slowly age; a harsh winter (blizzards, winter storms) can kill
+ * an old tree, which stands as a bare stump (`treeDead`) until it crumbles.
+ * Uses hashed randomness so it never disturbs the crop RNG sequence.
+ */
+function tickWildTree(state: FarmState, tile: FarmTile, dt: number, nowMs: number, season: string, deadCount: { n: number }): void {
+  const s = tile.structure;
+  if (!s || s.type !== "wild_tree" || s.isPart) return;
+  if (typeof s.treeAge !== "number" || !Number.isFinite(s.treeAge)) s.treeAge = initialTreeAge(state.seed, tile.x, tile.z);
+  const roll = hash01(state.seed ?? 0, tile.x, tile.z, Math.floor(nowMs / 250), 0x7ead);
+  if (s.treeDead) {
+    if (roll < 1 - Math.exp(-dt / DEAD_TREE_ROT_SECONDS)) {
+      tile.structure = null;
+      deadCount.n = Math.max(0, deadCount.n - 1);
+      if (tile.ground === "soil") tile.ground = "grass";
+      if (!hasRecentEvent(state, "tree-stump", 120_000, nowMs)) {
+        pushFarmEvent(state, "An old tree stump crumbled back into the meadow.", "info", nowMs, "tree-stump");
+      }
+    }
+    return;
+  }
+  s.treeAge = clamp(s.treeAge + dt / WILD_TREE_MATURE_SECONDS, 0, 1);
+  if (season !== "winter" || s.treeAge < TREE_KILL_MIN_AGE || deadCount.n >= MAX_DEAD_TREES) return;
+  const weather = state.clock.weather;
+  const base = weather === "blizzard" ? TREE_BLIZZARD_KILL_RATE : weather === "storm" ? TREE_WINTER_STORM_KILL_RATE : 0;
+  if (base <= 0) return;
+  const hazard = base * s.treeAge * s.treeAge * dt;
+  if (roll < hazard) {
+    s.treeDead = true;
+    deadCount.n++;
+    if (!hasRecentEvent(state, "tree-dead", 60_000, nowMs)) {
+      pushFarmEvent(state, "An old wild tree didn't survive the harsh winter — only a bare trunk remains.", "warn", nowMs, "tree-dead");
+    }
+  }
+}
+
 function choosePest(tile: FarmTile, rng: () => number, hedgehogs = false): PestType | null {
   const crop = tile.crop;
   if (!crop) return null;
@@ -790,6 +923,12 @@ export function tickCropsAndFlora(
   const hedgehogSketch = hasScrapbook(state, "sketch_hedgehog");
   const geese = collectGuardGeese(state);
   const rootingPigs = collectSpeciesTiles(state, "pig", PASTURE_COMPOST_MIN_HAPPINESS);
+  // Thrilling surges: a Pest Raid floods every bed, a Crow Flock targets grain & orchards.
+  const pestRaid = isWorldEventActive(state, "pest_raid", nowMs);
+  const crowFlock = isWorldEventActive(state, "crow_flock", nowMs);
+  let parchedBeds = 0;
+  const deadTrees = { n: 0 };
+  for (const t of state.tiles) if (t.structure?.type === "wild_tree" && t.structure.treeDead && !t.structure.isPart) deadTrees.n++;
 
   for (const tile of state.tiles) {
     if (!unlocked.has(tile.parcelId)) continue;
@@ -797,6 +936,7 @@ export function tickCropsAndFlora(
       tile.moisture = 1;
       continue;
     }
+    if (tile.structure?.type === "wild_tree") tickWildTree(state, tile, dt, nowMs, season, deadTrees);
 
     // ---- Irrigation ditches & hedgerows bookkeeping ----
     if (tile.hasDitch) {
@@ -887,12 +1027,15 @@ export function tickCropsAndFlora(
             state.stats.pestsCleared++;
           }
         } else {
-          p.severity = Math.min(1, p.severity + dt * 0.003);
+          p.severity = Math.min(1, p.severity + dt * 0.003 * (pestRaid || crowFlock ? SURGE_SEVERITY_GROWTH : 1));
         }
       } else {
-        const chance = (dt / 5000) * (night ? 1.2 : 1);
+        const flockBait = crowFlock && isCrowBait(tile);
+        const surge = pestRaid ? PEST_RAID_SPAWN_MULT : flockBait ? CROW_FLOCK_SPAWN_MULT : 1;
+        const parched = tile.ground === "soil" && m < PARCHED_MOISTURE ? PARCHED_PEST_MULT : 1;
+        const chance = (dt / 5000) * (night ? 1.2 : 1) * surge * parched;
         if (rng() < chance) {
-          const type = choosePest(tile, rng, hedgehogSketch);
+          const type = flockBait ? "crow" : choosePest(tile, rng, hedgehogSketch);
           const honked = type === "crow" && withinRadius(geese, tile.x, tile.z, GOOSE_GUARD_RADIUS);
           if (type && !honked && !isPestGuarded(structures, type, tile.x, tile.z, night, boosted)) {
             tile.pest = { type, spawnedAt: nowMs, severity: 0.25 };
@@ -919,6 +1062,18 @@ export function tickCropsAndFlora(
     }
 
     tile.moisture = clamp(m, tile.ground === "soil" ? 0.08 : 0.12, 1);
+    if (isParchedBed(tile)) parchedBeds++;
+  }
+
+  // ---- Neglect heads-up: several growing beds have gone parched ----
+  if (parchedBeds >= PARCHED_ALERT_BEDS && !hasRecentEvent(state, "parched", PARCHED_ALERT_WINDOW_MS, nowMs)) {
+    pushFarmEvent(
+      state,
+      `${parchedBeds} beds are parched and have nearly stopped growing — water them (or dig a ditch) and they'll bounce right back.`,
+      "warn",
+      nowMs,
+      "parched"
+    );
   }
 
   // ---- Autumn leaves & storm silt occasionally clog one wet ditch ----
