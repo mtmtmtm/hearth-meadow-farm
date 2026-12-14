@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { loadCloudFarm, saveCloudFarm } from "@/lib/cloudSave";
 import { saveSharedFarm } from "@/lib/farmStore";
+import { markAccountTipped } from "@/lib/supporters";
 import type { FarmState } from "@/lib/types";
 
 export async function GET() {
@@ -36,6 +37,14 @@ export async function PUT(request: Request) {
 
     const ownerName = session.user.name?.trim() || body.farm.ownerName;
     const record = await saveCloudFarm(session.user.id, body.farm, { ownerName });
+
+    if (typeof body.farm.supporterTippedAt === "number" && body.farm.supporterTippedAt > 0) {
+      try {
+        await markAccountTipped(session.user.id, { tippedAt: body.farm.supporterTippedAt });
+      } catch {
+        // Best-effort sync of pre-login tip flag to account supporter record.
+      }
+    }
 
     // Keep the public neighbor listing in sync when possible (KV optional).
     try {

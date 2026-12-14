@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useSession } from "next-auth/react";
 import { CableCar, Droplets, Fence, Layers, Locate, Minus, Mountain, Plus, Sprout, X } from "lucide-react";
 import { LogisticsBoard } from "./BasketLines";
 import { PenBoard } from "./PenHealth";
@@ -17,6 +18,7 @@ import type {
   ToolMode,
   WelcomeBackSummary,
 } from "@/lib/types";
+import { FiveMinPromptModal } from "@/components/hud/FiveMinPromptModal";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { InspectorPanel } from "@/components/hud/InspectorPanel";
 import { JournalModal } from "@/components/hud/JournalModal";
@@ -258,7 +260,41 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const [noteName, setNoteName] = useState("");
   const [noteText, setNoteText] = useState("");
   const [coffeeEnabled, setCoffeeEnabled] = useState(false);
+  const [coffeeCurrency, setCoffeeCurrency] = useState("usd");
+  const [coffeeDefaultCents, setCoffeeDefaultCents] = useState(500);
+  const [coffeeOptionsCents, setCoffeeOptionsCents] = useState<number[]>([300, 500, 1000]);
+  const [coffeeStatusLoaded, setCoffeeStatusLoaded] = useState(false);
+  const [accountHasTipped, setAccountHasTipped] = useState(false);
+  const [localTipped, setLocalTipped] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem("hearth-meadow-tipped-v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [googleConfigured, setGoogleConfigured] = useState(true);
+  const [fiveMinPromptOpen, setFiveMinPromptOpen] = useState(false);
+  const [fiveMinDismissed, setFiveMinDismissed] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem("hearth-meadow-5min-prompt-dismissed-v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [playtimeMs, setPlaytimeMs] = useState(() => {
+    if (typeof window === "undefined") return 0;
+    try {
+      const saved = Number(window.localStorage.getItem("hearth-meadow-playtime-ms-v1") ?? "0");
+      return Number.isFinite(saved) && saved > 0 ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
   const [coffeeNotice, setCoffeeNotice] = useState<string | null>(null);
+  const { data: authSession, status: authStatus } = useSession();
+  const signedIn = authStatus === "authenticated" && !!authSession?.user;
 
   // Return from Google OAuth with ?neighbors=1 and reopen the visit sheet.
   useEffect(() => {
@@ -273,34 +309,114 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
 
   useEffect(() => {
     let cancelled = false;
-    void fetch("/api/coffee/status")
-      .then((res) => res.json())
-      .then((data: { configured?: boolean }) => {
-        if (!cancelled) setCoffeeEnabled(Boolean(data.configured));
-      })
-      .catch(() => {
-        if (!cancelled) setCoffeeEnabled(false);
-      });
+    void Promise.all([
+      fetch("/api/coffee/status", { cache: "no-store" })
+        .then(
+          (res) =>
+            res.json() as Promise<{
+              configured?: boolean;
+              hasTipped?: boolean;
+              currency?: string;
+              defaultAmountCents?: number;
+              amountOptionsCents?: number[];
+            }>
+        )
+        .catch(() => ({ configured: false, hasTipped: false }) as {
+          configured?: boolean;
+          hasTipped?: boolean;
+          currency?: string;
+          defaultAmountCents?: number;
+          amountOptionsCents?: number[];
+        }),
+      fetch("/api/auth/session-status", { cache: "no-store" })
+        .then((res) => res.json() as Promise<{ googleConfigured?: boolean }>)
+        .catch(() => ({ googleConfigured: false })),
+    ]).then(([coffeeData, authData]) => {
+      if (cancelled) return;
+      setCoffeeEnabled(Boolean(coffeeData.configured));
+      if (coffeeData.currency) setCoffeeCurrency(coffeeData.currency);
+      if (typeof coffeeData.defaultAmountCents === "number") setCoffeeDefaultCents(coffeeData.defaultAmountCents);
+      if (Array.isArray(coffeeData.amountOptionsCents) && coffeeData.amountOptionsCents.length > 0) {
+        setCoffeeOptionsCents(coffeeData.amountOptionsCents);
+      }
+      if (coffeeData.hasTipped) {
+        setAccountHasTipped(true);
+        state.supporterTippedAt ||= Date.now();
+        try {
+          window.localStorage.setItem("hearth-meadow-tipped-v1", "1");
+        } catch {
+          // ignore storage errors
+        }
+      }
+      setGoogleConfigured(authData.googleConfigured !== false);
+      setCoffeeStatusLoaded(true);
+    });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [signedIn, state]);
 
-  // Stripe Checkout return: thank-you / cancel banners.
+  // Stripe Checkout return: thank-you / cancel banners + permanent tip recording.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     const coffee = params.get("coffee");
     if (coffee !== "thanks" && coffee !== "cancel") return;
+    const sessionId = params.get("session_id");
     setCoffeeNotice(
       coffee === "thanks"
         ? "Thank you for the coffee — the meadow appreciates you."
         : "Coffee checkout cancelled. The kettle stays warm."
     );
+    if (coffee === "thanks") {
+      setLocalTipped(true);
+      setAccountHasTipped(true);
+      setFiveMinPromptOpen(false);
+      state.supporterTippedAt ||= Date.now();
+      try {
+        window.localStorage.setItem("hearth-meadow-tipped-v1", "1");
+      } catch {
+        // ignore storage errors
+      }
+      if (sessionId) {
+        void fetch("/api/coffee/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId }),
+        }).catch(() => undefined);
+      }
+    }
     params.delete("coffee");
+    params.delete("session_id");
     const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", next);
-  }, []);
+  }, [state]);
+
+  const hasTipped =
+    accountHasTipped ||
+    localTipped ||
+    Boolean(typeof state.supporterTippedAt === "number" && state.supporterTippedAt > 0);
+
+  // Track active playtime (5 min threshold for Google login & tips recommendation).
+  useEffect(() => {
+    if (typeof window === "undefined" || isVisiting) return;
+    const FIVE_MIN_MS = 5 * 60 * 1000;
+    if (playtimeMs >= FIVE_MIN_MS) return;
+    const TICK_MS = 5000;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      setPlaytimeMs((prev) => {
+        const next = prev + TICK_MS;
+        try {
+          window.localStorage.setItem("hearth-meadow-playtime-ms-v1", String(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+    }, TICK_MS);
+    return () => window.clearInterval(interval);
+  }, [isVisiting, playtimeMs]);
 
   useEffect(() => {
     if (!coffeeNotice) return;
@@ -308,7 +424,40 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
     return () => window.clearTimeout(timer);
   }, [coffeeNotice]);
 
-  const modalOpen = shopOpen || neighborsOpen || noteOpen || journalOpen || welcomeBack !== null;
+  const otherModalOpen = shopOpen || neighborsOpen || noteOpen || journalOpen || welcomeBack !== null;
+  const modalOpen = otherModalOpen || fiveMinPromptOpen;
+
+  const promptShowLogin = !signedIn && googleConfigured;
+  const promptShowTip = coffeeEnabled && !hasTipped;
+
+  useEffect(() => {
+    const FIVE_MIN_MS = 5 * 60 * 1000;
+    if (isVisiting || fiveMinDismissed || fiveMinPromptOpen || otherModalOpen) return;
+    if (authStatus === "loading" || !coffeeStatusLoaded) return;
+    if (playtimeMs < FIVE_MIN_MS) return;
+    if (!promptShowLogin && !promptShowTip) return;
+    setFiveMinPromptOpen(true);
+  }, [
+    authStatus,
+    coffeeStatusLoaded,
+    fiveMinDismissed,
+    fiveMinPromptOpen,
+    isVisiting,
+    otherModalOpen,
+    playtimeMs,
+    promptShowLogin,
+    promptShowTip,
+  ]);
+
+  const dismissFiveMinPrompt = () => {
+    setFiveMinPromptOpen(false);
+    setFiveMinDismissed(true);
+    try {
+      window.localStorage.setItem("hearth-meadow-5min-prompt-dismissed-v1", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const acceptSuggestion = (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => {
     if (suggestion.cropId) onSelectedCropChange(suggestion.cropId);
@@ -785,6 +934,15 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       {welcomeBack && (
         <WelcomeBackModal summary={welcomeBack} onDismiss={onDismissWelcomeBack} onAcceptSuggestion={acceptSuggestion} />
       )}
+      <FiveMinPromptModal
+        open={fiveMinPromptOpen}
+        showLogin={promptShowLogin}
+        showTip={promptShowTip}
+        currency={coffeeCurrency}
+        amountOptionsCents={coffeeOptionsCents}
+        defaultAmountCents={coffeeDefaultCents}
+        onDismiss={dismissFiveMinPrompt}
+      />
 
       {noteOpen && (
         <div

@@ -894,6 +894,8 @@ export interface FarmState {
   activeEvent?: FarmWorldEvent | null;
   /** Timestamp (ms) after which the next organic world event may roll */
   nextEventAt?: number;
+  /** Timestamp (ms) when this player tipped — suppresses future tip prompts */
+  supporterTippedAt?: number;
   /** Always-hands-off farmer crew (farmers[0] is synced to player) */
   farmers: FarmerAgent[];
   /** Blueprints placed by the user for farmers to walk over and finish */

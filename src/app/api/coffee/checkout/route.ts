@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
+import { auth } from "@/auth";
 import {
   coffeeConfigured,
   coffeeCurrency,
@@ -34,6 +35,8 @@ export async function POST(req: NextRequest) {
   const { success, cancel } = coffeeReturnUrls(origin);
 
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!.trim());
+  const authSession = await auth().catch(() => null);
+  const userId = authSession?.user?.id ?? undefined;
 
   try {
     const session = await stripe.checkout.sessions.create({
@@ -42,6 +45,7 @@ export async function POST(req: NextRequest) {
       billing_address_collection: "auto",
       // Tip flow: skip Stripe Managed Payments product-tax requirements.
       managed_payments: { enabled: false },
+      ...(userId ? { client_reference_id: userId } : {}),
       line_items: [
         {
           quantity: 1,
@@ -60,6 +64,7 @@ export async function POST(req: NextRequest) {
       metadata: {
         kind: "buy_me_a_coffee",
         amount_cents: String(amountCents),
+        ...(userId ? { user_id: userId } : {}),
       },
     });
 

@@ -35,7 +35,7 @@ export function resolveCoffeeAmountCents(requested?: number | null): number {
 export function coffeeReturnUrls(origin?: string | null): { success: string; cancel: string } {
   const base = (origin?.trim() || SITE_URL).replace(/\/$/, "");
   return {
-    success: `${base}/?coffee=thanks`,
+    success: `${base}/?coffee=thanks&session_id={CHECKOUT_SESSION_ID}`,
     cancel: `${base}/?coffee=cancel`,
   };
 }
