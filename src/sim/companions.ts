@@ -13,6 +13,7 @@ import { COMPANION_CATALOG, COMPANION_NAMES, CROP_CATALOG } from "../lib/catalog
 import { guideAnimalHome, herdingDestination, settleHerdedAnimal } from "./animals";
 import { DIRS4 } from "./enclosure";
 import { clamp, createRng, hash32, hasRecentEvent, isNightTime, isRainy, pushFarmEvent } from "./weather";
+import { loyalDogFarmer } from "./livingHooks";
 
 /* ------------------------------------------------------------------ */
 /* Free-roaming farm dogs & cats                                       */
@@ -502,6 +503,16 @@ function busyFarmer(ctx: CompanionContext, c: CompanionInstance) {
 function chooseLeisure(ctx: CompanionContext, c: CompanionInstance): void {
   const r = ctx.rng();
   if (c.species === "dog") {
+    // Living Meadow: a loyal dog shadows its bonded farmer much more often.
+    const loyal = loyalDogFarmer(ctx.state, c.id);
+    if (loyal && r < 0.3 + loyal.loyalty / 250) {
+      const bonded = (ctx.state.farmers ?? []).find((f) => f.id === loyal.farmerId);
+      if (bonded && canCompanionOccupy(ctx.state, Math.floor(bonded.x), Math.floor(bonded.z))) {
+        followFarmers.set(c, bonded.id);
+        enter(c, "following_farmer", `Loyally at ${bonded.name}'s heel`, 14 + ctx.rng() * 12);
+        return;
+      }
+    }
     const farmer = r < 0.3 ? busyFarmer(ctx, c) : null;
     if (farmer) {
       followFarmers.set(c, farmer.id);

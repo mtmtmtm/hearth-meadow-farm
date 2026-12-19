@@ -1,6 +1,7 @@
 import { resolveStructureAnchor, type FarmState } from "../lib/types";
 import { FISH_CATALOG, MACHINERY_CATALOG } from "../lib/catalog";
 import { eventFishGrowthMultiplier } from "./events";
+import { pondGrowthFactor } from "./livingHooks";
 
 /** Seconds for a full warehouse-feed boost (fedBoost = 1) to fade away. */
 export const FISH_FED_BOOST_DECAY_SECONDS = 240;
@@ -62,7 +63,7 @@ export function tickPondFish(state: FarmState, dtSeconds: number, nowMs: number)
   const weatherMult = weather === "rain" ? 1.25 : weather === "storm" ? 1.15 : 1.0;
   const booths = collectBooths(state, unlocked, nowMs);
   // Sunbreak Rainbow (+40%). Splashing ducks aerate ponds via fedBoost (animals.ts).
-  const eventMult = eventFishGrowthMultiplier(state, nowMs);
+  const eventMult = eventFishGrowthMultiplier(state, nowMs) * pondGrowthFactor(state);
 
   for (const tile of state.tiles) {
     const fish = tile.fish;

@@ -7,6 +7,7 @@ import { LogisticsBoard } from "./BasketLines";
 import { PenBoard } from "./PenHealth";
 import { penReports } from "@/sim/animals";
 import type {
+  ActionResult,
   ActivityToast,
   CropId,
   FarmState,
@@ -21,7 +22,7 @@ import type {
 import { FiveMinPromptModal } from "@/components/hud/FiveMinPromptModal";
 import { Hotbar } from "@/components/hud/Hotbar";
 import { InspectorPanel } from "@/components/hud/InspectorPanel";
-import { JournalModal } from "@/components/hud/JournalModal";
+import { JournalModal, type JournalTab } from "@/components/hud/JournalModal";
 import { NeighborsModal } from "@/components/hud/NeighborsModal";
 import { ShopModal, type ShopTab } from "@/components/hud/ShopModal";
 import { readNextBeat, TopBar } from "@/components/hud/TopBar";
@@ -44,7 +45,7 @@ export interface FarmHUDProps {
   hoveredTile: { x: number; z: number } | null;
   muted: boolean;
   onToggleMute: () => void;
-  onAction: (action: PlayerAction) => void;
+  onAction: (action: PlayerAction) => ActionResult;
   isVisiting: boolean;
   visitingFarmLabel?: string;
   onVisitFarm: (farmId: string) => Promise<void>;
@@ -252,6 +253,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
   const onSelectedFieldCropChange = props.onSelectedFieldCropChange ?? setFallbackFieldCrop;
 
   const [journalOpen, setJournalOpen] = useState(false);
+  const [journalTab, setJournalTab] = useState<JournalTab>("orders");
   const [shopOpen, setShopOpen] = useState(false);
   const [shopTab, setShopTab] = useState<ShopTab>("market");
   const [neighborsOpen, setNeighborsOpen] = useState(false);
@@ -635,7 +637,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         }}
         onOpenFarmers={() => openShop("farmers")}
         onOpenFeed={() => openShop("animals")}
-        onOpenJournal={() => {
+        onOpenJournal={(section) => {
+          if (section) setJournalTab(section);
           onUiClick?.("open");
           setJournalOpen(true);
         }}
@@ -913,6 +916,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       <NeighborsModal
         open={neighborsOpen}
         state={state}
+        onAction={isVisiting ? undefined : onAction}
         onClose={() => {
           onUiClick?.("close");
           setNeighborsOpen(false);
@@ -923,6 +927,8 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
       />
       <JournalModal
         open={journalOpen}
+        tab={journalTab}
+        setTab={setJournalTab}
         state={state}
         isVisiting={isVisiting}
         onClose={() => {
@@ -932,7 +938,7 @@ export default function FarmHUD(props: FarmHUDProps): React.JSX.Element {
         onAction={onAction}
       />
       {welcomeBack && (
-        <WelcomeBackModal summary={welcomeBack} onDismiss={onDismissWelcomeBack} onAcceptSuggestion={acceptSuggestion} />
+        <WelcomeBackModal summary={welcomeBack} chronicleStory={welcomeBack.chronicleStory} onDismiss={onDismissWelcomeBack} onAcceptSuggestion={acceptSuggestion} />
       )}
       <FiveMinPromptModal
         open={fiveMinPromptOpen}

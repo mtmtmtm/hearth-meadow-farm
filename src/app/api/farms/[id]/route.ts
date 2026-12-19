@@ -10,7 +10,13 @@ export async function GET(
   if (!farm) {
     return NextResponse.json({ error: "Farm not found" }, { status: 404 });
   }
-  return NextResponse.json({ farm });
+  // Cloud recovery also reads this record. Redact only the visitor response,
+  // leaving private trade receipts, farm history and account flags on the owner's save.
+  const snapshot = { ...farm };
+  delete snapshot.village;
+  delete snapshot.chronicle;
+  delete snapshot.supporterTippedAt;
+  return NextResponse.json({ farm: snapshot });
 }
 
 export async function POST(

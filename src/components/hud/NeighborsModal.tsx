@@ -1,25 +1,31 @@
 "use client";
 
 import { fetchNeighborDirectory } from "@/lib/persistence";
-import type { FarmState, NeighborFarmSummary, WeatherType } from "@/lib/types";
+import type { FarmState, NeighborFarmSummary, PlayerAction, WeatherType } from "@/lib/types";
 import {
+  Award,
   Check,
   CloudLightning,
   CloudRain,
   Copy,
+  Handshake,
   Home,
   LogIn,
   LogOut,
+  Mail,
   MessageCircle,
   PawPrint,
   Share2,
   Sprout,
+  Store,
   Sun,
   Wind,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import { signIn, signOut, useSession } from "next-auth/react";
 import { useEffect, useId, useRef, useState } from "react";
+import { CoopHubSection } from "./CoopHubSection";
 
 export interface NeighborsModalProps {
   open: boolean;
@@ -28,7 +34,18 @@ export interface NeighborsModalProps {
   onVisitFarm: (farmId: string) => Promise<void>;
   onPublishFarm: () => Promise<{ ok: boolean; shareUrl?: string; error?: string }>;
   cloudSyncNote?: string | null;
+  onAction?: (action: PlayerAction) => void;
 }
+
+type NeighborsTab = "directory" | "market" | "mail" | "trades" | "projects";
+
+const NEIGHBOR_TABS: Array<{ id: NeighborsTab; label: string; icon: LucideIcon }> = [
+  { id: "directory", label: "Directory", icon: Home },
+  { id: "market", label: "Market", icon: Store },
+  { id: "mail", label: "Postcards", icon: Mail },
+  { id: "trades", label: "Trades", icon: Handshake },
+  { id: "projects", label: "Co-op", icon: Award },
+];
 
 const btn =
   "ink-btn touch-target inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full bg-[var(--cream)] px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40";
@@ -93,12 +110,21 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFarm, cloudSyncNote = null }: NeighborsModalProps) {
+export function NeighborsModal({
+  open,
+  state,
+  onClose,
+  onVisitFarm,
+  onPublishFarm,
+  cloudSyncNote = null,
+  onAction,
+}: NeighborsModalProps) {
   const titleId = useId();
   const sheetRef = useRef<HTMLDivElement>(null);
   const dragStartY = useRef<number | null>(null);
   const codeId = `${titleId}-code`;
   const { data: session, status } = useSession();
+  const [activeTab, setActiveTab] = useState<NeighborsTab>("directory");
   const [farms, setFarms] = useState<NeighborFarmSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -253,10 +279,10 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
             <span className="h-1 w-10 rounded-full bg-[var(--ink)]/30" />
           </span>
         </div>
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--ink)]/20 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
+        <header className="flex shrink-0 items-center justify-between gap-3 px-4 pb-2 pt-2 sm:px-5 sm:pt-4">
           <div className="min-w-0">
             <h2 id={titleId} className="font-serif-cozy text-xl leading-tight sm:text-2xl">
-              Visit Other Farms
+              Neighbors &amp; Valley Co-op
             </h2>
           </div>
           <button
@@ -269,7 +295,43 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
           </button>
         </header>
 
+        <nav
+          className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-[var(--ink)]/20 px-4 pb-3 pt-1 sm:grid-cols-5 sm:px-5"
+          role="tablist"
+          aria-label="Neighbors & Co-op sections"
+        >
+          {NEIGHBOR_TABS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(item.id)}
+                className={`ink-btn touch-target flex min-h-10 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold ${
+                  active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} aria-hidden />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
         <div className="cozy-scroll min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-y-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 sm:px-5 sm:pb-5">
+          {activeTab !== "directory" ? (
+            <CoopHubSection
+              state={state}
+              onAction={onAction}
+              initialTab={activeTab}
+              hideTabs
+              knownNeighbors={visibleFarms.filter(f => f.id.startsWith("g-") && !f.isCurated).map((f) => ({ id: f.id, name: f.name, ownerName: f.ownerName }))}
+            />
+          ) : (
+            <>
           <section className="space-y-3">
             <h3 className="font-serif-cozy text-lg leading-tight">Neighbor directory</h3>
             <form
@@ -493,6 +555,8 @@ export function NeighborsModal({ open, state, onClose, onVisitFarm, onPublishFar
               </ol>
             )}
           </section>
+            </>
+          )}
         </div>
       </div>
     </div>

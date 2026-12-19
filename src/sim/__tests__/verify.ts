@@ -312,6 +312,8 @@ test("very long absence is capped at 72h and stays stable", () => {
   assert.ok(s.coins >= coins + summary.coinsFromWindmill);
   assert.ok(summary.rainEvents > 0, "weather played out");
   assert.ok(took < 30_000, `offline sim took ${took}ms`);
+  const extra = JSON.stringify([s.living, s.chronicle, s.village]);
+  assert.ok(Buffer.byteLength(extra) < 512 * 1024, "a long absence must not produce an unbounded save");
   console.log(`    72h catch-up in ${took}ms:`, JSON.stringify(summary));
   assertSane(s);
 });
@@ -1990,14 +1992,25 @@ function boothSite(state: FarmState): Tile {
   return site;
 }
 
-function fishDelta(state: FarmState, nowMs: number): number {
+const livingMod: typeof import("../living") = await import("../living");
+
+function fishDelta(state: FarmState, nowMs: number, quality = 0.5): number {
   const fish = getTile(state, 21, 23)!.fish!;
   fish.growth = 0.1;
   fish.fedBoost = 0;
   state.clock.weather = "breezy";
-  tickSimulation(state, 10, nowMs);
+  // Isolate the booth from changes in algae/oxygen and feeding while time advances.
+  livingMod.ensureLiving(state, nowMs).eco.pond.quality = quality;
+  fishMod.tickPondFish(state, 10, nowMs);
   return fish.growth - 0.1;
 }
+
+test("pond ecology slows growth in poor water and rewards healthy ponds", () => {
+  const s = createInitialFarmState(T0);
+  const neutral = fishDelta(s, T0);
+  assert.ok(fishDelta(s, T0, 0.1) < neutral);
+  assert.ok(fishDelta(s, T0, 0.9) > neutral);
+});
 
 test("fishing booth: +35% pond fish growth passively, +55% when operated", () => {
   const control = createInitialFarmState(T0);
@@ -2508,11 +2521,14 @@ test("market_festival: +35% on sell_harvest & sell_all_harvest", () => {
   const c = act(plain, { type: "sell_all_harvest" });
   const d = act(fest, { type: "sell_all_harvest" });
   assert.ok(Math.abs(d.coinsDelta! / c.coinsDelta! - 1.35) < 0.06, `${d.coinsDelta} vs ${c.coinsDelta}`);
-  // Once the festival ends, prices return to normal (ignoring the village demand dip from the earlier sale).
+  // Compare identical sales histories. Both farms now also have regional supply and building bonuses.
   fest.inventory.harvest.turnip = 20;
-  fest.market.recentSales = {};
-  const after = applyPlayerAction(fest, { type: "sell_harvest", itemId: "turnip", quantity: 20 }, fest.activeEvent!.endsAt + 1);
-  assert.equal(after.coinsDelta, a.coinsDelta);
+  plain.inventory.harvest.turnip = 20;
+  const later = fest.activeEvent!.endsAt + 1;
+  const normal = applyPlayerAction(plain, { type: "sell_harvest", itemId: "turnip", quantity: 20 }, later);
+  const after = applyPlayerAction(fest, { type: "sell_harvest", itemId: "turnip", quantity: 20 }, later);
+  assert.ok(normal.ok && after.ok);
+  assert.equal(after.coinsDelta, normal.coinsDelta);
 });
 
 test("morning_dew refreshes soil & fish; meadow_visitor gifts seeds & feed", () => {
@@ -6893,6 +6909,126 @@ test("move_warehouse: relocates 2x2 Warehouse, allows 1-tile nudge, preserves st
   assert.equal(getTile(s, orig.x + 1, orig.z)?.structure, null, "old east column cleared");
   assert.equal(s.inventory.harvest.turnip, 7, "stored harvest preserved");
   assert.equal(s.inventory.feed, 12, "stored feed preserved");
+});
+
+test("a short offline replay pauses story choices and a resolved story cannot pay twice", () => {
+  const s = createInitialFarmState(T0);
+  tickSimulation(s, 1, T0 + 1000);
+  s.chronicle!.activeStory = {
+    id: "lost-ewe", kind: "stray_sheep", title: "Stray ewe", body: "A sheep arrived.",
+    startedAt: T0, expiresAt: T0 + 5000,
+  };
+  const later = T0 + 301_000;
+  const summary = simulateOfflineElapsed(s, later);
+  assert.ok(summary.chronicleStory);
+  assert.equal(s.chronicle!.activeStory?.expiresAt, later + 4000);
+  const choice: PlayerAction = {
+    type: "chronicle", command: { kind: "choose_story", storyId: "lost-ewe", choiceId: "return_sheep" },
+  };
+  assert.ok(act(s, choice, later).ok);
+  const balance = s.coins;
+  assert.equal(act(s, choice, later).ok, false);
+  assert.equal(s.coins, balance);
+});
+
+test("a whisperseed reserves its bed against planting, digging and construction", () => {
+  const s = createInitialFarmState(T0);
+  const { x, z } = siteFor(s, "lantern", (tile) => tile.ground === "grass" && !tile.hasDitch);
+  assert.ok(act(s, { type: "till", x, z }).ok);
+  s.chronicle!.mysterySeeds = 1;
+  assert.ok(act(s, { type: "chronicle", command: { kind: "plant_mystery_seed", x, z } }).ok);
+  const seeds = s.inventory.seeds.turnip;
+  assert.equal(act(s, { type: "plant", x, z, cropId: "turnip" }).ok, false);
+  assert.equal(s.inventory.seeds.turnip, seeds);
+  assert.equal(act(s, { type: "dig_pond", x, z }).ok, false);
+  assert.equal(act(s, { type: "demolish", x, z }).ok, false);
+  assert.equal(engine.canPlaceStructureAt(s, x, z, "lantern"), false);
+  assert.equal(engine.canMoveWarehouseTo(s, x, z), false);
+  assert.equal(s.chronicle!.mysteryPlots.length, 1);
+});
+
+test("a legacy farm acquires all three Journal sections and survives a save and offline replay", () => {
+  const s = createInitialFarmState(T0);
+  delete s.living;
+  delete s.village;
+  delete s.chronicle;
+  s.name = "Juniper Hill";
+  s.inventory.harvest.turnip = 13;
+  const initialId = s.id;
+  tickSimulation(s, 1, T0 + 1000);
+  assert.ok(s.living && s.village && s.chronicle);
+  const restored: FarmState = JSON.parse(JSON.stringify(s));
+  ensureFarmStateUpgraded(restored);
+  const later = T0 + 20 * 60_000;
+  simulateOfflineElapsed(restored, later);
+  assert.equal(restored.id, initialId);
+  assert.equal(restored.name, "Juniper Hill");
+  assert.equal(restored.inventory.harvest.turnip, 13);
+  assert.ok(restored.living && restored.village && restored.chronicle);
+  assertSane(restored);
+  const before = JSON.stringify([restored.living, restored.village, restored.chronicle]);
+  simulateOfflineElapsed(restored, later);
+  assert.equal(JSON.stringify([restored.living, restored.village, restored.chronicle]), before, "no duplicate stories, trades or ecology progress");
+});
+
+test("regional prices agree across the market, automatic shipping and mature pond sales", () => {
+  const s = createInitialFarmState(T0);
+  tickSimulation(s, 1, T0 + 1000);
+  const now = T0 + 1000;
+  const festival = engine.eventSellMultiplier(s, now);
+  for (const id of catalog.HARVEST_ITEM_IDS) {
+    const multiplier = engine.effectivePriceMultiplier(s, id, festival);
+    assert.ok(Number.isFinite(multiplier) && multiplier > 0, id);
+    const quote = Math.max(1, Math.round(catalog.HARVEST_ITEMS[id].basePrice * multiplier));
+    assert.equal(engine.unitPrice(s, id, "common", festival), quote, id);
+  }
+  assert.equal(engine.pondFishSellPrice(s, "carp", 1, festival), engine.unitPrice(s, "carp", "common", festival));
+  s.inventory.harvest.turnip = 6;
+  const unit = engine.unitPrice(s, "turnip", "common", festival);
+  const auto = structuredClone(s);
+  const sale = act(s, { type: "sell_harvest", itemId: "turnip", quantity: 4 }, now);
+  assert.equal(sale.coinsDelta, unit * 4);
+  const ledger = auto.ledger!;
+  ledger.autoSellEnabled = true;
+  ledger.pantryCushion = 2;
+  ledger.sellPriceThreshold = engine.effectivePriceMultiplier(auto, "turnip", festival);
+  assert.equal(progressionMod.tickLedgerAutoSell(auto, now - 20_000, now, festival), sale.coinsDelta);
+  assert.equal(auto.inventory.harvest.turnip, 2);
+});
+
+test("a rental receipt gives one usable machine and expiry returns only that machine", () => {
+  const s = createInitialFarmState(T0);
+  s.inventory.machinery.windmill = 1;
+  const receipt: PlayerAction = { type: "village", command: {
+    kind: "apply_coop_receipt", farmId: s.id, opId: "borrow-001", label: "Rent windmill",
+    coinsDelta: -20, grantRental: { id: "loan", machineryId: "windmill", ownerName: "June", durationMs: 60_000 },
+  }};
+  const before = s.coins;
+  assert.ok(act(s, receipt).ok);
+  assert.ok(act(s, receipt).ok);
+  assert.equal(s.coins, before - 20);
+  assert.equal(s.inventory.machinery.windmill, 2);
+  const { x, z } = siteFor(s, "windmill", (t) => !t.structure);
+  assert.ok(act(s, { type: "place_machinery", machineryId: "windmill", x, z }).ok);
+  assert.equal(getTile(s, x, z)?.structure?.rentalId, "loan");
+  simulateOfflineElapsed(s, T0 + 61_000);
+  assert.equal(getTile(s, x, z)?.structure, null);
+  assert.equal(getTile(s, x + 1, z + 1)?.structure, null);
+  assert.equal(s.inventory.machinery.windmill, 1);
+  assert.equal(s.village?.activeRentals.length, 0);
+});
+
+test("the crew food reserve survives automatic sales, and village deliveries use real sale quantities", () => {
+  const s = createInitialFarmState(T0);
+  tickSimulation(s, 1, T0 + 1000);
+  s.inventory.harvest.wheat = 9;
+  assert.ok(act(s, { type: "living", command: { kind: "set_reserve", itemId: "wheat", qty: 7 } }).ok);
+  Object.assign(s.ledger!, { autoSellEnabled: true, sellPriceThreshold: 0.1, pantryCushion: 0 });
+  progressionMod.tickLedgerAutoSell(s, T0, T0 + 20_000);
+  assert.equal(s.inventory.harvest.wheat, 7);
+  const delivered = s.village!.buildings.bakery.deliveries;
+  assert.ok(act(s, { type: "sell_harvest", itemId: "wheat", quantity: 9999 }).ok);
+  assert.equal(s.village!.buildings.bakery.deliveries - delivered, 3);
 });
 
 if (failures.length > 0) {

@@ -26,6 +26,8 @@ export interface WelcomeBackModalProps {
   summary: WelcomeBackSummary;
   onDismiss: () => void;
   onAcceptSuggestion?: (suggestion: NonNullable<WelcomeBackSummary["letterSuggestion"]>) => void;
+  /** Optional chronicle postcard written by the farm's own memory. */
+  chronicleStory?: string;
 }
 
 function formatAway(elapsedMs: number): string {
@@ -57,7 +59,26 @@ interface AwayStat {
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
-export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: WelcomeBackModalProps) {
+function chronicleWelcomeStory(summary: WelcomeBackSummary, chronicleStory?: string): string {
+  const given = chronicleStory?.trim();
+  if (given) return given;
+  const bits: string[] = [];
+  if (summary.babiesBorn > 0) {
+    bits.push(
+      summary.babiesBorn === 1
+        ? "A little one arrived while you were away, and the crew kept a quiet watch."
+        : `${summary.babiesBorn} little ones arrived while you were away, and the crew kept a quiet watch.`
+    );
+  }
+  if ((summary.fishGrown ?? 0) > 0) bits.push("The pond kept growing, and the ducks treated the banks like a second yard.");
+  if (summary.wildflowersGrown > 0) bits.push("Wildflowers took a few unused corners, the way meadows do when nobody hurries them.");
+  if ((summary.scrapbookUnlocked ?? []).length > 0) bits.push("A new keepsake found its way into the scrapbook.");
+  if (summary.animalsEscaped > 0) bits.push("Someone slipped a fence — they will be glad to see you.");
+  if (bits.length === 0) bits.push("The meadow kept its small routines: grass, weather, and the sound of the gate.");
+  return bits.slice(0, 3).join(" ");
+}
+
+export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion, chronicleStory }: WelcomeBackModalProps) {
   const titleId = useId();
   const bodyId = useId();
 
@@ -176,7 +197,8 @@ export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: Wel
   }
 
   const away = formatAway(summary.elapsedMs);
-  const body = summary.letterNote?.trim() || (stats.length > 0 ? "Here’s what the meadow got up to while you were out." : "The meadow stayed peaceful while you were gone.");
+  const story = chronicleWelcomeStory(summary, chronicleStory);
+  const body = summary.letterNote?.trim() || story;
   const suggestionText = suggestion?.label ? `Try: ${suggestion.label}` : "Use my suggestion";
 
   return (
@@ -215,6 +237,9 @@ export function WelcomeBackModal({ summary, onDismiss, onAcceptSuggestion }: Wel
           <p id={bodyId} className="font-serif-cozy mt-2 border-l-2 border-[#c4a882] pl-3 text-[15px] leading-relaxed">
             {body}
           </p>
+          {summary.letterNote?.trim() && story !== summary.letterNote.trim() && (
+            <p className="font-serif-cozy mt-2 text-[14px] leading-relaxed text-[var(--ink-soft)]">{story}</p>
+          )}
 
           {summary.animalsEscaped > 0 && (
             <div

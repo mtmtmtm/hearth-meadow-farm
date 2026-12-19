@@ -6,8 +6,28 @@ import {
   relocateParkedTractor,
   structureBlocksDitch,
   isClearableNature,
+  hasMysteryPlant,
 } from "@/sim/engine";
 import { isThrillEvent } from "@/sim/events";
+import {
+  arriveBreak,
+  beginBreak,
+  BREAK_TASK_PREFIX,
+  cancelBreak,
+  clearTractorIdle,
+  crewNeed,
+  crewSpeedMultiplier,
+  harvestBias,
+  holdTractorSeat,
+  isBreakTask,
+  isOnBreak,
+  noteChoreDone,
+  prioritiseHarvest,
+  reservedQty,
+  specialistFocus,
+  zoneBias,
+} from "@/sim/livingCrew";
+import type { CrewBreakKind, ZoneDuty } from "@/sim/livingTypes";
 import {
   ARTISAN_RECIPES,
   BUILDING_IDS,
@@ -947,7 +967,8 @@ function baseChoreSeconds(state: FarmState, task: QueuedTask): number {
 function scaledChoreDuration(state: FarmState, farmer: FarmerAgent, task: QueuedTask, nowMs: number): number {
   syncHitch(state, farmer);
   const speed = farmerWorkSpeedMultiplier(farmer, skillForTask(state, task));
-  let duration = baseChoreSeconds(state, task) / Math.max(0.25, speed);
+  const living = crewSpeedMultiplier(state, farmer, task.kind, skillForTask(state, task));
+  let duration = baseChoreSeconds(state, task) / Math.max(0.25, speed * living);
   const mealBonus = hearthWorkBonus(state, nowMs);
   if (mealBonus > 0) duration /= 1 + mealBonus;
   const horse = horseMoraleBoost(state, farmer);
@@ -1220,7 +1241,7 @@ function taskStillValid(state: FarmState, task: QueuedTask): boolean {
   if (task.kind === "hedgerow") return state.coins >= HEDGEROW_COST && !tile.structure;
   if (task.kind === "plant") {
     if (!task.cropId) return false;
-    if (tile.ground !== "soil" || tile.crop || tile.structure) return false;
+    if (tile.ground !== "soil" || tile.crop || tile.structure || hasMysteryPlant(state, tile)) return false;
     if ((state.inventory.seeds[task.cropId] ?? 0) > 0) return true;
     // Match engine plant auto-buy: assigned beds / plant blueprints may spend coins at the bed.
     const assigned = tile.plannedCrop === task.cropId;
@@ -1372,6 +1393,13 @@ function pursue(
       farmer.activeTask = null;
       farmer.path = [];
       farmer.restTimer = strollRest();
+      if (isBreakTask(task)) {
+        const rest = arriveBreak(state, farmer, nowMs);
+        if (rest > 0) {
+          farmer.restTimer = rest;
+          farmer.status = breakStatus(state, farmer);
+        }
+      }
       onExecuteTask(farmer, task);
       return "done";
     }
@@ -1386,6 +1414,7 @@ function pursue(
     if (task.kind === "douse_fire") forgetDouse(farmer.id, task.id);
     const executed = onExecuteTask(farmer, task);
     if (task.kind === "herd" || executed === false) rememberCooldown(farmer.id, task, nowMs);
+    if (executed !== false) noteChoreDone(state, farmer, task, nowMs);
     return "done";
   }
 
@@ -1661,6 +1690,7 @@ function ownedSeed(state: FarmState, preferred: CropId): CropId | null {
 
 /** Specific field plans only accept that crop. "anything" and unset tiles take any owned seed. */
 function plantableSeed(state: FarmState, tile: FarmTile, preferredCropId: CropId): CropId | null {
+  if (hasMysteryPlant(state, tile)) return null;
   const plan = tile.plannedCrop;
   if (plan && plan !== "anything") {
     const available = (state.inventory.seeds[plan] ?? 0) - seedsReserved(state, plan);
@@ -1672,12 +1702,21 @@ function plantableSeed(state: FarmState, tile: FarmTile, preferredCropId: CropId
   return ownedSeed(state, preferredCropId);
 }
 
+/**
+ * Living Meadow ranking: a farmer's work zones (by duty) and, for harvests,
+ * a row-by-row sweep. Returns a distance bias; Infinity rules a tile out.
+ */
+function livingRank(state: FarmState, farmer: FarmerAgent, duty: ZoneDuty, sweep = false): (x: number, z: number) => number {
+  return (x, z) => zoneBias(state, farmer, duty, x, z) + (sweep ? harvestBias(state, farmer, x, z) : 0);
+}
+
 function nearestTile(
   state: FarmState,
   farmer: FarmerAgent,
   claimed: Set<string>,
   accept: (tile: FarmTile) => boolean,
-  allowPlanted = false
+  allowPlanted = false,
+  rank?: (x: number, z: number) => number
 ): { tile: FarmTile; path: Array<{ x: number; z: number }> } | null {
   const ranked: Array<{ tile: FarmTile; dist: number }> = [];
   for (const tile of state.tiles) {
@@ -1685,9 +1724,11 @@ function nearestTile(
     if (claimed.has(tileKey(tile.x, tile.z))) continue;
     if (tileHasPlan(state, tile.x, tile.z)) continue;
     if (!accept(tile)) continue;
+    const bias = rank ? rank(tile.x, tile.z) : 0;
+    if (bias === Infinity) continue;
     ranked.push({
       tile,
-      dist: Math.hypot(farmer.x - (tile.x + 0.5), farmer.z - (tile.z + 0.5)),
+      dist: Math.hypot(farmer.x - (tile.x + 0.5), farmer.z - (tile.z + 0.5)) + bias,
     });
   }
   ranked.sort((a, b) => a.dist - b.dist);
@@ -1713,7 +1754,8 @@ function nearestAnimal(
   state: FarmState,
   farmer: FarmerAgent,
   claimed: Set<string>,
-  accept: (animal: AnimalInstance) => boolean
+  accept: (animal: AnimalInstance) => boolean,
+  rank?: (x: number, z: number) => number
 ): { animal: AnimalInstance; stand: { x: number; z: number; tx: number; tz: number }; path: Array<{ x: number; z: number }> } | null {
   const ranked: Array<{ animal: AnimalInstance; stand: { x: number; z: number; tx: number; tz: number }; dist: number }> = [];
   for (const animal of state.animals) {
@@ -1722,10 +1764,12 @@ function nearestAnimal(
     const stand = animalStand(animal);
     if (!stand) continue;
     if (claimed.has(tileKey(stand.tx, stand.tz))) continue;
+    const bias = rank ? rank(stand.tx, stand.tz) : 0;
+    if (bias === Infinity) continue;
     ranked.push({
       animal,
       stand,
-      dist: Math.hypot(farmer.x - stand.x, farmer.z - stand.z),
+      dist: Math.hypot(farmer.x - stand.x, farmer.z - stand.z) + bias,
     });
   }
   ranked.sort((a, b) => a.dist - b.dist);
@@ -1962,7 +2006,8 @@ function harvestReservedByOthers(state: FarmState, itemId: HarvestItemId, except
 }
 
 function harvestAvailable(state: FarmState, itemId: HarvestItemId, exceptFarmerId?: string): number {
-  return (state.inventory.harvest[itemId] ?? 0) - harvestReservedByOthers(state, itemId, exceptFarmerId);
+  // Living Meadow pantry: units held back for crew meals & recipes never leave on hauls.
+  return (state.inventory.harvest[itemId] ?? 0) - harvestReservedByOthers(state, itemId, exceptFarmerId) - reservedQty(state, itemId);
 }
 
 function merchantHaulInProgress(state: FarmState): boolean {
@@ -2063,7 +2108,7 @@ function tractorCanReachFieldJob(
   if (tile.enclosureId !== null || tile.structure?.type === "gate") return false;
   if (kind === "harvest" && (tile.crop?.growth ?? 0) < 1) return false;
   if (kind === "water" && !cropWorthWatering(state, tile)) return false;
-  if (kind === "plant" && (tile.ground !== "soil" || !!tile.crop || !!tile.structure)) return false;
+  if (kind === "plant" && (tile.ground !== "soil" || !!tile.crop || !!tile.structure || hasMysteryPlant(state, tile))) return false;
   if (kind === "till" && (tile.ground === "soil" || tile.ground === "water" || !!tile.crop || (!!tile.structure && !isClearableNature(tile)))) return false;
   const path = findPath(state, fromX, fromZ, tile.x + 0.5, tile.z + 0.5, true, true, kind === "harvest");
   return path.length > 0 || Math.hypot(fromX - (tile.x + 0.5), fromZ - (tile.z + 0.5)) <= WORK_REACH;
@@ -2919,7 +2964,9 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => tile.pest !== null && !coolingDown(farmer.id, "spray", tile.x, tile.z, nowMs)
+      (tile) => tile.pest !== null && !coolingDown(farmer.id, "spray", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "fields")
     );
     if (!pest) return null;
     const cropName = pest.tile.crop ? CROP_CATALOG[pest.tile.crop.id].name : "the patch";
@@ -2938,7 +2985,9 @@ function pickChore(
       (tile) =>
         tile.structure?.type === "fence" &&
         tile.structure.damaged === true &&
-        !coolingDown(farmer.id, "fence", tile.x, tile.z, nowMs)
+        !coolingDown(farmer.id, "fence", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "upkeep")
     );
     if (!fence) return null;
     return {
@@ -2955,7 +3004,8 @@ function pickChore(
       (animal) =>
         animal.escaped &&
         animal.state !== "following_farmer" &&
-        !coolingDown(farmer.id, "herd", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+        !coolingDown(farmer.id, "herd", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id),
+      livingRank(state, farmer, "herd")
     );
     if (!escaped) return null;
     return {
@@ -2991,7 +3041,8 @@ function pickChore(
       farmer,
       claimed,
       (tile) => (tile.crop?.growth ?? 0) >= 1 && !coolingDown(farmer.id, "harvest", tile.x, tile.z, nowMs),
-      farmer.ridingTractor
+      farmer.ridingTractor,
+      livingRank(state, farmer, "fields", true)
     );
     if (!ripe?.tile.crop) return null;
     return {
@@ -3005,7 +3056,9 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => !!tile.fish && tile.fish.growth >= 1 && !coolingDown(farmer.id, "harvest_fish", tile.x, tile.z, nowMs)
+      (tile) => !!tile.fish && tile.fish.growth >= 1 && !coolingDown(farmer.id, "harvest_fish", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "pond")
     );
     if (!matureFish?.tile.fish) return null;
     return {
@@ -3027,7 +3080,7 @@ function pickChore(
       if (coolingDown(farmer.id, "stock_fish", tile.x, tile.z, nowMs)) return false;
       const have = state.inventory.fishFry?.[species] ?? 0;
       return have > 0 || state.coins >= FISH_CATALOG[species].fryCost;
-    });
+    }, false, livingRank(state, farmer, "pond"));
     if (!open?.tile.plannedFish) return null;
     const species = open.tile.plannedFish;
     return {
@@ -3050,7 +3103,8 @@ function pickChore(
         !isBaby(animal) &&
         !!ANIMAL_CATALOG[animal.species].productId &&
         animal.productReady &&
-        !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+        !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id),
+      livingRank(state, farmer, "herd")
     );
     if (!product) return null;
     return {
@@ -3090,7 +3144,9 @@ function pickChore(
       (tile) =>
         tile.hasDitch === true &&
         tile.ditchClogged === true &&
-        !coolingDown(farmer.id, "clear_ditch", tile.x, tile.z, nowMs)
+        !coolingDown(farmer.id, "clear_ditch", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "upkeep")
     );
     if (!spot) return null;
     return {
@@ -3107,7 +3163,9 @@ function pickChore(
       (tile) =>
         tile.structure?.type === "hedgerow" &&
         tile.structure.overgrown === true &&
-        !coolingDown(farmer.id, "trim_hedgerow", tile.x, tile.z, nowMs)
+        !coolingDown(farmer.id, "trim_hedgerow", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "upkeep")
     );
     if (!spot) return null;
     return {
@@ -3121,7 +3179,9 @@ function pickChore(
       state,
       farmer,
       claimed,
-      (tile) => isClearableWeedTile(state, tile) && !coolingDown(farmer.id, "clear_weeds", tile.x, tile.z, nowMs)
+      (tile) => isClearableWeedTile(state, tile) && !coolingDown(farmer.id, "clear_weeds", tile.x, tile.z, nowMs),
+      false,
+      livingRank(state, farmer, "fields")
     );
     if (!spot) return null;
     return {
@@ -3134,7 +3194,7 @@ function pickChore(
     const thirsty = nearestTile(state, farmer, claimed, (tile) => {
       if (coolingDown(farmer.id, "water", tile.x, tile.z, nowMs)) return false;
       return cropWorthWatering(state, tile);
-    });
+    }, false, livingRank(state, farmer, "fields"));
     if (!thirsty?.tile.crop) return null;
     return {
       path: thirsty.path,
@@ -3161,7 +3221,9 @@ function pickChore(
           !coolingDown(farmer.id, "plant", tile.x, tile.z, nowMs) &&
           plantableSeed(state, tile, preferredCropId) !== null
         );
-      }
+      },
+      false,
+      livingRank(state, farmer, "fields")
     );
     const seed = soil ? plantableSeed(state, soil.tile, preferredCropId) : null;
     if (!soil || !seed) return null;
@@ -3190,7 +3252,9 @@ function pickChore(
         !tile.pest &&
         !tileHasPlan(state, tile.x, tile.z) &&
         !coolingDown(farmer.id, "plant", tile.x, tile.z, nowMs) &&
-        plantableSeed(state, tile, preferredCropId) !== null
+        plantableSeed(state, tile, preferredCropId) !== null,
+      false,
+      livingRank(state, farmer, "fields")
     );
     const seed = soil ? plantableSeed(state, soil.tile, preferredCropId) : null;
     if (!soil || !seed) return null;
@@ -3207,7 +3271,8 @@ function pickChore(
       claimed,
       (animal) =>
         nowMs - animal.lastPetAt > PET_COOLDOWN_MS &&
-        !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id)
+        !coolingDown(farmer.id, "pet_animal", Math.floor(animal.x), Math.floor(animal.z), nowMs, animal.id),
+      livingRank(state, farmer, "herd")
     );
     if (!affectionate) return null;
     return {
@@ -3225,7 +3290,15 @@ function pickChore(
   // While aboard, only take open-field work the tractor can keep — never board→pet→dismount loops.
   if (!isVisiting && farmer.ridingTractor) {
     const mounted = mountedJob();
-    if (mounted) return mounted;
+    if (mounted) {
+      clearTractorIdle(state, farmer);
+      return mounted;
+    }
+    // Sustained runs: wait at the headland a few seconds when more rows are about to ripen.
+    if (holdTractorSeat(state, farmer, nowMs, tractorWorkSoon(state, claimed))) {
+      heldOnTractor.add(farmer);
+      return null;
+    }
     // No more tractor-worthy jobs — park and continue on foot this tick.
     dismountTractor(state, farmer, nowMs);
   }
@@ -3241,6 +3314,15 @@ function pickChore(
       if (fallout) return fallout;
     }
 
+    // Living Meadow: a storm is about to break — bring the ripe crops in first.
+    if (prioritiseHarvest(state, nowMs)) {
+      const rush = tryHarvest();
+      if (rush) {
+        rush.status = `${rush.status} before the storm`;
+        return rush;
+      }
+    }
+
     // Player-assigned field crops and pond fish outrank leanings & machine loops — otherwise
     // herd/artisan hands (and scarecrow tenders) never sow marked beds or restock marked ponds.
     const fieldAssign = firstChoice([tryTillAssigned, tryPlantAssigned, tryStockAssigned]);
@@ -3248,6 +3330,25 @@ function pickChore(
 
     const trade = pickMerchantTrade(state, farmer, nowMs);
     if (trade) return trade;
+
+    // Living Meadow specializations: a specialist reaches for their trade first.
+    const focus = specialistFocus(state, farmer);
+    const specialist: Array<() => CrewChoice | null> =
+      focus === "driver"
+        ? [tryTractor]
+        : focus === "handyman"
+          ? [tryFence, tryClearDitch, tryTrimHedgerow, tryClearWeeds]
+          : focus === "grower"
+            ? [() => tryPlans(true), tryHarvest, tryWater, tryPlant]
+            : focus === "herder"
+              ? [tryEscape, () => tryFeed("barn"), tryProduct]
+              : focus === "angler"
+                ? [() => pickFishingBooth(state, farmer, claimed, nowMs), tryFish, tryStockAssigned]
+                : focus === "artisan"
+                  ? [() => pickWorkshopCollect(state, farmer, nowMs), () => pickWorkshopSupply(state, farmer, nowMs)]
+                  : [];
+    const special = firstChoice(specialist);
+    if (special) return special;
 
     const leaning = farmer.leaning ?? "balanced";
     const preferred: Array<() => CrewChoice | null> =
@@ -3387,6 +3488,7 @@ function urgentInterrupt(
     isVisiting: false,
     nowMs,
   });
+  heldOnTractor.delete(farmer);
   return choice && choice.task.kind !== "move" ? choice : null;
 }
 
@@ -3482,6 +3584,66 @@ function sweepFarmerGates(
   }
 }
 
+/** Drivers told to keep their seat this frame (pickChore → stepFarmersCrew hand-off). */
+const heldOnTractor = new WeakSet<FarmerAgent>();
+
+/** More open-field work is about to appear: a crop nearly ripe or a field blueprint waiting. */
+function tractorWorkSoon(state: FarmState, claimed: Set<string>): boolean {
+  if (fieldPlansWaiting(state) > 0) return true;
+  for (const tile of state.tiles) {
+    const g = tile.crop?.growth ?? 0;
+    if (g >= 0.9 && tile.enclosureId === null && !claimed.has(tileKey(tile.x, tile.z))) return true;
+  }
+  return false;
+}
+
+const BREAK_SPOTS: Record<CrewBreakKind, readonly string[]> = {
+  rest: ["bench", "warehouse", "barn"],
+  meal: ["warehouse", "bench", "barn"],
+  shelter: ["barn", "coop", "warehouse", "greenhouse", "preserves_kitchen", "creamery", "smokehouse", "fishing_booth"],
+};
+
+const BREAK_LABEL: Record<CrewBreakKind, string> = {
+  rest: "Heading off for a short break",
+  meal: "Heading in for a midday meal",
+  shelter: "Running for shelter from the storm",
+};
+
+function breakStatus(state: FarmState, farmer: FarmerAgent): string {
+  const kind = state.living?.crew.members[farmer.id]?.breakKind ?? "rest";
+  return kind === "meal" ? "Eating a midday meal" : kind === "shelter" ? "Sheltering from the storm" : "Resting for a moment";
+}
+
+/**
+ * A rest, meal or shelter is due: walk to the nearest suitable spot (or rest
+ * right here when there is nowhere to go). Shelter is skipped when no
+ * building can be reached, so farmhands never freeze in the open.
+ */
+function planCrewBreak(state: FarmState, farmer: FarmerAgent, nowMs: number): CrewChoice | "rested" | null {
+  const need = crewNeed(state, farmer, nowMs);
+  if (!need) return null;
+  let best: { tile: FarmTile; path: Array<{ x: number; z: number }> } | null = null;
+  for (const type of BREAK_SPOTS[need]) {
+    const spot = nearestStructure(state, farmer, type);
+    if (spot && (!best || spot.path.length < best.path.length)) best = spot;
+    if (best && best.path.length <= 2) break;
+  }
+  if (!best && need === "shelter") return null;
+  beginBreak(state, farmer, need);
+  const end = best && best.path.length > 0 ? best.path[best.path.length - 1] : null;
+  if (!end) {
+    const rest = arriveBreak(state, farmer, nowMs);
+    farmer.restTimer = Math.max(farmer.restTimer, rest);
+    farmer.moving = false;
+    farmer.path = [];
+    farmer.status = breakStatus(state, farmer);
+    return "rested";
+  }
+  const task = makeTask(nowMs, { kind: "move", tx: Math.floor(end.x), tz: Math.floor(end.z) });
+  task.id = `${BREAK_TASK_PREFIX}${task.id}`;
+  return { path: best!.path, status: BREAK_LABEL[need], task };
+}
+
 function syncLeadFarmer(state: FarmState): void {
   const lead = state.farmers[0];
   if (!lead) return;
@@ -3535,7 +3697,9 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     syncHitch(state, farmer);
 
     // Idle strolls give way to urgent work (thrill fallout, weeds, assigned pond restocks).
-    if (farmer.activeTask?.kind === "move" && !farmer.carrying) {
+    // A break walk only gives way to a brushfire.
+    const breakWalk = isBreakTask(farmer.activeTask) && !state.tiles.some((t) => t.onFire === true);
+    if (farmer.activeTask?.kind === "move" && !farmer.carrying && !breakWalk) {
       const nudge = urgentInterrupt(state, farmer, claimed, options, nowMs, urgent);
       if (nudge) {
         dropTask(state, farmer, claimed);
@@ -3564,8 +3728,9 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     }
 
     if (farmer.restTimer > 0) {
-      if (!hauling && hasOpenPlan(state, claimed) && farmer.restTimer > 0.3) farmer.restTimer = 0.3;
-      if (!hauling && farmer.restTimer >= URGENT_REST_CUT_MIN) {
+      const onBreak = !options.isVisiting && isOnBreak(state, farmer, nowMs) && !state.tiles.some((t) => t.onFire === true);
+      if (!hauling && !onBreak && hasOpenPlan(state, claimed) && farmer.restTimer > 0.3) farmer.restTimer = 0.3;
+      if (!hauling && !onBreak && farmer.restTimer >= URGENT_REST_CUT_MIN) {
         const nudge = urgentInterrupt(state, farmer, claimed, options, nowMs, urgent);
         if (nudge) {
           farmer.restTimer = 0;
@@ -3581,6 +3746,17 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
       }
     }
 
+    // Living Meadow: rests, midday meals and storm shelter come before the next chore.
+    if (!options.isVisiting && !hauling) {
+      const brk = planCrewBreak(state, farmer, nowMs);
+      if (brk === "rested") continue;
+      if (brk) {
+        if (claimChoice(state, farmer, brk, claimed, nowMs)) pursue(state, farmer, dt, claimed, options.onExecuteTask, nowMs);
+        else cancelBreak(state, farmer);
+        continue;
+      }
+    }
+
     const choice = pickChore(state, farmer, claimed, {
       preferredCropId: options.preferredCropId,
       preferredFishSpecies: options.preferredFishSpecies ?? "carp",
@@ -3589,6 +3765,12 @@ export function stepFarmersCrew(state: FarmState, options: FarmerCrewOptions): v
     });
     if (!choice) {
       farmer.moving = false;
+      if (heldOnTractor.delete(farmer)) {
+        // Sustained tractor run: wait at the headland for the next row to ripen.
+        farmer.status = "Idling the tractor at the headland";
+        farmer.restTimer = 1;
+        continue;
+      }
       farmer.status = options.isVisiting ? "Exploring neighbor's farm" : "Strolling the meadow";
       farmer.restTimer = strollRest();
       continue;

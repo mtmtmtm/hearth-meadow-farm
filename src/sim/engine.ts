@@ -170,6 +170,9 @@ import {
   unlockScrapbook,
 } from "./progression";
 import { tickPondFish } from "./fish";
+import { afterLivingAction, applyLiving, tickLiving } from "./living";
+import { afterVillageAction, applyVillage, tickVillage } from "./village";
+import { afterChronicleAction, applyChronicle, buildWelcomeBackStory, tickChronicle } from "./chronicle";
 import { createStarterCompanions, findCompanionSpawn, makeCompanion, tickCompanions, uniqueCompanionName } from "./companions";
 import { EVENT_MIN_GAP_MS, eventSellMultiplier, tickWorldEvents, triggerWorldEvent } from "./events";
 import {
@@ -656,6 +659,10 @@ function clearNatureForPlannedAction(state: FarmState, action: PlayerAction): st
   return `Cleared the site — ${parts.join(" and ")}.`;
 }
 
+export function hasMysteryPlant(state: FarmState, tile: FarmTile): boolean {
+  return state.chronicle?.mysteryPlots?.some((p) => p.x === tile.x && p.z === tile.z) ?? false;
+}
+
 function footprintBlocker(state: FarmState, x: number, z: number, type: StructureType): string | null {
   const { w, h } = getStructureFootprint(type);
   const big = w * h > 1;
@@ -665,7 +672,7 @@ function footprintBlocker(state: FarmState, x: number, z: number, type: Structur
     if (!isUnlocked(state, t)) return `${PARCEL_CATALOG[t.parcelId].name} isn't unlocked yet.`;
     if (t.ground === "water") return "That would sink in the pond!";
     if (t.structure) return big ? `Not enough room — this building needs a clear ${w}×${h} site.` : "Something is already built here.";
-    if (t.crop) return "Harvest or clear the crop first.";
+    if (t.crop || hasMysteryPlant(state, t)) return "Harvest or clear the crop first.";
     if (type === "tractor" && t.enclosureId !== null) return "Tractors stay outside fenced animal pens.";
   }
   return null;
@@ -689,7 +696,7 @@ export function canMoveWarehouseTo(state: FarmState, toX: number, toZ: number): 
     const t = getTile(state, x, z);
     if (!t || !isUnlocked(state, t)) return false;
     if (t.ground === "water") return false;
-    if (t.crop || t.fish) return false;
+    if (t.crop || t.fish || hasMysteryPlant(state, t)) return false;
     if (t.structure && t.structure.type !== "warehouse") return false;
   }
   return true;
@@ -1022,7 +1029,34 @@ function onSeasonRollover(state: FarmState, prevSeason: Season, prevKey: string,
   repriceMarketForSeason(state);
 }
 
-function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepStats): void {
+function returnDueMachinery(state: FarmState, nowMs: number): void {
+  const rentals = state.village?.activeRentals;
+  if (!rentals?.length) return;
+  for (const rental of rentals) {
+    if (rental.expiresAt > nowMs) continue;
+    const anchor = state.tiles.find((tile) => tile.structure?.rentalId === rental.id);
+    const id = rental.machineryId;
+    if (anchor) {
+      if (id === "tractor" && findTractorTile(state) === anchor) {
+        state.player.ridingTractor = false;
+        for (const driver of state.farmers) {
+          if (!driver.ridingTractor) continue;
+          driver.ridingTractor = false;
+          driver.hitchedImplement = null;
+        }
+      }
+      packWorkshop(state, anchor, nowMs);
+      clearBuilding(state, anchor);
+    } else {
+      state.inventory.machinery[id] = Math.max(0, (state.inventory.machinery[id] ?? 0) - 1);
+    }
+    pushFarmEvent(state, `Returned the rented ${MACHINERY_CATALOG[id].name} to ${rental.ownerName}.`, "info", nowMs, "rental");
+  }
+  state.village!.activeRentals = rentals.filter((r) => r.expiresAt > nowMs);
+}
+
+function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepStats, offline = false): void {
+  returnDueMachinery(state, nowMs);
   const prevWeather = state.clock.weather;
   const prevSeason = currentSeason(state);
   const prevKey = fairSeasonKey(state);
@@ -1034,6 +1068,7 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   recomputeEnclosures(state);
   recomputeIrrigation(state, nowMs);
   const hz = tickWeatherHazards(state, dt, nowMs);
+  tickLiving(state, dt, nowMs);
   const c = tickCropsAndFlora(state, dt, nowMs);
   acc.cropsRipened += c.cropsRipened;
   acc.pestsArrived += c.pestsArrived;
@@ -1060,13 +1095,15 @@ function stepSimulation(state: FarmState, dt: number, nowMs: number, acc: StepSt
   }
   tickTransit(state, nowMs);
   refreshMarketIfDue(state, nowMs);
+  tickVillage(state, dt, nowMs);
   tickLedgerAutoSell(state, nowMs - dt * 1000, nowMs, eventSellMultiplier(state, nowMs));
   syncLandmarkTiers(state, nowMs);
+  tickChronicle(state, dt, nowMs, offline);
   state.lastSimulatedAt = nowMs;
 }
 
 /** Advance `totalSeconds` ending at `endMs` using adaptive chunks. */
-function advanceChunked(state: FarmState, totalSeconds: number, endMs: number, acc: StepStats): void {
+function advanceChunked(state: FarmState, totalSeconds: number, endMs: number, acc: StepStats, offline = false): void {
   if (totalSeconds <= 0) return;
   const chunk = clamp(totalSeconds / 240, 1, 120);
   const startMs = endMs - totalSeconds * 1000;
@@ -1074,7 +1111,7 @@ function advanceChunked(state: FarmState, totalSeconds: number, endMs: number, a
   while (simulated < totalSeconds - 1e-6) {
     const dt = Math.min(chunk, totalSeconds - simulated);
     simulated += dt;
-    stepSimulation(state, dt, startMs + simulated * 1000, acc);
+    stepSimulation(state, dt, startMs + simulated * 1000, acc, offline);
   }
 }
 
@@ -1098,7 +1135,13 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   const simulateMs = Math.min(elapsedMs, MAX_OFFLINE_MS);
   if (simulateMs > 0) {
     // Anything beyond the cap simply passes: start the replay at (now - cap).
-    advanceChunked(state, simulateMs / 1000, nowMs, acc);
+    // Preserve time left on player choices even when the absence exceeds the replay cap.
+    const skipped = elapsedMs - simulateMs;
+    if (skipped > 0 && state.chronicle?.activeStory) {
+      state.chronicle.activeStory.expiresAt += skipped;
+      if (state.chronicle.circusDueAt) state.chronicle.circusDueAt += skipped;
+    }
+    advanceChunked(state, simulateMs / 1000, nowMs, acc, true);
   }
   state.lastSimulatedAt = nowMs;
   recomputeEnclosures(state);
@@ -1121,6 +1164,7 @@ export function simulateOfflineElapsed(state: FarmState, nowMs: number = Date.no
   );
   return {
     ...letter,
+    chronicleStory: elapsedMs >= 60_000 ? buildWelcomeBackStory(state, nowMs) : undefined,
     basketDeliveries: delivered() - deliveredBefore,
     scrapbookUnlocked,
     standCoinsEarned: acc.standCoins,
@@ -1436,7 +1480,7 @@ function digPondBlocker(state: FarmState, tile: FarmTile): string | null {
   if (!DIG_POND_GROUND.has(tile.ground)) return "Dig ponds on grass, meadow, path, or cleared soil.";
   if (tile.hasDitch) return "Fill or demolish the ditch before digging a pond here.";
   if (tile.structure) return "Clear the structure before digging a pond.";
-  if (tile.crop) return "Harvest or clear the crop first.";
+  if (tile.crop || hasMysteryPlant(state, tile)) return "Harvest or clear the crop first.";
   if (tile.onFire) return "Douse the brushfire before digging.";
   const occupant = animalAt(state, tile.x, tile.z);
   if (occupant) return `${occupant.name} is standing there!`;
@@ -1456,7 +1500,7 @@ function fillPondBlocker(state: FarmState, tile: FarmTile): string | null {
 function hedgerowBlocker(state: FarmState, tile: FarmTile): string | null {
   if (tile.ground === "water") return "Hedgerows can't grow in the pond.";
   if (tile.structure) return "Something is already built here.";
-  if (tile.crop) return "Harvest or clear the crop first.";
+  if (tile.crop || hasMysteryPlant(state, tile)) return "Harvest or clear the crop first.";
   const occupant = animalAt(state, tile.x, tile.z);
   if (occupant) return `${occupant.name} is standing there!`;
   return null;
@@ -1894,10 +1938,59 @@ function expenseKindFor(type: PlayerAction["type"]): "seeds" | "animals" | "buil
 export function applyPlayerAction(state: FarmState, action: PlayerAction, nowMs: number = Date.now()): ActionResult {
   ensureFarmStateUpgraded(state);
   const coinsBefore = state.coins;
+  const herdBefore = state.animals.length;
+  const help = action.type === "village" && action.command.kind === "apply_coop_receipt" &&
+    !state.village?.processedCoopOps?.includes(action.command.opId.trim())
+    ? Math.min(4, Math.trunc(action.command.harvestBeds ?? 0)) : 0;
   const cleared = clearNatureForPlannedAction(state, action);
   const result = applyPlayerActionInner(state, action, nowMs);
+  if (result.ok) {
+    // Only the owner can redeem a neighbor's offer. A retried receipt must
+    // never pick a second crop, even if a different bed has ripened since.
+    if (help > 0) {
+      const rng = createRng(hash32(state.seed, nowMs, help));
+      let gathered = 0;
+      for (const tile of state.tiles) {
+        if (!tile.crop || tile.crop.growth < 1 || !isUnlocked(state, tile)) continue;
+        const crop = harvestOne(state, tile, rng);
+        if (typeof crop === "string") continue;
+        addHarvest(state, crop.id, crop.qty, crop.quality);
+        advanceWish(state, "harvest_crops", crop.qty, nowMs);
+        if (crop.cultivar) noteCultivarHarvest(state, crop.cultivar, nowMs);
+        if (crop.quality === "heirloom") unlockScrapbook(state, "first_heirloom", nowMs);
+        if (crop.isGiant) state.stats.giantCropsHarvested = (state.stats.giantCropsHarvested ?? 0) + 1;
+        if (++gathered >= help) break;
+      }
+      result.message = `Gathered ${gathered} ripe beds for the warehouse. ${result.message ?? ""}`;
+    }
+    // A trade or a stray can arrive after the starter pen has been rebuilt.
+    // Give new residents the same shelter selection as a shop purchase.
+    if ((action.type === "village" || action.type === "chronicle") && state.animals.length > herdBefore) {
+      const rng = createRng(hash32(state.seed, nowMs, herdBefore));
+      for (const animal of state.animals.slice(herdBefore)) {
+        const spot = findSpawnPoint(state, animal.species, rng);
+        animal.x = animal.targetX = spot.x;
+        animal.z = animal.targetZ = spot.z;
+        animal.enclosureId = getTile(state, Math.floor(spot.x), Math.floor(spot.z))?.enclosureId ?? null;
+        animal.enclosed = animal.enclosureId !== null;
+      }
+    }
+    afterLivingAction(state, action, nowMs);
+    if (action.type !== "sell_harvest" && action.type !== "sell_all_harvest") {
+      afterVillageAction(state, action, nowMs);
+    }
+    afterChronicleAction(state, action, nowMs);
+  }
   if (cleared && result.message) result.message = `${cleared} ${result.message}`;
   const delta = state.coins - coinsBefore;
+  if (action.type === "chronicle" && result.ok) {
+    result.coinsDelta = delta;
+    if (delta > 0) {
+      state.stats.totalCoinsEarned += delta;
+      advanceWish(state, "earn_coins", delta, nowMs);
+      recordIncome(state, "orders", delta);
+    }
+  }
   if (delta < 0) recordExpense(state, expenseKindFor(action.type), -delta);
   else if (
     delta > 0 &&
@@ -1920,6 +2013,12 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
   const rng = createRng(hash32(state.seed, Math.floor(nowMs), state.stats.totalHarvested, state.coins));
 
   switch (action.type) {
+    case "living":
+      return applyLiving(state, action.command, nowMs);
+    case "village":
+      return applyVillage(state, action.command, nowMs);
+    case "chronicle":
+      return applyChronicle(state, action.command, nowMs);
     case "till": {
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
@@ -1957,7 +2056,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const def = CROP_CATALOG[action.cropId];
       if (!def) return fail("Unknown seed.");
       if (tile.ground !== "soil") return fail("Till the ground before planting.");
-      if (tile.crop) return fail("Something is already growing here.");
+      if (tile.crop || hasMysteryPlant(state, tile)) return fail("Something is already growing here.");
       if (tile.structure) return fail("There's something in the way.");
       // Assigned beds (or matching plant plans) quietly top up one seed so the crew keeps sowing.
       if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) {
@@ -1987,7 +2086,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       for (const [x, z] of tractorSwath(riding, tile.x, tile.z, heading)) {
         if ((state.inventory.seeds[action.cropId] ?? 0) <= 0) break;
         const t = getTile(state, x, z);
-        if (!t || !isUnlocked(state, t) || t.ground !== "soil" || t.crop || t.structure) continue;
+        if (!t || !isUnlocked(state, t) || t.ground !== "soil" || t.crop || t.structure || hasMysteryPlant(state, t)) continue;
         sow(t);
         rows++;
       }
@@ -2433,7 +2532,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (isResult(tile)) return tile;
       if (tile.ground === "water") return fail("Fences can't go in the pond.");
       if (tile.structure) return fail("Something is already built here.");
-      if (tile.crop) return fail("Harvest or clear the crop first.");
+      if (tile.crop || hasMysteryPlant(state, tile)) return fail("Harvest or clear the crop first.");
       const occupant = animalAt(state, tile.x, tile.z);
       if (occupant) return fail(`${occupant.name} is standing there!`);
       if (!spend(state, FENCE_COST)) return fail(`A fence post costs ${FENCE_COST} coins.`);
@@ -2446,7 +2545,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       const tile = landTile(state, action.x, action.z);
       if (isResult(tile)) return tile;
       if (tile.ground === "water") return fail("Gates can't go in the pond.");
-      if (tile.crop) return fail("Harvest or clear the crop first.");
+      if (tile.crop || hasMysteryPlant(state, tile)) return fail("Harvest or clear the crop first.");
       if (tile.structure && tile.structure.type !== "fence") return fail("Something is already built here.");
       const occupant = animalAt(state, tile.x, tile.z);
       if (occupant) return fail(`${occupant.name} is standing there!`);
@@ -2546,6 +2645,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         recomputeIrrigation(state, nowMs);
         return { ok: true, message: `Filled in the irrigation ditch (+${refund} coins).`, sound: "till", coinsDelta: refund };
       }
+      if (hasMysteryPlant(state, tile)) return fail("Pick the rare bloom in Journal → Stories first.");
       if (tile.crop || tile.ground === "soil" || tile.pest) {
         tile.crop = null;
         tile.pest = null;
@@ -2568,6 +2668,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         let z = Math.floor(raw.z);
         let tile = getTile(state, x, z);
         if (!tile || !isUnlocked(state, tile)) continue;
+        if (hasMysteryPlant(state, tile) && raw.kind !== "water") continue;
         // Demolish / operate plans on any tile of a multi-tile building target its anchor.
         if ((raw.kind === "demolish" || raw.kind === "operate_machine") && tile.structure?.isPart) {
           const anchor = resolveStructureAnchor(state, x, z);
@@ -2735,6 +2836,9 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
         if (state.farmers[0]) state.farmers[0].ridingTractor = false;
       }
       const extra: Partial<StructureInstance> = {};
+      const rental = state.village?.activeRentals?.find((r) =>
+        r.machineryId === action.machineryId && !state.tiles.some((t) => t.structure?.rentalId === r.id));
+      if (rental && coinsDelta === 0) extra.rentalId = rental.id;
       if (action.machineryId === "coop") extra.assignedSpecies = [...DEFAULT_COOP_SPECIES];
       if (isWorkshopType(action.machineryId)) extra.batchState = "idle";
       if (action.machineryId === "water_tower") extra.charge = 1;
@@ -3022,7 +3126,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       if (qty <= 0) return fail(`You have no ${item.name} to sell.`);
       const festival = eventSellMultiplier(state, nowMs);
       // Heirloom & Fine units sell first (2.35× / 1.5×); then village demand softly shifts.
-      const sale = sellFromWarehouse(state, action.itemId, qty, festival);
+      const sale = sellFromWarehouse(state, action.itemId, qty, festival, nowMs);
       if (!sale) return fail(`You have no ${item.name} to sell.`);
       earn(state, sale.total, nowMs);
       const bonus = festival > 1 ? " (Market Festival bonus!)" : "";
@@ -3039,7 +3143,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       for (const id of HARVEST_ITEM_IDS) {
         const qty = Math.floor(state.inventory.harvest[id] ?? 0);
         if (qty <= 0) continue;
-        const sale = sellFromWarehouse(state, id, qty, festival);
+        const sale = sellFromWarehouse(state, id, qty, festival, nowMs);
         if (!sale) continue;
         total += sale.total;
         count += sale.qty;
@@ -3066,6 +3170,7 @@ function applyPlayerActionInner(state: FarmState, action: PlayerAction, nowMs: n
       tile.fish = null;
       earn(state, price, nowMs);
       if (mature) {
+        afterVillageAction(state, { type: "sell_harvest", itemId: fish.species, quantity: 1 }, nowMs);
         state.stats.totalHarvested += 1;
         advanceWish(state, "grow_fish", 1, nowMs);
         unlockScrapbook(state, "golden_koi_scale", nowMs);

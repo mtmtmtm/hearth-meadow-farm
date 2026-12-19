@@ -1,3 +1,7 @@
+import type { LivingAction, LivingState } from "../sim/living";
+import type { VillageAction, VillageState } from "../sim/village";
+import type { ChronicleAction, ChronicleState } from "../sim/chronicle";
+
 export const WORLD_SIZE = 36;
 export const HOMESTEAD_MIN = 9;
 export const HOMESTEAD_MAX = 26;
@@ -276,6 +280,8 @@ export interface BasketLine {
 }
 
 export interface StructureInstance {
+  /** Borrowed equipment keeps this marker when a tractor changes parking spot. */
+  rentalId?: string;
   type: StructureType;
   placedAt: number;
   /** Gates can be opened/closed; open gate breaks pen enclosure */
@@ -850,6 +856,10 @@ export interface FarmTransitState {
 }
 
 export interface FarmState {
+  /** Older saves acquire these sections during play, without resetting the farm. */
+  living?: LivingState;
+  village?: VillageState;
+  chronicle?: ChronicleState;
   version: number;
   id: string;
   name: string;
@@ -912,6 +922,7 @@ export interface FarmState {
 }
 
 export interface WelcomeBackSummary {
+  chronicleStory?: string;
   basketDeliveries?: number;
   elapsedMs: number;
   cropsRipened: number;
@@ -945,6 +956,9 @@ export interface NeighborFarmSummary {
 }
 
 export type PlayerAction =
+  | { type: "living"; command: LivingAction }
+  | { type: "village"; command: VillageAction }
+  | { type: "chronicle"; command: ChronicleAction }
   | { type: "set_basket_line"; x: number; z: number; enabled?: boolean; ingredient?: HarvestItemId | null; reserve?: number; target?: number }
   | { type: "till"; x: number; z: number; farmerId?: string }
   | { type: "plant"; x: number; z: number; cropId: CropId; farmerId?: string }

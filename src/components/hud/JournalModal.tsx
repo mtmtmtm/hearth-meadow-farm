@@ -15,6 +15,7 @@ import {
   TRANSIT_RESTORE_COST,
 } from "@/lib/catalog";
 import type {
+  ActionResult,
   FarmState,
   FarmWish,
   HarvestItemId,
@@ -24,24 +25,33 @@ import type {
   VillageOrder,
 } from "@/lib/types";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
-import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, Lock, Pin, Ship, Sparkles, Star, TrainFront, Truck, Wheat, X, type LucideIcon } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { Award, BookOpen, Check, ClipboardList, Clock, Coins, Gift, History, Leaf, Lock, Pin, Ship, Sparkles, Star, Store, TrainFront, Truck, Wheat, X, type LucideIcon } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { LivingPanel } from "./LivingPanel";
+import { VillagePanel } from "./VillagePanel";
+import { ChroniclePanel } from "./ChroniclePanel";
+import { chronicleHudBadge } from "@/sim/chronicle";
 
 export interface JournalModalProps {
   open: boolean;
+  tab: JournalTab;
+  setTab: (tab: JournalTab) => void;
   state: FarmState;
   isVisiting?: boolean;
   onClose: () => void;
-  onAction: (action: PlayerAction) => void;
+  onAction: (action: PlayerAction) => ActionResult;
 }
 
-type JournalTab = "orders" | "wishes" | "scrapbook" | "fair";
+export type JournalTab = "orders" | "wishes" | "scrapbook" | "fair" | "living" | "village" | "chronicle";
 
 const TABS: Array<{ id: JournalTab; label: string; short: string; icon: LucideIcon }> = [
   { id: "orders", label: "Village Orders", short: "Orders", icon: ClipboardList },
   { id: "wishes", label: "Pinned Wishes", short: "Wishes", icon: Star },
   { id: "scrapbook", label: "Pocket Scrapbook", short: "Scrapbook", icon: BookOpen },
   { id: "fair", label: "County Fair", short: "Fair", icon: Wheat },
+  { id: "living", label: "Ecology, animals and crew", short: "Meadow", icon: Leaf },
+  { id: "village", label: "Village and trade", short: "Village", icon: Store },
+  { id: "chronicle", label: "Discoveries, events and history", short: "Stories", icon: History },
 ];
 
 const ctaBase =
@@ -762,12 +772,25 @@ function CountyFairTab({
   );
 }
 
-export function JournalModal({ open, state, isVisiting = false, onClose, onAction }: JournalModalProps) {
+export function JournalModal({ open, tab, setTab, state, isVisiting = false, onClose, onAction }: JournalModalProps) {
   const titleId = useId();
   const sheetRef = useRef<HTMLDivElement>(null);
   const dragStartY = useRef<number | null>(null);
   const panelId = `${titleId}-panel`;
-  const [tab, setTab] = useState<JournalTab>("orders");
+  const [feedback, setFeedback] = useState<ActionResult | null>(null);
+  const dispatch = useCallback((action: PlayerAction) => {
+    if (isVisiting) return;
+    const result = onAction(action);
+    setFeedback(result);
+    return result;
+  }, [isVisiting, onAction]);
+
+  useEffect(() => setFeedback(null), [open, tab]);
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
 
   useEffect(() => {
     if (!open) return;
@@ -784,11 +807,12 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
   const readyOrders = (state.villageOrders ?? []).filter((order) => orderCanDeliver(state, order, now)).length;
   const claimableWishes = (state.wishes ?? []).filter((wish) => wish.completed && !wish.claimed).length;
   const unlockedKeepsakes = scrapbookPages(state).filter((entry) => entry.unlockedAt != null).length;
-  const badges: Record<JournalTab, { value: number; alert: boolean }> = {
+  const badges: Partial<Record<JournalTab, { value: number; alert: boolean }>> = {
     orders: { value: readyOrders, alert: true },
     wishes: { value: claimableWishes, alert: true },
     scrapbook: { value: unlockedKeepsakes, alert: false },
     fair: { value: state.countyFair?.entries?.length ?? 0, alert: false },
+    chronicle: { value: chronicleHudBadge(state, now), alert: true },
   };
 
   return (
@@ -803,7 +827,7 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
+        className="ink-sheet animate-sheet-in font-ui flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl text-[var(--ink)] sm:max-h-[min(84dvh,48rem)] sm:rounded-3xl"
         onPointerDown={(event) => event.stopPropagation()}
       >
         <div className="flex shrink-0 justify-center sm:hidden" aria-hidden>
@@ -851,7 +875,7 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
           </button>
         </header>
         <div
-          className="grid shrink-0 grid-cols-4 gap-1.5 border-b border-[var(--ink)]/20 px-4 pb-3 pt-1 sm:px-5"
+          className="grid shrink-0 grid-cols-12 gap-1.5 border-b border-[var(--ink)]/20 px-3 pb-2 pt-1 sm:grid-cols-7 sm:px-5"
           role="tablist"
           aria-label="Journal sections"
           onKeyDown={(event) => {
@@ -869,7 +893,7 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
             event.currentTarget.querySelectorAll("button")[next]?.focus();
           }}
         >
-          {TABS.map((item) => {
+          {TABS.map((item, index) => {
             const active = tab === item.id;
             const Icon = item.icon;
             const badge = badges[item.id];
@@ -883,19 +907,19 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
                 aria-controls={panelId}
                 tabIndex={active ? 0 : -1}
                 title={item.label}
-                className={`ink-btn touch-target flex min-h-11 min-w-0 flex-wrap items-center justify-center gap-x-1 rounded-xl px-0.5 py-1.5 text-xs font-semibold leading-tight ${
+                className={`ink-btn touch-target flex min-h-11 min-w-0 flex-wrap items-center justify-center gap-x-1 rounded-xl px-0.5 py-1.5 text-xs font-semibold leading-tight sm:col-span-1 ${index < 4 ? "col-span-3" : "col-span-4"} ${
                   active ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--cream)] text-[var(--ink)]"
                 }`}
                 onClick={() => setTab(item.id)}
               >
-                <Icon className="hidden size-3.5 shrink-0 sm:block" strokeWidth={2.25} aria-hidden />
+                <Icon className="hidden size-3.5 shrink-0 md:block" strokeWidth={2.25} aria-hidden />
                 <span>{item.short}</span>
                 {item.id === "fair" && state.countyFair?.fairWeekActive && (
                   <span className="size-2 shrink-0 rounded-full bg-[var(--wheat)]">
                     <span className="sr-only">Fair week active</span>
                   </span>
                 )}
-                {badge.value > 0 && (
+                {badge && badge.value > 0 && (
                   <span
                     className={`rounded-full px-1.5 text-[10px] leading-4 tabular-nums ${
                       badge.alert ? "bg-[var(--terracotta)] text-[var(--cream)]" : active ? "bg-[var(--parchment)]/25" : "bg-[var(--wheat-soft)]"
@@ -919,11 +943,19 @@ export function JournalModal({ open, state, isVisiting = false, onClose, onActio
           tabIndex={0}
           className="cozy-scroll min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-4 pb-[max(1rem,var(--safe-bottom))] pt-3 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--forest)] sm:px-5 sm:pb-5"
         >
-          {tab === "orders" && <OrdersTab state={state} isVisiting={isVisiting} onAction={onAction} />}
-          {tab === "wishes" && <WishesTab state={state} isVisiting={isVisiting} onAction={onAction} />}
+          {tab === "orders" && <OrdersTab state={state} isVisiting={isVisiting} onAction={dispatch} />}
+          {tab === "wishes" && <WishesTab state={state} isVisiting={isVisiting} onAction={dispatch} />}
           {tab === "scrapbook" && <ScrapbookTab state={state} />}
-          {tab === "fair" && <CountyFairTab state={state} isVisiting={isVisiting} onAction={onAction} />}
+          {tab === "fair" && <CountyFairTab state={state} isVisiting={isVisiting} onAction={dispatch} />}
+          {tab === "living" && <LivingPanel state={state} isVisiting={isVisiting} onAction={dispatch} />}
+          {tab === "village" && <VillagePanel state={state} isVisiting={isVisiting} onAction={dispatch} />}
+          {tab === "chronicle" && <ChroniclePanel state={state} isVisiting={isVisiting} onAction={dispatch} />}
         </div>
+        {feedback?.message && (
+          <div role="status" className={`shrink-0 border-t border-[var(--ink)]/20 px-4 py-2 text-sm font-semibold ${feedback.ok ? "bg-[var(--forest)] text-[var(--cream)]" : "bg-[var(--wheat-soft)] text-[var(--ink)]"}`}>
+            {feedback.message}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -53,6 +53,7 @@ import {
   type WindDirection,
 } from "@/lib/types";
 import { FootprintStamp } from "@/components/hud/FootprintStamp";
+import { LivingAnimalNotes, LivingCompanionNotes, LivingFarmerNotes, LivingTileNotes } from "@/components/hud/LivingPanel";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import { getStyleBPreviewUrl } from "@/renderer/styleBPreviews";
 import { animalEmotion, animalEmotionLabel, isAnimalNeglected } from "@/sim/animals";
@@ -501,6 +502,7 @@ function FarmerCard({
           })}
         </div>
       </div>
+      {state.living && <LivingFarmerNotes state={state} farmer={farmer} isVisiting={isVisiting} onAction={onAction} />}
     </div>
   );
 }
@@ -617,6 +619,7 @@ function AnimalCard({
       </CardSection>
 
       <p className="text-xs font-medium">{behaviorLabel(animal)}</p>
+      <LivingAnimalNotes state={state} animal={animal} />
 
       {!isVisiting && (
         <div className="flex flex-col gap-1.5">
@@ -1961,7 +1964,10 @@ export function InspectorPanel({
   } else if (selectedTarget.kind === "companion") {
     const companion = (state.companions ?? []).find((candidate) => candidate.id === selectedTarget.id);
     body = companion ? (
-      <CompanionCard companion={companion} isVisiting={isVisiting} onAction={onAction} />
+      <>
+        <CompanionCard companion={companion} isVisiting={isVisiting} onAction={onAction} />
+        <LivingCompanionNotes state={state} companion={companion} />
+      </>
     ) : (
       <p className="text-sm">That companion has wandered off.</p>
     );
@@ -1984,6 +1990,7 @@ export function InspectorPanel({
       <>
         <TileHazardStrip state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
         <FieldCard state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
+        <LivingTileNotes state={state} x={selectedTarget.x} z={selectedTarget.z} isVisiting={isVisiting} onAction={onAction} />
       </>
     );
   } else if (selectedTarget.kind === "merchant") {

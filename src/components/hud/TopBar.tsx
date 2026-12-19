@@ -3,6 +3,7 @@
 import { FARM_EVENTS_CATALOG, FISH_CATALOG, HEARTH_MEALS, MAX_FARMERS, SEASON_META, SEASON_ORDER } from "@/lib/catalog";
 import type { FarmEventType, FarmState, ForecastDay, PlayerAction, SeasonLedgerState, VillageOrder, WeatherType } from "@/lib/types";
 import { farmerWageBreakdown } from "@/sim/progression";
+import { chronicleHudBadge } from "@/sim/chronicle";
 import { useDeviceLayout } from "@/components/hud/useDeviceLayout";
 import {
   BookOpen,
@@ -98,7 +99,7 @@ const EVENT_PILL_EFFECT: Record<FarmEventType, string> = {
 };
 
 export interface NextBeat {
-  kind: "unpaid" | "payday" | "fish";
+  kind: "unpaid" | "payday" | "story" | "fish";
   label: string;
   title: string;
   /** World-space point to frame, when the beat lives on the meadow. */
@@ -107,7 +108,7 @@ export interface NextBeat {
 
 /**
  * One next beat, highest urgency first, so the bar never stacks a dashboard of chips.
- * Unpaid crew wins, then a wage that is due, then a pond fish ready to net.
+ * Wages take priority over a waiting story choice or a pond fish ready to net.
  * Merchant phase and live thrills stay on their own existing controls.
  */
 export function readNextBeat(state: FarmState, now = Date.now()): NextBeat | null {
@@ -131,6 +132,10 @@ export function readNextBeat(state: FarmState, now = Date.now()): NextBeat | nul
       label: due.length === 1 ? `Payday due · ${due[0].wage}c` : `Payday due · ${coins}c`,
       title: "A wage is due. Open the crew so the purse can cover it.",
     };
+  }
+  const story = state.chronicle?.activeStory;
+  if (story && !story.contractAccepted) {
+    return { kind: "story", label: "Story choice", title: story.title };
   }
   const unlocked = new Set(state.unlockedParcels);
   let ripe = 0;
@@ -179,7 +184,7 @@ export interface TopBarProps {
   onLeaveNote: () => void;
   onOpenFarmers: () => void;
   onOpenFeed: () => void;
-  onOpenJournal: () => void;
+  onOpenJournal: (section?: import("./JournalModal").JournalTab) => void;
   /** When true, show Buy Me a Coffee (Stripe configured). */
   coffeeEnabled?: boolean;
   onCoffeeNotice?: (message: string) => void;
@@ -209,6 +214,7 @@ function orderCanDeliver(state: FarmState, order: VillageOrder, now: number): bo
 }
 
 function journalNeedsAttention(state: FarmState, now: number): boolean {
+  if (chronicleHudBadge(state, now)) return true;
   if ((state.wishes ?? []).some((wish) => wish.completed && !wish.claimed)) return true;
   return (state.villageOrders ?? []).some((order) => orderCanDeliver(state, order, now));
 }
@@ -520,6 +526,27 @@ export function TopBar({
   const [peekOpen, setPeekOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [coffeeBusy, setCoffeeBusy] = useState(false);
+  const [helping, setHelping] = useState(false);
+  async function offerHarvestHelp() {
+    if (helping || !isVisiting || !signedIn) return;
+    setHelping(true);
+    try {
+      const response = await fetch("/api/coop/mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "help_harvest", opId: crypto.randomUUID(), targetFarmId: state.id, bedsHelped: 4,
+          note: "I stopped by your farm and can help with the next harvest!",
+        }),
+      });
+      const result = await response.json();
+      onCoffeeNotice?.(result.message ?? result.error ?? "Check your home co-op for updates.");
+    } catch {
+      onCoffeeNotice?.("Couldn’t confirm your offer. Check the co-op when you get home.");
+    } finally {
+      setHelping(false);
+    }
+  }
 
   const buyCoffee = async () => {
     if (coffeeBusy) return;
@@ -686,8 +713,8 @@ export function TopBar({
     <button
       type="button"
       className={`${chip} relative`}
-      onClick={onOpenJournal}
-      title="Farm Journal"
+      onClick={() => onOpenJournal()}
+      title="Farm Journal · Meadow, village, trade and stories"
       aria-label={journalAlert ? "Farm Journal, needs attention" : "Farm Journal"}
     >
       <BookOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
@@ -899,7 +926,7 @@ export function TopBar({
       title="Focus the dock and open the Journal"
       onClick={() => {
         onFocusCoord?.(transitLive.x, transitLive.z);
-        onOpenJournal();
+        onOpenJournal("orders");
       }}
     >
       {transitLive.kind === "train" ? "Steam Train In!" : "Barge at Wharf!"}
@@ -910,7 +937,7 @@ export function TopBar({
     <button
       type="button"
       className="ink-btn touch-target inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wheat)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)]"
-      onClick={onOpenJournal}
+      onClick={() => onOpenJournal("fair")}
       title="Open the County Fair in the Journal"
     >
       <Wheat className="h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
@@ -949,6 +976,10 @@ export function TopBar({
       }`}
       title={beat.title}
       onClick={() => {
+        if (beat.kind === "story") {
+          onOpenJournal("chronicle");
+          return;
+        }
         if (beat.focus) {
           onFocusCoord?.(beat.focus.x, beat.focus.z);
           return;
@@ -980,6 +1011,13 @@ export function TopBar({
         <span className="block text-[9px] font-semibold uppercase tracking-[0.16em] text-[var(--wheat-soft)]">Visiting</span>
         <span className="font-serif-cozy block truncate text-sm font-semibold">{ownerLabel}&apos;s Farm</span>
       </span>
+      {signedIn && state.id.startsWith("g-") && (
+        <button type="button" disabled={helping} onClick={offerHarvestHelp}
+          title="Offer to harvest up to four beds when your neighbor accepts"
+          className="ink-btn touch-target shrink-0 rounded-full bg-[var(--wheat)] px-2 py-1 text-xs font-semibold text-[var(--ink)]">
+          {helping ? "Sending…" : "Help"}<span className="max-[500px]:sr-only"> harvest</span>
+        </button>
+      )}
       <button
         type="button"
         className="ink-btn touch-target inline-flex shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]"

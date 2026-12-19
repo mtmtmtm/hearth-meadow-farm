@@ -43,6 +43,13 @@ import { getStyleBPreviewUrl, type ShopPreviewKey } from "@/renderer/styleBPrevi
 import { pondFishSellPrice } from "@/sim/engine";
 import { eventSellMultiplier } from "@/sim/events";
 import { farmerWageBreakdown, HARVEST_RUSH_WAGE_MULT, unitPrice } from "@/sim/progression";
+import {
+  computeSpecializationForFarm,
+  ensureVillageState,
+  getColdStorageSummary,
+  toVillagePlayerAction,
+  villagePriceMultiplier,
+} from "@/sim/village";
 import { currentSeason } from "@/sim/weather";
 import {
   Check,
@@ -51,6 +58,7 @@ import {
   Map as MapIcon,
   PartyPopper,
   PawPrint,
+  Snowflake,
   Sprout,
   Store,
   Tractor,
@@ -488,11 +496,13 @@ export function ShopModal({ open, state, onClose, onAction, initialTab }: ShopMo
             <div className="flex flex-col gap-3">
               <section className="ink-card flex items-center gap-2.5 rounded-2xl bg-[var(--wheat-soft)]/70! p-2.5 sm:p-3">
                 <ItemPicture preview={{ kind: "harvest", id: state.market.featuredItem }} alt="" />
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-serif-cozy text-base leading-tight">Today&apos;s favorite</h3>
                   <p className="text-xs text-[var(--ink-soft)]">{featured.name} sells for 1.35×</p>
                 </div>
               </section>
+
+              <RegionalEconomyMarketCard state={state} onAction={onAction} />
 
               <SellGroup title="Harvest" rows={cropRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
               <SellGroup title="Milk, wool, eggs & truffles" rows={goodsRows} state={state} festival={festival} festivalMult={festivalMult} onAction={onAction} />
@@ -1095,6 +1105,12 @@ function SellGroup({
           const fine = Math.max(0, Math.min(count - heirloom, storedQuality?.fine ?? 0));
           const common = Math.max(0, count - fine - heirloom);
           const showCommon = common > 0 || (fine === 0 && heirloom === 0);
+          const village = ensureVillageState(state);
+          const cold = getColdStorageSummary(village.economy.coldStorage);
+          const canChill = cold.capacity > cold.used;
+          const isShortage = village.economy.shortageItems.includes(id);
+          const sat = village.economy.regionalSaturation[id] ?? 0;
+          const regionalMult = villagePriceMultiplier(state, id);
           return (
             <ShopCard
               key={id}
@@ -1113,6 +1129,15 @@ function SellGroup({
                   {item.kind === "artisan" && <span className={`${tag} bg-[var(--wheat)] text-[var(--ink)]`}>Artisan</span>}
                   {featured && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>1.35×</span>}
                   {festival && <span className={`${tag} bg-[var(--terracotta)] text-[var(--cream)]`}>+35%</span>}
+                  {isShortage && <span className={`${tag} bg-[var(--forest)] text-[var(--cream)]`}>Shortage!</span>}
+                  {!isShortage && sat >= 0.35 && (
+                    <span className={`${tag} bg-[var(--terracotta-soft)] text-[var(--ink)]`}>Surplus</span>
+                  )}
+                  {Math.abs(regionalMult - 1) >= 0.03 && (
+                    <span className={`${tag} border border-[var(--ink)]/25 bg-[var(--parchment)] text-[var(--ink)]`}>
+                      Region {regionalMult.toFixed(2)}×
+                    </span>
+                  )}
                   {ribbonBonus > 0 && (
                     <span className={`${tag} ink-pill bg-[#6FAAA0] text-[var(--ink)]`}>Blue-Ribbon +8%</span>
                   )}
@@ -1142,6 +1167,25 @@ function SellGroup({
               }
               actions={
                 <>
+                  {canChill && (
+                    <button
+                      type="button"
+                      className={btn}
+                      title="Tuck into Cold Storage to hold for seasonal shortages"
+                      onClick={() =>
+                        onAction(
+                          toVillagePlayerAction({
+                            kind: "store_cold_storage",
+                            itemId: id,
+                            qty: Math.min(count, cold.capacity - cold.used, 4),
+                          })
+                        )
+                      }
+                    >
+                      <Snowflake className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+                      Chill
+                    </button>
+                  )}
                   <button type="button" className={btn} onClick={() => onAction({ type: "sell_harvest", itemId: id, quantity: 1 })}>
                     Sell 1
                   </button>
@@ -1158,6 +1202,61 @@ function SellGroup({
           );
         })}
       </ul>
+    </section>
+  );
+}
+
+function RegionalEconomyMarketCard({
+  state,
+  onAction,
+}: {
+  state: FarmState;
+  onAction: (action: PlayerAction) => void;
+}) {
+  const village = ensureVillageState(state);
+  const spec = computeSpecializationForFarm(state);
+  const cold = getColdStorageSummary(village.economy.coldStorage);
+  return (
+    <section className="ink-card rounded-2xl p-2.5 sm:p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ink-soft)]">
+            Regional Economy · {spec.identityTitle}
+          </p>
+          <p className="text-xs text-[var(--ink-soft)]">
+            Selling big surpluses softens local prices — chill off-season harvests or ship to distant towns in Journal → Village.
+          </p>
+        </div>
+        {cold.tier === 0 && cold.nextTier ? (
+          <button
+            type="button"
+            className={btnWheat}
+            disabled={state.coins < cold.nextTier.upgradeCost}
+            onClick={() => onAction(toVillagePlayerAction({ kind: "upgrade_cold_storage" }))}
+          >
+            <Snowflake className="h-3.5 w-3.5" strokeWidth={2.25} aria-hidden />
+            Build Cold Cellar · {cold.nextTier.upgradeCost}c
+          </button>
+        ) : (
+          <StatPill tone="jade">
+            <Snowflake className="h-3 w-3" strokeWidth={2.25} aria-hidden />
+            Cold Vault {cold.used}/{cold.capacity}
+          </StatPill>
+        )}
+      </div>
+      {village.economy.shortageItems.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 text-[11px]">
+          <span className="font-semibold text-[var(--forest)]">Seasonal Shortages (+26%):</span>
+          {village.economy.shortageItems.map((id) => (
+            <span
+              key={id}
+              className="rounded-full border border-[var(--forest)]/30 bg-[var(--parchment)] px-2 py-0.5 font-semibold"
+            >
+              {HARVEST_ITEMS[id]?.name ?? id}
+            </span>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

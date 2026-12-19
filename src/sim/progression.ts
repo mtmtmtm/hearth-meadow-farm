@@ -10,6 +10,7 @@
  * Everything is deterministic (keyed on `state.seed` + time) so offline
  * catch-up replays the same cozy story the player would have seen live.
  */
+import { afterVillageAction, villagePriceMultiplier } from "./village";
 import type {
   ActionResult,
   AnimalInstance,
@@ -378,9 +379,7 @@ export function tickMarketDemand(state: FarmState, dt: number): void {
 /** Unit price for one item of a quality tier right now. */
 export function unitPrice(state: FarmState, id: HarvestItemId, tier: QualityTier, festival: number): number {
   const base = HARVEST_ITEMS[id]?.basePrice ?? 0;
-  const market = state.market.multipliers[id] ?? 1;
-  const ribbon = 1 + ribbonBonus(state, id);
-  return Math.max(1, Math.round(base * market * ribbon * festival * demandMultiplier(state, id) * QUALITY_MULTIPLIER[tier]));
+  return Math.max(1, Math.round(base * effectivePriceMultiplier(state, id, festival) * QUALITY_MULTIPLIER[tier]));
 }
 
 export interface SaleResult {
@@ -391,14 +390,15 @@ export interface SaleResult {
 }
 
 /** Sells Heirloom & Fine units first (2.35× / 1.5×), then nudges village demand. */
-export function sellFromWarehouse(state: FarmState, id: HarvestItemId, qty: number, festival: number): SaleResult | null {
+export function sellFromWarehouse(state: FarmState, id: HarvestItemId, qty: number, festival: number, nowMs = state.lastSimulatedAt): SaleResult | null {
+  const price = HARVEST_ITEMS[id].basePrice * effectivePriceMultiplier(state, id, festival);
   const taken = takeFromWarehouse(state, id, qty, "best");
   if (!taken) return null;
-  const total =
-    unitPrice(state, id, "heirloom", festival) * taken.heirloom +
-    unitPrice(state, id, "fine", festival) * taken.fine +
-    unitPrice(state, id, "common", festival) * taken.common;
+  const total = (["heirloom", "fine", "common"] as const).reduce((sum, tier) =>
+    sum + Math.max(1, Math.round(price * QUALITY_MULTIPLIER[tier])) * taken[tier], 0);
   recordSale(state, id, taken.total);
+  // Attribute the actual units shipped, including bulk sales and ledger shipments.
+  afterVillageAction(state, { type: "sell_harvest", itemId: id, quantity: taken.total }, nowMs);
   return { total, qty: taken.total, fine: taken.fine, heirloom: taken.heirloom };
 }
 
@@ -1152,7 +1152,8 @@ function findFarmStand(state: FarmState): FarmTile | null {
 }
 
 function visitorBuys(state: FarmState, v: VillagerVisitor, nowMs: number): number {
-  const stocked = HARVEST_ITEM_IDS.filter((id) => (state.inventory.harvest[id] ?? 0) > 0);
+  const available = (id: HarvestItemId) => (state.inventory.harvest[id] ?? 0) - (state.living?.crew?.reserve?.[id] ?? 0);
+  const stocked = HARVEST_ITEM_IDS.filter((id) => available(id) > 0);
   if (stocked.length === 0) {
     v.boughtLabel = "Just admiring!";
     return 0;
@@ -1160,7 +1161,7 @@ function visitorBuys(state: FarmState, v: VillagerVisitor, nowMs: number): numbe
   const r = hash01(state.seed, Math.floor(nowMs / 1000), v.id.length, 0x57a2);
   const id = stocked[Math.floor(r * stocked.length)];
   const want = 1 + (hash01(state.seed, Math.floor(nowMs / 1000), 0x57a3) < 0.5 ? 1 : 0);
-  const qty = Math.min(want, state.inventory.harvest[id] ?? 0);
+  const qty = Math.min(want, available(id));
   const taken = takeFromWarehouse(state, id, qty, "common");
   if (!taken) return 0;
   const tiers: QualityTier[] = ["common", "fine", "heirloom"];
@@ -1647,7 +1648,7 @@ export function ribbonBonus(state: FarmState, id: HarvestItemId): number {
 /** The full price multiplier an item fetches right now (calendar × ribbons × village demand × festival). */
 export function effectivePriceMultiplier(state: FarmState, id: HarvestItemId, festival = 1): number {
   const market = state.market?.multipliers?.[id] ?? 1;
-  return market * (1 + ribbonBonus(state, id)) * demandMultiplier(state, id) * festival;
+  return market * (1 + ribbonBonus(state, id)) * demandMultiplier(state, id) * festival * villagePriceMultiplier(state, id);
 }
 
 /**
@@ -1661,10 +1662,11 @@ export function tickLedgerAutoSell(state: FarmState, prevMs: number, nowMs: numb
   let coins = 0;
   let units = 0;
   for (const id of HARVEST_ITEM_IDS) {
-    const surplus = Math.floor(state.inventory.harvest[id] ?? 0) - l.pantryCushion;
+    const reserve = Math.max(l.pantryCushion, state.living?.crew?.reserve?.[id] ?? 0);
+    const surplus = Math.floor(state.inventory.harvest[id] ?? 0) - reserve;
     if (surplus <= 0) continue;
     if (effectivePriceMultiplier(state, id, festival) < l.sellPriceThreshold) continue;
-    const sale = sellFromWarehouse(state, id, surplus, festival);
+    const sale = sellFromWarehouse(state, id, surplus, festival, nowMs);
     if (!sale) continue;
     coins += sale.total;
     units += sale.qty;

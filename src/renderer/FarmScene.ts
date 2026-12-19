@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { BasketRoutes } from "./BasketRoutes";
+import { ChronicleLayer } from "./ChronicleLayer";
 import { logisticsSites, connection } from "@/sim/logistics";
 import { penReports, type CrowdingTier } from "@/sim/animals";
 import { ANIMAL_CATALOG, CROP_CATALOG, CULTIVAR_CATALOG, HARVEST_ITEMS, PARCEL_CATALOG, TRANSIT_RESTORE_COST, getFootprintTiles, getStructureFootprint } from "@/lib/catalog";
@@ -1393,6 +1394,7 @@ export class FarmScene {
   private readonly figureRoot = new THREE.Group();
   private readonly overlayRoot = new THREE.Group();
   private readonly basketRoutes = new BasketRoutes();
+  private readonly chronicleLayer = new ChronicleLayer();
   private readonly solidMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly effectMaterials = new Map<THREE.Texture, THREE.MeshBasicMaterial>();
   private readonly geometries = new Map<number, THREE.PlaneGeometry>();
@@ -1535,6 +1537,7 @@ export class FarmScene {
     this.rainbow.rotation.y = Math.PI / 4;
     this.terrain = new Terrain(this.scene);
     this.scene.add(this.figureRoot, this.overlayRoot, this.penTint, this.basketRoutes);
+    this.chronicleLayer.attach(this.scene);
     this.hoverMark = this.makeGroundMark(this.hoverArt, .053, 5);
     this.ghost = this.effect(this.atlas.crop("turnip", 0, 0), this.overlayRoot);
     this.ghost.material = new THREE.MeshBasicMaterial({
@@ -4510,6 +4513,7 @@ export class FarmScene {
     this.animateLight(state, dt, t);
     this.animateTiles(state, t, dt);
     this.basketRoutes.animate(t, this.reducedMotion);
+    this.chronicleLayer.sync(state, (x, z) => this.terrain.height(x, z), t, this.reducedMotion);
     this.animateAnimals(state, t, dt, carriedId);
     this.animateCompanions(state, t, dt);
     this.animateWildlife(state, t, dt);
@@ -4942,6 +4946,7 @@ export class FarmScene {
     for (const mesh of [this.hoverMark, this.selectionMark, this.focusMark, this.dropMark, this.carriedAnimal, this.carryShadow]) mesh.material.dispose();
     this.terrain.dispose();
     this.basketRoutes.dispose();
+    this.chronicleLayer.dispose();
     this.atlas.dispose();
     for (const geometry of this.geometries.values()) geometry.dispose();
     for (const patch of this.groundPatches.values()) patch.dispose();

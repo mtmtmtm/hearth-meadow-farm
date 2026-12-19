@@ -24,6 +24,7 @@ import {
   RAINBOW_CROP_GROWTH,
 } from "./events";
 import { activeHearthMeal, crewSkill, hasScrapbook } from "./progression";
+import { grazeRecoveryFactor, isIntakeWater, isPressurisedReservoir, isSluiceClosed, pestSpawnFactor } from "./livingHooks";
 
 /** Moisture threshold above which soil counts as "watered". */
 export const WATERED_THRESHOLD = 0.35;
@@ -925,6 +926,8 @@ export function tickCropsAndFlora(
   const rootingPigs = collectSpeciesTiles(state, "pig", PASTURE_COMPOST_MIN_HAPPINESS);
   // Thrilling surges: a Pest Raid floods every bed, a Crow Flock targets grain & orchards.
   const pestRaid = isWorldEventActive(state, "pest_raid", nowMs);
+  // Living Meadow: a biodiverse farm's predators stop a share of new pests.
+  const pestFactor = pestSpawnFactor(state);
   const crowFlock = isWorldEventActive(state, "crow_flock", nowMs);
   let parchedBeds = 0;
   const deadTrees = { n: 0 };
@@ -978,7 +981,7 @@ export function tickCropsAndFlora(
 
     // ---- Grass recovery & wildflowers ----
     if (tile.grazed > 0) {
-      tile.grazed = clamp(tile.grazed - dt * 0.0018 * (rainy ? 1.6 : 1), 0, 1);
+      tile.grazed = clamp(tile.grazed - dt * 0.0018 * (rainy ? 1.6 : 1) * grazeRecoveryFactor(state, tile.x, tile.z, tile.enclosureId), 0, 1);
     }
     const meadow = tile.ground === "grass" || tile.ground === "meadow_flower";
     if (meadow && !tile.structure && !tile.crop) {
@@ -1033,7 +1036,7 @@ export function tickCropsAndFlora(
         const flockBait = crowFlock && isCrowBait(tile);
         const surge = pestRaid ? PEST_RAID_SPAWN_MULT : flockBait ? CROW_FLOCK_SPAWN_MULT : 1;
         const parched = tile.ground === "soil" && m < PARCHED_MOISTURE ? PARCHED_PEST_MULT : 1;
-        const chance = (dt / 5000) * (night ? 1.2 : 1) * surge * parched;
+        const chance = (dt / 5000) * (night ? 1.2 : 1) * surge * parched * pestFactor;
         if (rng() < chance) {
           const type = flockBait ? "crow" : choosePest(tile, rng, hedgehogSketch);
           const honked = type === "crow" && withinRadius(geese, tile.x, tile.z, GOOSE_GUARD_RADIUS);
@@ -1262,7 +1265,8 @@ export function recomputeIrrigation(state: FarmState, nowMs: number = Date.now()
   if (!anyDitch) return 0;
   const unlocked = new Set(state.unlockedParcels);
   const open = (t: FarmTile | null): t is FarmTile => !!t && unlocked.has(t.parcelId);
-  const canCarry = (t: FarmTile) => !!t.hasDitch && !t.ditchClogged && t.ground !== "water";
+  // Living Meadow: a closed sluice gate stops water at its ditch tile.
+  const canCarry = (t: FarmTile) => !!t.hasDitch && !t.ditchClogged && t.ground !== "water" && !isSluiceClosed(state, t.x, t.z);
   const idx = (t: FarmTile) => tileIndex(t.x, t.z);
   // 0 = dry, 1 = gravity-fed, 2 = passive tower pressure, 3 = pump pressure
   const mark = new Uint8Array(tiles.length);
@@ -1291,7 +1295,7 @@ export function recomputeIrrigation(state: FarmState, nowMs: number = Date.now()
   for (const t of tiles) {
     if (t?.structure?.type !== "water_pump" || t.structure.isPart || !open(t)) continue;
     const ns = ORTHO.map(([dx, dz]) => getTile(state, t.x + dx, t.z + dz)).filter(open);
-    if (!ns.some((n) => n.ground === "water")) continue;
+    if (!ns.some((n) => n.ground === "water" && isIntakeWater(state, n.x, n.z))) continue;
     for (const n of ns) if (n.ground === "water" || canCarry(n)) seed(pumped, n, 3);
   }
   const towers = collectWaterTowers(state, unlocked);
@@ -1305,6 +1309,17 @@ export function recomputeIrrigation(state: FarmState, nowMs: number = Date.now()
     }
   }
   flood(pumped, PUMP_PRESSURE_RISE, 3);
+  // --- Full reservoirs add head pressure like a standing tower ---
+  for (const t of tiles) {
+    if (!t || !open(t) || !canCarry(t) || mark[idx(t)] !== 0) continue;
+    for (const [dx, dz] of ORTHO) {
+      const n = getTile(state, t.x + dx, t.z + dz);
+      if (open(n) && n.ground === "water" && isPressurisedReservoir(state, n.x, n.z)) {
+        seed(passive, t, 2);
+        break;
+      }
+    }
+  }
   // --- Passive water-tower cistern pressure ---
   flood(passive, TOWER_GRAVITY_RISE, 2);
 
@@ -1314,7 +1329,7 @@ export function recomputeIrrigation(state: FarmState, nowMs: number = Date.now()
     if (!t || !open(t) || !canCarry(t) || mark[idx(t)] !== 0) continue;
     for (const [dx, dz] of ORTHO) {
       const n = getTile(state, t.x + dx, t.z + dz);
-      if (open(n) && n.ground === "water") {
+      if (open(n) && n.ground === "water" && isIntakeWater(state, n.x, n.z)) {
         seed(queue, t, 1);
         break;
       }

@@ -26,6 +26,8 @@ import { buildingFootprintTiles, DIRS4, isAnimalBarrier, isShoreWaterFor } from 
 import { collectStructures } from "./crops";
 import { FOX_SCARE_UNHAPPINESS, isFoxScareActive, isRainbowEventActive, isWorldEventActive } from "./events";
 import { clamp, createRng, currentSeason, hash01, hash32, hasRecentEvent, isNightTime, isStormy, pushFarmEvent } from "./weather";
+import { herdMoodBonus, herdProductRate } from "./livingHooks";
+import { chooseLivingBehaviour } from "./livingHerd";
 
 /* Animal sex ------------------------------------------------------- */
 /** Starter herd sexes: Clover milks, Woolly & Pippin are the breeding pair. */
@@ -698,6 +700,21 @@ function chooseSpeciesBehaviour(ctx: TickContext, a: AnimalInstance): void {
     }
   }
 
+  // Living Meadow: personalities, mothers & young, friends and favourite spots.
+  if (
+    chooseLivingBehaviour(state, a, ctx.nowMs, {
+      night: ctx.night,
+      storm: ctx.storm,
+      canOccupy: (x, z) => canAnimalOccupy(state, a, x, z),
+      go: (x, z, s, timer) => {
+        setTarget(a, x, z);
+        enterState(a, s, timer);
+      },
+    })
+  ) {
+    return;
+  }
+
   // Babies like to stay close to a grown-up of their own kind.
   if (a.isBaby && !a.escaped && r < 0.6 && chooseNearParent(ctx, a)) return;
 
@@ -1224,6 +1241,8 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   const crowd = crowdingForAnimal(a, ctx.occupancy);
   if (crowd === "crowded") target -= CROWDED_UNHAPPINESS;
   else if (crowd === "packed") target -= CROWDED_UNHAPPINESS + PACKED_UNHAPPINESS;
+  // Living Meadow: familiarity, friends nearby, favourite spots, worn pastures.
+  target += herdMoodBonus(ctx.state, a);
   const goal = clamp(target, 0, 100);
   // Calm animals keep their good mood twice as long.
   // Neglect bites quickly; fed + petted animals perk back up quickly.
@@ -1262,6 +1281,7 @@ function updateNeeds(ctx: TickContext, a: AnimalInstance, dt: number): number {
   if (!a.enclosed) rate *= 0.4; // distracted wanderers produce slowly
   if (hasTrait(a, "prolific")) rate *= PROLIFIC_PRODUCT_RATE;
   if (a.species === "pig" && (a.state === "rooting" || isMuddy(tile))) rate *= PIG_MUD_TRUFFLE_RATE;
+  rate *= herdProductRate(ctx.state, a);
   a.productProgress = clamp(a.productProgress + (dt / def.produceSeconds) * rate, 0, 1);
   if (a.productProgress >= 1) {
     a.productProgress = 1;

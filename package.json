@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test:sim": "node --experimental-strip-types src/sim/__tests__/verify.ts"
+    "test:sim": "node --experimental-strip-types src/sim/__tests__/verify.ts",
+    "test:meadow": "node --experimental-strip-types src/sim/__tests__/living.ts && node --experimental-strip-types src/sim/__tests__/village.ts && node --experimental-strip-types src/sim/__tests__/chronicle.ts && node --experimental-strip-types src/sim/__tests__/coopConcurrency.ts"
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",
